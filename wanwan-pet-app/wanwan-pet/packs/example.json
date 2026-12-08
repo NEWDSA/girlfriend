@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "outfits": [
+    { "id": "pack-ink-dress", "name": "水墨长裙", "tag": "国风", "desc": "青灰水墨纹样的长裙", "url": "../assets2d/date.webp" },
+    { "id": "pack-knit-cream", "name": "奶油开衫", "tag": "日常", "desc": "米白针织开衫配短裙", "url": "../assets2d/casual.webp" },
+    { "id": "pack-garden-set", "name": "花园套装", "tag": "春日", "desc": "碎花裙加草帽", "url": "../assets2d/summer.webp" }
+  ],
+  "scenes": [
+    { "id": "pack-room-warm", "name": "示例背景（请换成真实背景图）", "url": "../assets2d/home.webp" }
+  ]
+}

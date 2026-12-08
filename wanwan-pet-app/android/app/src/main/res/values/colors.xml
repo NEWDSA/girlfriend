@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 应用主色：奶油奶茶系，与 styles.css 保持一致 -->
+    <color name="colorPrimary">#F6E9D8</color>
+    <color name="colorPrimaryDark">#E4CDB6</color>
+    <color name="colorAccent">#C98A72</color>
+
+    <!-- 系统栏颜色 -->
+    <color name="status_bar">#F6E9D8</color>       <!-- 顶部状态栏：页面渐变色起点 -->
+    <color name="nav_bar">#E4CDB6</color>          <!-- 底部导航栏：页面渐变色终点 -->
+</resources>

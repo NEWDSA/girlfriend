@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+
+# Build artifacts & binaries
+*.exe
+*.apk
+*.zip
+*.dmg
+*.AppImage
+release/
+build/
+dist/
+
+# Toolchains (large binaries)
+toolchain/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# TRAE temp files
+.trae/
+.trae-html-share-packages/
+.build.lock.json
+.screenshots/
+
+# Work documents (optional - uncomment to include)
+# *.docx
+
+# Android local config
+/local.properties
+/.gradle/
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# Electron
+out/

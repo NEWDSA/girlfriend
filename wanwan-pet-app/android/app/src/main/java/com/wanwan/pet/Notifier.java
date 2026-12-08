@@ -1,0 +1,158 @@
+package com.wanwan.pet;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Build;
+
+import androidx.core.app.NotificationCompat;
+import androidx.core.content.FileProvider;
+
+import java.io.File;
+
+public final class Notifier {
+    public static final String CHANNEL = "wanwan-remind";
+    public static final String CHANNEL_SILENT = "wanwan-presence";
+    public static final String CHANNEL_CALL = "wanwan-call";
+
+    private Notifier() {}
+
+    public static void channels(Context ctx) {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+        NotificationChannel remind = new NotificationChannel(CHANNEL, "晚晚的提醒", NotificationManager.IMPORTANCE_HIGH);
+        remind.setDescription("到点时她会探出头叫你");
+        remind.enableVibration(true);
+        nm.createNotificationChannel(remind);
+        NotificationChannel presence = new NotificationChannel(CHANNEL_SILENT, "晚晚陪着你", NotificationManager.IMPORTANCE_LOW);
+        presence.setDescription("悬浮桌宠常驻通知");
+        presence.setShowBadge(false);
+        nm.createNotificationChannel(presence);
+        // 来电渠道：CATEGORY_CALL + 最高优先级，FullScreenIntent 属合规通话场景
+        NotificationChannel call = new NotificationChannel(CHANNEL_CALL, "晚晚的来电", NotificationManager.IMPORTANCE_HIGH);
+        call.setDescription("她打电话过来时会全屏响铃");
+        call.setSound(null, null); // 铃声由 CallActivity 自己放，避免双响
+        call.enableVibration(false);
+        call.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        nm.createNotificationChannel(call);
+    }
+
+    public static void show(Context ctx, String title, String body) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify((int) (System.currentTimeMillis() % 100000), n);
+    }
+
+    public static Notification presence(Context ctx) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 1, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        return new NotificationCompat.Builder(ctx, CHANNEL_SILENT)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("晚晚陪着你")
+                .setContentText("到点她会叫你 · 点按回到应用")
+                .setOngoing(true)
+                .setShowWhen(false)
+                .setContentIntent(pi)
+                .build();
+    }
+
+    /** 她打来了：FullScreenIntent 锁屏全屏；应用在前台则直接拉起 CallActivity。 */
+    public static void incomingCall(Context ctx, String cfgJson) {
+        channels(ctx);
+        Intent i = new Intent(ctx, CallActivity.class);
+        i.putExtra("call_cfg", cfgJson);
+        i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        // 应用在前台：直接拉起通话界面；后台/锁屏：FullScreenIntent 通知（MIUI 需授予后台弹出界面）
+        if (FloatingPetService.appForeground) {
+            ctx.startActivity(i);
+            return;
+        }
+        PendingIntent pi = PendingIntent.getActivity(ctx, 20, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL_CALL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("晚晚 来电")
+                .setContentText("接听 / 挂断")
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setOngoing(true);
+        if (Build.VERSION.SDK_INT >= 21) b.setFullScreenIntent(pi, true);
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify(20260, b.build());
+    }
+
+    /** 她发了张照片：BigPictureStyle 通知直接显示大图。 */
+    public static void showPicture(Context ctx, String title, String body, String imagePath) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 30, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pi);
+        try {
+            File f = new File(imagePath);
+            if (f.exists()) {
+                Uri u = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", f);
+                b.setStyle(new NotificationCompat.BigPictureStyle()
+                        .bigPicture(android.graphics.BitmapFactory.decodeStream(ctx.getContentResolver().openInputStream(u)))
+                        .setSummaryText(body));
+                b.setLargeIcon(BitmapFactory.decodeFile(imagePath));
+            }
+        } catch (Exception ignored) {}
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify((int) (System.currentTimeMillis() % 100000), b.build());
+    }
+
+    /** 她发了条语音：通知带「播放」按钮，点了直接外放。 */
+    public static void showVoice(Context ctx, String title, String body, String wavPath, int durationMs) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 40, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Intent play = new Intent(ctx, ReminderReceiver.class);
+        play.setAction(ReminderReceiver.ACTION_PLAY_WAV);
+        play.putExtra("path", wavPath);
+        PendingIntent playPi = PendingIntent.getBroadcast(ctx, (int) (System.currentTimeMillis() % 10000), play,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body + " · 语音 " + Math.max(1, Math.round(durationMs / 1000f)) + "\"")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .addAction(0, "播放她的语音", playPi)
+                .build();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify((int) (System.currentTimeMillis() % 100000), n);
+    }
+}

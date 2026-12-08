@@ -1,0 +1,284 @@
+package com.wanwan.pet;
+
+import android.app.Service;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.Looper;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+import androidx.webkit.WebViewAssetLoader;
+
+public class FloatingPetService extends Service {
+    public static volatile boolean running = false;
+    private static volatile FloatingPetService instance;
+    public volatile boolean locked = false;
+    // 跳主 App 聊天时临时收起浮窗，退出主 App（onPause）时自动恢复
+    public volatile boolean tempHidden = false;
+    // 聊天/面板打开时置 true：临时禁用窗口拖拽，否则滑动全变成挪窗口，点击被吞
+    private volatile boolean uiActive = false;
+
+    public static FloatingPetService self() { return instance; }
+
+    private WindowManager wm;
+    private WebView web;
+    private WindowManager.LayoutParams params;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    // 页面画布固定 320×480dp；窗口裁剪到内容矩形（clip*）后按 origin+clip 定位，
+    // 矩形之外加了 FLAG_NOT_TOUCH_MODAL，桌面图标不再被整块 320×480 挡住点不到
+    private static final int CANVAS_W = 320, CANVAS_H = 480;
+    private float originX, originY;
+    private int clipX = 0, clipY = 0, clipW = CANVAS_W, clipH = CANVAS_H;
+    // 浮窗整体缩放（0.6~1.6）：只放大 WebView 渲染，页面画布仍是 320×480，
+    // 因此内部所有内容（含 3D canvas）都等比例变化，不需要前端各自缩放
+    private float ovScale = 1f;
+    // 前端正在拖缩放手柄：此时原生拖动必须旁路，否则手势会被当成移动窗口
+    public volatile boolean resizeGesture = false;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        instance = this;
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        Tts.init(this);
+        Notifier.channels(this);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        startForeground(1, Notifier.presence(this));
+        running = true;
+        if (Settings.canDrawOverlays(this)) setOverlayVisible(true);
+        ReminderScheduler.scheduleNext(this);
+        return START_STICKY;
+    }
+
+    public static void fireReminder(String key, String body) {
+        FloatingPetService s = instance;
+        if (s != null && s.web != null) {
+            s.web.evaluateJavascript("window.__wanwanFire && window.__wanwanFire('" + key + "')", null);
+        } else {
+            Tts.speak(body);
+        }
+    }
+
+    public void setOverlayVisible(boolean on) {
+        // JS 桥在 binder 线程调用时，View/WindowManager 操作必须切回主线程，否则直接崩
+        if (Looper.myLooper() != Looper.getMainLooper()) { ui.post(() -> setOverlayVisible(on)); return; }
+        if (on) {
+            if (web != null || !Settings.canDrawOverlays(this)) return;
+            web = new WebView(this);
+            WebSettings s = web.getSettings();
+            s.setJavaScriptEnabled(true);
+            s.setDomStorageEnabled(true);
+            s.setMediaPlaybackRequiresUserGesture(false);
+            s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            // 浮窗页需要 meta viewport 生效（width=320, initial-scale=1），页面才能锁死在 320×480 画布上供窗口裁剪
+            s.setUseWideViewPort(true);
+            s.setLoadWithOverviewMode(false);
+            s.setTextZoom(100);
+            // 禁用 WebView 自带的页面捏合缩放，否则“锁定位置”拦不住两指缩放
+            s.setSupportZoom(false);
+            s.setBuiltInZoomControls(false);
+            // file:// 下 WebView 禁止 fetch/XHR，GLB 模型会加载失败；
+            // 改用与主应用相同的 https://localhost 本地资源域，localStorage 也互通
+            final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+                    .setDomain("localhost")
+                    .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                    .build();
+            web.setWebViewClient(new WebViewClient() {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    return assetLoader.shouldInterceptRequest(request.getUrl());
+                }
+            });
+            web.setBackgroundColor(Color.TRANSPARENT);
+            web.addJavascriptInterface(new WanwanNative(this, this), "WanwanNative");
+            web.loadUrl("https://localhost/assets/public/index.html?mode=pet");
+            web.setOnTouchListener(dragListener);
+
+            int type = Build.VERSION.SDK_INT >= 26
+                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    : WindowManager.LayoutParams.TYPE_PHONE;
+            params = new WindowManager.LayoutParams(
+                    dp(CANVAS_W), dp(CANVAS_H), type,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                            | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                    PixelFormat.TRANSLUCENT);
+            params.gravity = Gravity.TOP | Gravity.START;
+            android.content.SharedPreferences p = getSharedPreferences("wwp", MODE_PRIVATE);
+            params.alpha = Math.max(0.3f, Math.min(1f, p.getFloat("ov_alpha", 1f)));
+            locked = p.getBoolean("ov_locked", false);
+            ovScale = Math.max(0.6f, Math.min(1.6f, p.getFloat("ov_scale", 1f)));
+            clipX = 0; clipY = 0; clipW = CANVAS_W; clipH = CANVAS_H;
+            float[] screen = screenSizeDp();
+            originX = p.getFloat("ov_x", Float.NaN);
+            originY = p.getFloat("ov_y", Float.NaN);
+            if (Float.isNaN(originX) || Float.isNaN(originY)) {
+                originX = screen[0] - CANVAS_W - 8;
+                originY = screen[1] - CANVAS_H - 8;
+            }
+            clampOrigin();
+            applyBounds();
+            wm.addView(web, params);
+        } else if (web != null) {
+            WebView w = web;
+            web = null;
+            params = null;
+            wm.removeView(w);
+            w.destroy();
+        }
+    }
+
+    public void setOverlayAlpha(float a) {
+        ui.post(() -> {
+            if (web == null || params == null) return;
+            params.alpha = Math.max(0.3f, Math.min(1f, a));
+            wm.updateViewLayout(web, params);
+        });
+    }
+
+    public void setFocusable(boolean on) {
+        uiActive = on;
+        ui.post(() -> {
+            if (web == null || params == null) return;
+            if (on) params.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            else params.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            wm.updateViewLayout(web, params);
+        });
+    }
+
+    private final View.OnTouchListener dragListener = new View.OnTouchListener() {
+        float downX, downY;
+        float startOX, startOY;
+        boolean dragging;
+
+        @Override
+        public boolean onTouch(View v, MotionEvent e) {
+            // 锁定或面板打开时必须整体旁路：残留坐标会把窗口弹走并吞掉点击（聊天关不掉）
+            if (locked || uiActive || resizeGesture) { dragging = false; return false; }
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = e.getRawX(); downY = e.getRawY();
+                    startOX = originX; startOY = originY;
+                    dragging = false;
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
+                    if (!dragging && Math.abs(dx) + Math.abs(dy) > dp(14)) dragging = true;
+                    if (dragging) {
+                        float den = getResources().getDisplayMetrics().density;
+                        originX = startOX + dx / den;
+                        originY = startOY + dy / den;
+                        clampOrigin();
+                        applyBounds();
+                        return true;
+                    }
+                    return false;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    boolean was = dragging;
+                    dragging = false;
+                    if (was) getSharedPreferences("wwp", MODE_PRIVATE).edit()
+                            .putFloat("ov_x", originX).putFloat("ov_y", originY).apply();
+                    return was;
+            }
+            return false;
+        }
+    };
+
+    // 锁状态回推给浮窗页面：页面自己那份 dockLock 变量不会感知 SharedPreferences 变化
+    public void syncLockToPage() {
+        ui.post(() -> {
+            WebView w = web;
+            if (w != null) w.evaluateJavascript("window.__wanwanLock && window.__wanwanLock(" + locked + ")", null);
+        });
+    }
+
+    // JS 上报内容矩形（画布 dp 坐标），窗口收缩到这块区域
+    public void setOverlayBounds(double x, double y, double w, double h) {
+        ui.post(() -> {
+            if (params == null || web == null) return;
+            int cx = (int) Math.max(0, Math.min(CANVAS_W - 40, x));
+            int cy = (int) Math.max(0, Math.min(CANVAS_H - 40, y));
+            int cw = (int) Math.max(40, Math.min(CANVAS_W - cx, w));
+            int ch = (int) Math.max(40, Math.min(CANVAS_H - cy, h));
+            if (cx == clipX && cy == clipY && cw == clipW && ch == clipH) return;
+            clipX = cx; clipY = cy; clipW = cw; clipH = ch;
+            applyBounds();
+        });
+    }
+
+    private float[] screenSizeDp() {
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        return new float[]{dm.widthPixels / dm.density, dm.heightPixels / dm.density};
+    }
+
+    // 至少留 60dp 在屏幕内，防止把窗口拖丢
+    private void clampOrigin() {
+        float[] screen = screenSizeDp();
+        originX = Math.max(-CANVAS_W + 60f, Math.min(screen[0] - 60f, originX));
+        originY = Math.max(-CANVAS_H + 60f, Math.min(screen[1] - 60f, originY));
+    }
+
+    private void applyBounds() {
+        if (params == null) return;
+        int w = Math.max(40, (int) Math.round(clipW * ovScale));
+        int h = Math.max(40, (int) Math.round(clipH * ovScale));
+        // 缩放时让内容中心保持在原来的位置，避免放大后整块跳到右下角
+        float cx = originX + clipX + clipW / 2f;
+        float cy = originY + clipY + clipH / 2f;
+        int px = Math.round((cx - w / 2f / getResources().getDisplayMetrics().density) * getResources().getDisplayMetrics().density);
+        int py = Math.round((cy - h / 2f / getResources().getDisplayMetrics().density) * getResources().getDisplayMetrics().density);
+        params.width = dp(w);
+        params.height = dp(h);
+        params.x = px;
+        params.y = py;
+        if (web != null && web.isAttachedToWindow()) {
+            try { wm.updateViewLayout(web, params); } catch (Exception ignored) {}
+        }
+    }
+
+    // 前端缩放手柄调用：只改放大系数并即时生效，位置由内容中心锚定
+    public void setOverlayScale(double s) {
+        float v = (float) Math.max(0.6, Math.min(1.6, s));
+        ui.post(() -> {
+            ovScale = v;
+            getSharedPreferences("wwp", MODE_PRIVATE).edit().putFloat("ov_scale", v).apply();
+            applyBounds();
+        });
+    }
+
+    public float getOverlayScale() { return ovScale; }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        instance = null;
+        ui.removeCallbacksAndMessages(null);
+        setOverlayVisible(false);
+        Tts.stop();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+}

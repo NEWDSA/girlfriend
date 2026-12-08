@@ -1,0 +1,16 @@
+{
+  "appId": "com.wanwan.pet",
+  "appName": "晚晚",
+  "webDir": "wanwan-pet",
+  "android": {
+    "allowMixedContent": true
+  },
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}

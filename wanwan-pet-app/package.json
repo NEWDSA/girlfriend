@@ -1,0 +1,63 @@
+{
+  "name": "wanwan-pet-app",
+  "version": "1.1.0",
+  "description": "晚晚 · 陪伴型电子女友（Web / Windows 桌面 / Android）",
+  "main": "desktop/main.js",
+  "scripts": {
+    "bundle": "powershell -ExecutionPolicy Bypass -File build.ps1 bundle",
+    "desktop": "electron .",
+    "dist:win": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win",
+    "android:sync": "powershell -ExecutionPolicy Bypass -File build.ps1 android-sync",
+    "android:apk": "powershell -ExecutionPolicy Bypass -File build.ps1 android-apk",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "build": {
+    "appId": "com.wanwan.desktop",
+    "productName": "晚晚",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "desktop/**/*",
+      "wanwan-pet/index.html",
+      "wanwan-pet/styles.css",
+      "wanwan-pet/manifest.webmanifest",
+      "wanwan-pet/assets/**/*",
+      "wanwan-pet/assets2d/**/*",
+      "wanwan-pet/assets3d/alina.glb",
+      "wanwan-pet/assets3d/pet.js",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "wanwan-pet/assets/icon-512.png"
+    },
+    "portable": {
+      "artifactName": "wanwan-desktop-${version}.exe"
+    }
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.4",
+    "@capacitor/core": "^6.2.4",
+    "@capacitor/geolocation": "^6.1.1",
+    "esbuild": "^0.28.2",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "^6.5.438",
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.4",
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true
+  }
+}

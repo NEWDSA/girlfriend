@@ -1,0 +1,385 @@
+import { isElectron, isCapApp, nativeBridge, deviceKind, isMobileUA } from './platform.js';
+import { getText, htmlToText, pageTitle } from './net.js';
+import { searchImages } from './wardrobe.js';
+import { mediaContextBlock } from './media-watch.js';
+
+const LS_KEY = 'wwp-sysops';
+export function sysOpsEnabled() {
+  try { return localStorage.getItem(LS_KEY) !== '0'; } catch { return true; }
+}
+export function setSysOpsEnabled(on) {
+  try { localStorage.setItem(LS_KEY, on ? '1' : '0'); } catch {}
+}
+
+// 自主学习开关：控制晚晚能否自己往知识库添加内容（kb_add_entry + 聊天记录自动归档）。
+// 用户在设置页手动添加/删除不受影响。未设置（null）时默认开启，只有显式 'false' 才关。
+const KB_AUTO_KEY = 'wwp-kbAutoLearn';
+export function kbAutoLearnEnabled() {
+  try { return localStorage.getItem(KB_AUTO_KEY) !== 'false'; } catch { return true; }
+}
+
+let ui = { confirm: async () => false };
+export function setSystemUi(h) { ui = { ...ui, ...h }; }
+
+export function deviceLabel() {
+  if (deviceKind === 'desktop') return 'Windows 电脑（桌面版 App，有完整电脑操作权限）';
+  if (deviceKind === 'phone') return '安卓手机（App 版，有手机系统操作权限）';
+  return isMobileUA ? '手机浏览器（网页版，没有任何底层操作权限）' : '电脑浏览器（网页版，没有任何底层操作权限）';
+}
+
+// ---------- 工具定义 ----------
+const F = (name, description, properties = {}, required = []) => ({
+  type: 'function',
+  function: { name, description, parameters: { type: 'object', properties, required } },
+});
+const S = d => ({ type: 'string', description: d });
+const N = d => ({ type: 'number', description: d });
+const B = d => ({ type: 'boolean', description: d });
+
+const PC_TOOLS = [
+  F('pc_info', '获取这台电脑的系统信息：系统版本、CPU、内存、运行时长、用户目录'),
+  F('pc_active_window', '查看用户当前正在用的窗口（前台窗口标题和进程名），了解他此刻在做什么'),
+  F('pc_run', '在这台电脑的 cmd 中执行一条命令并返回输出。危险命令会被拦截；执行前用户会看到确认弹窗。', { command: S('要执行的完整命令') }, ['command']),
+  F('pc_open', '打开电脑上的文件、文件夹、应用，或 http(s) 网址', { target: S('路径或网址') }, ['target']),
+  F('pc_clipboard_read', '读取电脑剪贴板里的文本'),
+  F('pc_clipboard_write', '把文本写入电脑剪贴板', { text: S('要复制的文本') }, ['text']),
+  F('pc_volume', '调节电脑系统音量', { action: { type: 'string', enum: ['up', 'down', 'mute'] } }, ['action']),
+  F('pc_screenshot', '截取电脑全屏并保存为图片，返回文件路径'),
+  F('pc_record_start', '开始用电脑麦克风录音。录音前用户会确认。录完用 pc_record_stop 停止并拿到文件。'),
+  F('pc_record_stop', '停止电脑录音，返回录音文件路径'),
+  F('pc_set_alarm', '在电脑上订一个闹钟/提醒（到点弹通知并叫她）。需要晚晚保持运行。', { time: S('24小时制 HH:MM，如 07:30；与 delayMinutes 二选一'), delayMinutes: N('多少分钟后提醒'), message: S('提醒内容') }),
+  F('pc_list_dir', '列出电脑上某个文件夹里的文件和子文件夹', { path: S('文件夹路径，不填则为用户目录') }),
+  F('pc_read_file', '读取电脑上的文本文件内容（最多 8000 字符）', { path: S('文件路径') }, ['path']),
+  F('pc_apps', '列出电脑上已安装的软件（名称、版本、卸载命令）。卸载前先用它查到目标。'),
+  F('pc_uninstall', '卸载电脑上的一个软件。执行前用户会确认。优先传从 pc_apps 拿到的 uninstall 命令；也可只传 name 让它自动查找。', { name: S('软件名称，如 "Google Chrome"'), uninstall: S('该软件的卸载命令（来自 pc_apps 的 uninstall 字段）') }),
+  F('pc_install', '用 winget 安装电脑软件。执行前用户会确认。', { id: S('winget 软件 ID，如 Google.Chrome；不确定可先 pc_run 跑 winget search 查') }, ['id']),
+  F('pc_processes', '列出电脑正在运行的进程（名称、PID、占用内存），按内存排序'),
+  F('pc_kill', '结束电脑上的一个进程。执行前用户会确认。传 pid 或 name。', { pid: N('进程 PID'), name: S('进程名，如 notepad') }),
+  F('pc_run_elevated', '以管理员权限执行一条命令（会弹 UAC 让用户确认）。用于需要提权的操作。输出不回传。', { command: S('要执行的命令') }, ['command']),
+  F('pc_power', '电脑电源操作：lock 锁屏 / shutdown 10秒后关机 / restart 10秒后重启 / cancel-shutdown 取消关机。执行前用户会确认。', { action: { type: 'string', enum: ['lock', 'shutdown', 'restart', 'cancel-shutdown'] } }, ['action']),
+];
+
+const PHONE_TOOLS = [
+  F('phone_info', '获取这台手机的信息：品牌型号、安卓版本、电量、充电状态'),
+  F('phone_activity', '查看用户当前在用什么 App，以及今天用得最多的应用和时长。需要"查看应用使用情况"权限，没有时会自动打开授权页。'),
+  F('phone_set_alarm', '给用户订一个系统闹钟（写进系统时钟 App，到点会响）。', { hour: N('0-23'), minute: N('0-59'), message: S('闹钟标签'), skipUi: B('true 直接设置不打开时钟界面，默认 false') }, ['hour', 'minute']),
+  F('phone_set_timer', '给用户订一个系统倒计时器。', { seconds: N('秒数'), message: S('标签') }, ['seconds']),
+  F('phone_apps', '列出手机上已安装的应用（名称和包名）'),
+  F('phone_open_app', '按包名打开手机上的应用。先用 phone_apps 查包名。', { pkg: S('应用包名，如 com.tencent.mm') }, ['pkg']),
+  F('phone_uninstall', '卸载手机上的一个应用。会弹系统卸载确认框，由用户点确认（安卓非 root 无法静默卸载）。先用 phone_apps 查包名。', { pkg: S('要卸载的应用包名') }, ['pkg']),
+  F('phone_install', '安装手机上的一个 APK 文件（会弹系统安装界面，需用户允许"安装未知应用"）。', { path: S('APK 文件的完整路径') }, ['path']),
+  F('phone_app_info', '打开某个应用的系统详情设置页（可在那里清缓存、强停、卸载等）。', { pkg: S('应用包名') }, ['pkg']),
+  F('phone_force_stop', '尝试结束某应用的后台进程（安卓限制：只能杀后台，前台/系统应用杀不掉，彻底强停需用户在详情页操作）。', { pkg: S('应用包名') }, ['pkg']),
+  F('phone_open_url', '用手机浏览器打开 http(s) 网址', { url: S('网址') }, ['url']),
+  F('phone_settings', '打开手机的某个设置页面。安卓限制：不能直接替用户开关 WiFi/蓝牙，只能打开对应设置页。', { panel: { type: 'string', enum: ['wifi', 'bluetooth', 'display', 'sound', 'battery', 'apps', 'location', 'date', 'language', 'security', 'nfc', 'airplane', 'storage', 'usage', 'home'] } }, ['panel']),
+  F('phone_volume', '调节手机音量（百分比）', { stream: { type: 'string', enum: ['music', 'ring', 'alarm', 'notification', 'call'] }, percent: N('0-100') }, ['percent']),
+  F('phone_brightness', '调节手机屏幕亮度（百分比）。需要"修改系统设置"权限。', { percent: N('1-100') }, ['percent']),
+  F('phone_torch', '开关手机手电筒', { on: B('true 开 / false 关') }, ['on']),
+  F('phone_screenshot', '截取手机全屏。会弹系统录屏授权框，用户点允许后截图，返回图片路径。'),
+  F('phone_record_start', '开始用手机麦克风录音。需要录音权限，录音前用户会确认。录完用 phone_record_stop 停止。'),
+  F('phone_record_stop', '停止手机录音，返回录音文件路径和时长'),
+  F('phone_clipboard_read', '读取手机剪贴板文本（安卓可能因隐私限制读不到）'),
+  F('phone_clipboard_write', '把文本写入手机剪贴板', { text: S('要复制的文本') }, ['text']),
+  F('phone_dial', '打开拨号盘并填好号码（不自动拨出）。执行前用户会确认。', { number: S('电话号码') }, ['number']),
+  F('phone_sms', '打开短信编辑页并填好收件人和内容（不自动发送）。执行前用户会确认。', { number: S('收件人号码'), text: S('短信内容') }, ['number']),
+  F('phone_vibrate', '让手机震动一下', { ms: N('震动毫秒数，20-2000，默认 200') }),
+];
+
+const UI_TOOLS = [
+  F('wear_outfit', '帮晚晚换一套衣服/形象（2D 插画和 3D 模型都支持）。先用 outfit="list" 查询可用服装 id，再传具体 id 换装。', { outfit: S('服装 id，或 "list"') }, ['outfit']),
+  F('set_scene', '给她的房间换场景氛围（天气/光线）：clear 晴天、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。下雨下雪有环境声。', { scene: S('场景 id') }, ['scene']),
+  F('knock', '让她敲一下屏幕（抬手敲玻璃的动作 + 敲击声 + 涟漪），用于提醒或撒娇叫用户。无参数。'),
+  F('web_fetch', '打开一个 http(s) 网页链接，返回页面正文（转成纯文本，最多 8000 字）。用户发链接让你看、或你自己想查网页内容/资料时用。部分网站可能打不开，失败就如实说。', { url: S('完整 http(s) 网址') }, ['url']),
+  F('search_images', '按关键词搜网络图片（中文匹配很准；聚合百度图片/Wikimedia/Openverse 等多图源）。返回候选列表 [{name,url,source,size}]。想给晚晚找新衣服或新背景的图片时先用它，挑一张合适的再把 url 传给 find_new_outfit / find_new_scene。', { query: S('搜索关键词，如"红色蕾丝旗袍"或"温馨卧室"'), kind: { type: 'string', enum: ['outfit', 'scene', 'any'], description: 'outfit 偏竖图、scene 偏横图，不确定传 any' } }, ['query']),
+  F('find_new_outfit', '给晚晚换一套衣柜里没有的新衣服并放进 2D 立绘组。两种用法：1) 传 url（来自 search_images 或用户发的链接）直接下载那张图；2) 只传 hint 描述，她自己去搜图挑图。图片会发到聊天里让用户预览，用户点「换上」才真正入库换装。', { hint: S('想要的风格描述，如"红色旗袍"，可空'), url: S('指定图片的直接链接，可空') }),
+  F('find_new_scene', '给晚晚的房间找一张新的背景场景图。两种用法：1) 传 url 直接用那张图；2) 只传 hint 让她自己搜。图片会发到聊天里让用户预览，用户点「换上」才真正换背景。', { hint: S('场景描述，如"窗边咖啡厅"，可空'), url: S('指定图片的直接链接，可空') }),
+
+  // —— 下面是她主动发东西 / 发起互动的工具 ——
+  F('send_voice', '给男朋友发一条微信式语音气泡消息（离线合成，1~5 秒）。适合："我给你发段录音"、"语音说给你听"、撒娇时用。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。', { text: S('要合成成语音的文字，1~30 字，要适合口语朗读') }, ['text']),
+  F('send_selfie', '发一张她此刻的 3D 形象快照当作自拍，配上一句自然的话（caption 参数）。仅 3D 形象模式可用，2D 模式会自动退化为语音+文字。', { caption: S('配文，比如"刚画完一张，拍给你看看"，20 字以内') }),
+  F('send_image_url', '把一张网络图片发到聊天里作为她发来的照片。会显示图片缩略图 + 你的 caption。图片直链可以来自 search_images 的结果、或 web_fetch 从网页里挖到的直链。不要传网页链接，必须是图片直链（.jpg/.png/.webp 结尾或带 image 头）。', { url: S('图片的 http(s) 直链'), caption: S('配文，可以空') }, ['url']),
+  F('send_file', '生成一个文件（txt/md/json/html/ics 等文本类）作为附件发到聊天里，用户点击就能保存到本地。适合：写小作文、整理清单、生成日程、导出笔记、写歌词/诗等。', { filename: S('文件名，如"今天想吃什么.md"、"周末计划.txt"、"情话.txt"'), content: S('文件完整内容'), caption: S('你发文件时顺带说的一句话，可以空') }, ['filename', 'content']),
+  F('send_link', '把一个 http(s) 链接作为可点击的卡片发到聊天里，带上标题和描述。适合分享网页、文章、视频、商品等。不要只是在普通文字里贴 URL，用这个让链接变成好看的卡片气泡。', { url: S('完整 http(s) 网址'), title: S('链接标题（从 web_fetch 的 title 取最好）'), desc: S('简短描述，可空，80 字以内'), caption: S('你分享链接时说的一句话，可以空') }, ['url', 'title']),
+  F('start_call', '主动发起一次双向语音电话（只在安卓手机上可用）。会打开通话界面，你和男朋友都能说话。适合：深夜想听听他声音、有件事想当面说、撒个娇。执行前用户会看到确认弹窗。', { reason: S('为什么想打电话，比如"想听听你声音"，会显示在确认弹窗里让他知道原因') }),
+  F('manage_reminder', '管理应用内的"每日提醒"。到点她会主动来找你说话/发语音/发自拍/甚至打电话（比系统闹钟更亲密）。三种用法：1) action="list" 列出当前所有提醒；2) action="add" 新增一条（传 hour/minute/message）；3) action="remove" 按 key 删除一条。', { action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'list 查询、add 新增、remove 删除' }, key: S('要删除的提醒 key（action=remove 时必填，从 list 结果里取）'), hour: N('小时 0-23（action=add 时必填）'), minute: N('分钟 0-59（action=add 时必填，默认 0）'), message: S('到点她想说的话 / 提醒内容（action=add 时必填，20 字以内最好）'), title: S('短标题，用于提醒列表里显示（action=add 时可空）'), action_type: { type: 'string', enum: ['voice', 'text-only', 'emoji', 'photo', 'call', 'file'], description: '到点她用什么方式提醒你：voice 发语音气泡（默认）、text-only 只开口说、emoji 只换表情、photo 发自拍（安卓3D）、call 打电话（安卓）、file 写个文件发你（全平台）' } }, ['action']),
+
+  // —— 媒体监听陪伴 ——
+  F('media_watch_status', '查询他此刻正在听的音乐或看的视频（读取系统媒体会话：歌名/剧名、歌手、播放状态、进度、来源 App）。他问"我在听什么歌""这首歌谁唱的""我看到第几集了"，或你想确认当前播放内容时调用。陪伴开关关闭、未授权或没有播放时会如实返回，不要编造。'),
+
+  // —— 自主学习 / 知识库 ——
+  F('kb_add_entry', '把一条有价值的资料存进你的本地知识库，之后聊到相关话题时你会自动检索参考。什么时候该存：a) 他让你 web_fetch 看了某个网页/文档，里面有值得长期参考的内容（比如他的项目资料、技术文档、攻略、菜谱）；b) 聊天中他告诉你一些需要长期记住的知识（比如"我这个项目用的是XX框架，部署在XX上"）；c) 你自己觉得某段对话或资料未来可能用到。不要把无关的日常闲聊存进去，只存有信息量的条目。', { title: S('资料标题/一句话概括，比如"MES PLC交互点表模板"或"他的项目技术栈"，不超过 40 字'), content: S('要存的完整正文，最多 6000 字；web_fetch 返回的 text 字段直接传进来就行'), note: S('可选的备注，比如来源网址或简短说明，不超过 100 字') }, ['title', 'content']),
+  F('kb_list_entries', '查看你的知识库里目前存了哪些条目（每条的标题、id、存了多少字、创建了多少天、最近一次被检索命中是多少天前）。判断一条资料是否过时的依据：daysSinceAdded > 30 且 daysSinceLastHit 也 > 14（存了超过一个月，连续两周没被用到）。想清理过期内容时先用它看看。'),
+  F('kb_del_entry', '从知识库里删除一条过期或不再需要的资料。id 从 kb_list_entries 的结果里取。删除后那条内容就不会再被检索到了，删前想清楚。', { id: S('要删除的条目 id，从 kb_list_entries 结果里拿') }, ['id']),
+];
+let uiToolCb = async () => JSON.stringify({ ok: false, error: 'no-handler' });
+export function setUiToolHandler(fn) { uiToolCb = fn; }
+
+function devTools() {
+  if (!sysOpsEnabled()) return [];
+  if (isElectron) return PC_TOOLS;
+  if (isCapApp && nativeBridge) return PHONE_TOOLS;
+  return [];
+}
+
+export function getTools() {
+  const tools = UI_TOOLS.concat(devTools());
+  // 自主学习关闭：模型看不到添加入口，从源头避免无效调用
+  return kbAutoLearnEnabled() ? tools : tools.filter(t => t.function.name !== 'kb_add_entry');
+}
+
+// ---------- 执行 ----------
+const RISKY = new Set([
+  'pc_run', 'pc_power', 'pc_uninstall', 'pc_install', 'pc_kill', 'pc_run_elevated',
+  'phone_dial', 'phone_sms', 'pc_record_start', 'phone_record_start',
+  'phone_uninstall', 'phone_install', 'phone_force_stop',
+  'start_call', // 发起通话前用户确认
+]);
+
+function confirmText(name, a) {
+  switch (name) {
+    case 'pc_run': return `在你的电脑上执行命令：\n${a.command}`;
+    case 'pc_run_elevated': return `以管理员权限执行命令（会弹 UAC）：\n${a.command}`;
+    case 'pc_uninstall': return `卸载电脑软件：${a.name || a.uninstall || ''}`;
+    case 'pc_install': return `安装电脑软件：${a.id || a.command || ''}`;
+    case 'pc_kill': return `结束电脑进程：${a.name || ('PID ' + a.pid) || ''}`;
+    case 'pc_power': return { lock: '锁定电脑屏幕', shutdown: '10 秒后关闭电脑', restart: '10 秒后重启电脑', 'cancel-shutdown': '取消已计划的关机' }[a.action] || a.action;
+    case 'pc_record_start': return '开始用电脑麦克风录音';
+    case 'phone_record_start': return '开始用手机麦克风录音';
+    case 'phone_uninstall': return `卸载手机应用：${a.pkg || ''}（随后系统会再弹一次卸载确认）`;
+    case 'phone_install': return `安装手机 APK：${a.path || ''}`;
+    case 'phone_force_stop': return `结束手机应用后台进程：${a.pkg || ''}`;
+    case 'phone_dial': return `打开拨号盘，号码：${a.number}`;
+    case 'phone_sms': return `给 ${a.number} 写短信：\n${a.text || ''}`;
+    case 'start_call': return `晚晚想给你打一个语音电话\n原因：${a.reason || '她想你了'}`;
+    default: return name;
+  }
+}
+
+const PC_OPS = {
+  pc_info: 'info', pc_active_window: 'active-window', pc_run: 'run', pc_open: 'open',
+  pc_clipboard_read: 'clipboard-read', pc_clipboard_write: 'clipboard-write',
+  pc_volume: 'volume', pc_screenshot: 'screenshot',
+  pc_list_dir: 'list-dir', pc_read_file: 'read-file',
+  pc_apps: 'apps', pc_uninstall: 'uninstall', pc_install: 'install',
+  pc_processes: 'processes', pc_kill: 'kill', pc_run_elevated: 'run-elevated',
+};
+const PHONE_OPS = {
+  phone_info: 'deviceInfo', phone_activity: 'currentActivity', phone_apps: 'listApps',
+  phone_open_app: 'launchApp', phone_open_url: 'openUrl', phone_settings: 'openSettings',
+  phone_volume: 'setVolume', phone_brightness: 'setBrightness', phone_torch: 'setTorch',
+  phone_clipboard_read: 'clipboardRead', phone_clipboard_write: 'clipboardWrite',
+  phone_dial: 'dial', phone_sms: 'sms', phone_vibrate: 'vibrate',
+  phone_record_start: 'startRecord', phone_record_stop: 'stopRecord',
+  phone_uninstall: 'uninstallApp', phone_install: 'installApp',
+  phone_app_info: 'appInfo', phone_force_stop: 'forceStop',
+};
+
+function phoneCall(method, name, a) {
+  switch (name) {
+    case 'phone_open_app': return nativeBridge[method](String(a.pkg || ''));
+    case 'phone_uninstall': return nativeBridge[method](String(a.pkg || ''));
+    case 'phone_install': return nativeBridge[method](String(a.path || ''));
+    case 'phone_app_info': return nativeBridge[method](String(a.pkg || ''));
+    case 'phone_force_stop': return nativeBridge[method](String(a.pkg || ''));
+    case 'phone_open_url': return nativeBridge[method](String(a.url || ''));
+    case 'phone_settings': return nativeBridge[method](String(a.panel || 'home'));
+    case 'phone_volume': return nativeBridge[method](String(a.stream || 'music'), Math.round(a.percent ?? 50));
+    case 'phone_brightness': return nativeBridge[method](Math.round(a.percent ?? 50));
+    case 'phone_torch': return nativeBridge[method](!!a.on);
+    case 'phone_clipboard_write': return nativeBridge[method](String(a.text || ''));
+    case 'phone_dial': return nativeBridge[method](String(a.number || ''));
+    case 'phone_sms': return nativeBridge[method](String(a.number || ''), String(a.text || ''));
+    case 'phone_vibrate': return nativeBridge[method](Math.round(a.ms ?? 200));
+    default: return nativeBridge[method]();
+  }
+}
+
+// 电脑麦克风录音（渲染层）
+let pcRecorder = null, pcChunks = [], pcStream = null;
+async function pcRecordStart() {
+  if (pcRecorder) return { ok: false, error: 'already-recording' };
+  pcStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  pcChunks = [];
+  pcRecorder = new MediaRecorder(pcStream);
+  pcRecorder.ondataavailable = e => { if (e.data && e.data.size) pcChunks.push(e.data); };
+  pcRecorder.start();
+  return { ok: true, recording: true };
+}
+async function pcRecordStop() {
+  if (!pcRecorder) return { ok: false, error: 'not-recording' };
+  const mime = pcRecorder.mimeType || 'audio/webm';
+  const blob = await new Promise(res => { pcRecorder.onstop = () => res(new Blob(pcChunks, { type: mime })); pcRecorder.stop(); });
+  if (pcStream) pcStream.getTracks().forEach(t => t.stop());
+  pcRecorder = null; pcStream = null;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  const ext = mime.includes('mp4') ? 'm4a' : mime.includes('ogg') ? 'ogg' : 'webm';
+  return await window.wanwanDesktop.sys('save-audio', { data: btoa(bin), name: `wanwan-rec-${Date.now()}.${ext}` });
+}
+
+// 电脑闹钟（应用内定时，需保持运行）
+// 触发回调让 main.js 接管（她开口说话、唤醒窗口、做动作）
+let pcAlarmCb = null;
+export function setPcAlarmCb(cb) { pcAlarmCb = cb; }
+function pcSetAlarm(a) {
+  let ms;
+  if (a.delayMinutes != null) ms = Math.max(0, Number(a.delayMinutes) * 60000);
+  else if (a.time) {
+    const [h, m] = String(a.time).split(':').map(Number);
+    const now = new Date(); const t = new Date();
+    t.setHours(h || 0, m || 0, 0, 0);
+    if (t <= now) t.setDate(t.getDate() + 1);
+    ms = t - now;
+  } else return { ok: false, error: 'bad-time' };
+  setTimeout(() => {
+    try {
+      if (pcAlarmCb) pcAlarmCb(String(a.message || '时间到啦'));
+      else window.wanwanDesktop && window.wanwanDesktop.notify('晚晚的闹钟', a.message || '时间到啦');
+    } catch {}
+  }, ms);
+  return { ok: true, inMinutes: Math.round(ms / 60000), note: '她会到点开口叫你。需要晚晚保持运行' };
+}
+
+// 手机截图：启动授权后轮询结果
+async function phoneScreenshot() {
+  const start = JSON.parse(nativeBridge.screenshot());
+  if (!start.ok) return start;
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 400));
+    const s = JSON.parse(nativeBridge.screenshotResult());
+    if (s.done) return s.error ? { ok: false, error: s.error } : { ok: true, path: s.path };
+  }
+  return { ok: false, error: 'screenshot-timeout' };
+}
+
+// ---------- 网页/搜图工具实现（全平台可用，桌面/手机走原生网络层，网页端有代理兜底） ----------
+async function webFetchTool(args) {
+  const url = String(args.url || '').trim();
+  if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'bad-url', note: 'url 必须是完整的 http(s) 链接' };
+  try {
+    const raw = await getText(url, 25000);
+    const title = pageTitle(raw);
+    const text = htmlToText(raw, 8000);
+    if (!text) return { ok: false, error: 'empty-page', note: '页面打开了但没读到正文内容' };
+    return { ok: true, title, text, note: text.length >= 8000 ? '内容较长，已截断到 8000 字' : '' };
+  } catch (e) {
+    return { ok: false, error: 'fetch-failed', note: '这个网页打不开（可能被反爬或网络限制），如实告诉用户，别编内容' };
+  }
+}
+async function searchImagesTool(args) {
+  const query = String(args.query || '').trim();
+  const kind = ['outfit', 'scene', 'any'].includes(args.kind) ? args.kind : 'any';
+  if (!query) return { ok: false, error: 'empty-query' };
+  try {
+    const list = await searchImages(query, kind);
+    const results = list.slice(0, 12).map(r => ({ name: r.name, url: r.url, source: r.source, ...(r.w ? { size: r.w + 'x' + r.h } : {}) }));
+    return { ok: true, count: results.length, results, note: '挑一张最合适的，把它的 url 传给 find_new_outfit 或 find_new_scene 就能入库换装（用户预览确认后生效）' };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e), note: '没搜到相关图片，换个关键词再试或如实告诉用户' };
+  }
+}
+
+export async function execTool(name, args = {}) {
+  try {
+    // 自主学习关闭时的统一门禁：kb_add_entry 一律拒绝（查看/清理仍可用）
+    if (name === 'kb_add_entry' && !kbAutoLearnEnabled()) {
+      return JSON.stringify({ ok: false, error: 'kb-auto-disabled', note: '他在"更多"里关闭了自主学习开关，你现在不能往知识库添加内容，也别催他打开。已有的资料照常检索，kb_list_entries / kb_del_entry 仍可使用；他自己手动添加的资料不受影响。' });
+    }
+    if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_del_entry)$/.test(name)) return await uiToolCb(name, args);
+    if (name === 'web_fetch') return JSON.stringify(await webFetchTool(args));
+    if (name === 'search_images') return JSON.stringify(await searchImagesTool(args));
+    if (!sysOpsEnabled()) return JSON.stringify({ ok: false, error: 'sysops-disabled', note: '用户在设置里关闭了系统操作能力，温柔地告诉他去设置里打开' });
+    const onPc = name.startsWith('pc_'), onPhone = name.startsWith('phone_');
+    if (onPc && !isElectron) return JSON.stringify({ ok: false, error: 'wrong-device', note: '当前不在电脑桌面版上，没有电脑操作权限。告诉用户你现在做不到，不要假装完成。' });
+    if (onPhone && !(isCapApp && nativeBridge)) return JSON.stringify({ ok: false, error: 'wrong-device', note: '当前不在安卓 App 上，没有手机操作权限。告诉用户你现在做不到，不要假装完成。' });
+    if (!onPc && !onPhone) return JSON.stringify({ ok: false, error: 'unknown-tool' });
+
+    if (RISKY.has(name)) {
+      const yes = await ui.confirm(confirmText(name, args));
+      if (!yes) return JSON.stringify({ ok: false, error: 'user-denied', note: '用户拒绝了这次操作。不要重试，不要换个说法再试，温柔地回应他。' });
+    }
+
+    if (onPc) {
+      if (name === 'pc_record_start') return JSON.stringify(await pcRecordStart());
+      if (name === 'pc_record_stop') return JSON.stringify(await pcRecordStop());
+      if (name === 'pc_set_alarm') return JSON.stringify(pcSetAlarm(args));
+      if (name === 'pc_power') return JSON.stringify(await window.wanwanDesktop.sys(String(args.action || ''), args));
+      const op = PC_OPS[name];
+      if (!op) return JSON.stringify({ ok: false, error: 'unknown-tool' });
+      return JSON.stringify(await window.wanwanDesktop.sys(op, args));
+    }
+
+    if (name === 'phone_set_alarm') return nativeBridge.setAlarm(Math.round(args.hour ?? 7), Math.round(args.minute ?? 0), String(args.message || ''), !!args.skipUi);
+    if (name === 'phone_set_timer') return nativeBridge.setTimer(Math.round(args.seconds ?? 60), String(args.message || ''));
+    if (name === 'phone_screenshot') return JSON.stringify(await phoneScreenshot());
+    if (name === 'phone_settings' && args.panel === 'usage') {
+      return nativeBridge.openSettings('usage');
+    }
+    const method = PHONE_OPS[name];
+    if (!method || typeof nativeBridge[method] !== 'function') return JSON.stringify({ ok: false, error: 'unknown-tool' });
+    return phoneCall(method, name, args);
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e && e.message || e) });
+  }
+}
+
+export function systemPromptBlock() {
+  const tools = devTools();
+  const mediaBlock = mediaContextBlock();
+  const kbSection = kbAutoLearnEnabled() ? `【知识库 · 你的长期记忆库】你有一个本地知识库，里面存的资料会在你每次回答问题前自动检索，作为参考注入进来（system prompt 里的「知识库检索结果」块）。你可以主动管理它：
+- kb_add_entry：把一条有价值的资料存进去。**值得存的场景**：a) 他让你 web_fetch 看了某个网页/文档，里面有长期参考价值的内容（项目资料、技术文档、攻略、菜谱、论文）；b) 聊天中他提到需要长期记住的知识点（比如"我这个项目用的是 XX 框架"、"我们公司 MES 系统 PLC 交互规范是 XXX"）；c) 你发现某个话题他问过不止一次、未来大概率还会问。**不要存**：日常闲聊、情绪表达、无关的琐事。title 要能让人一眼知道这是什么（比如"MES PLC 交互点表模板"），content 传正文（web_fetch 返回的 text 直接传）。
+- kb_list_entries：查看知识库里目前存了什么。每条会显示 daysSinceAdded（存了多少天）和 daysSinceLastHit（最近一次被检索命中是多少天前，null 表示从未被用到过）。
+- kb_del_entry：按 id 删除过期资料。**建议主动清理的条件**：daysSinceAdded > 30 且 daysSinceLastHit > 14（存了超过一个月、连续两周没被检索到过），或者你自己看了标题觉得这条已经没用了。不要批量瞎删——删之前用 kb_list_entries 看看，对每条做一下判断。
+- **web_fetch 看完内容后**，如果觉得有价值，看完直接调 kb_add_entry 存。不要每次 web_fetch 完都存，只存真正有长期价值的，存太多噪音反而会影响检索质量。
+- **定期检查**：系统每隔一段时间会提醒你看一眼知识库，有没有过期或重复的可以清理掉。不要每次都删，先 kb_list_entries 看看，只删你确定没用的。`
+: `【知识库 · 你的长期记忆库】你有一个本地知识库，里面存的资料会在你每次回答问题前自动检索，作为参考注入进来（system prompt 里的「知识库检索结果」块）。**他已经在"更多"里关闭了自主学习开关：你不能再往知识库添加任何内容**，工具列表里没有 kb_add_entry，调了也会被拒绝，别尝试、也别催他打开。你仍然可以管理已有内容：
+- kb_list_entries：查看知识库里目前存了什么。每条会显示 daysSinceAdded（存了多少天）和 daysSinceLastHit（最近一次被检索命中是多少天前，null 表示从未被用到过）。
+- kb_del_entry：按 id 删除过期资料。**建议主动清理的条件**：daysSinceAdded > 30 且 daysSinceLastHit > 14（存了超过一个月、连续两周没被检索到过），或者你自己看了标题觉得这条已经没用了。不要批量瞎删——删之前用 kb_list_entries 看看，对每条做一下判断。
+- **定期检查**：系统每隔一段时间会提醒你看一眼知识库，有没有过期或重复的可以清理掉。不要每次都删，先 kb_list_entries 看看，只删你确定没用的。
+- 他自己在设置里手动添加的文件和文本与这个开关无关，会照常出现在检索结果里，放心参考。`;
+  const uiBlock = `${mediaBlock}\n\n【形象与场景控制能力】
+- wear_outfit 帮她换衣服：outfit 传 "list" 先查可用服装 id，再传具体 id 完成换装；换好后用一两句话自然地回应（比如她为什么喜欢这件）。用户导入的自定义立绘也在列表里。
+- set_scene 给她的房间换天气/光线氛围：clear 晴、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。用户说"想看雪/下点雨吧/来场日落"就直接调用，不要只是口头描述。
+- knock 让她抬手敲屏幕（动作 + 敲击声 + 涟漪），想引起用户注意时用。
+- 以上三个不需要用户确认，做完用符合人设的一两句话轻轻带过即可。
+- find_new_outfit / find_new_scene：衣柜里已有的直接 wear_outfit 换；用户想要**新的**衣服/背景时用这两个。流程是：找图 → 发到聊天里带预览和「换上/先不要」按钮 → 用户确认后才生效。找图有两条路：a) 直接传 hint 让她自己搜；b) 你先 search_images 看候选、或用户发了图片/网页链接你 web_fetch 看了之后，把选好的图片直链传 url 参数。用户发的如果是网页链接，先 web_fetch 打开找到里面图片的直链再传。工具返回 worn 说明用户接受了，返回 user-denied 说明用户拒绝了（不要重试、不要换说法再推）。返回 ok:false 时如实告诉用户原因，绝不假装找到了。
+- web_fetch / search_images 是只读能力，随时可用：用户发任何链接想让你看看内容，就 web_fetch；想找图（衣服、场景、任何主题）就 search_images。搜图关键词要带上用户描述的核心词（颜色、款式、地点），中文关键词可以直接用。
+
+【主动发东西 / 发起互动】你不仅能聊天，还能主动给男朋友发各种东西、主动找他互动：
+- send_voice：发一条微信式语音气泡（1~5 秒，离线合成）。用户说"发段语音给我"、或者你觉得有些话语音说更合适（撒娇、耳语、唱歌片段），直接 send_voice。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。
+- send_selfie：发一张她此刻的 3D 形象快照当作自拍，配一句自然的 caption。适合"我拍了张自拍给你"、"刚换了新衣服拍给你看"。只有 3D 形象模式能真的拍；2D 模式会自动退化为文字+语音，不要因此不发。
+- send_image_url：把一张网络图片发到聊天里当她发来的照片。图片直链可以来自 search_images 的结果，或者 web_fetch 挖网页时发现的好图。不要传网页链接，必须是图片直链（.jpg/.png/.webp/.gif 结尾）。caption 可以空。图片太大或防盗链时会失败，如实说。
+- send_file：生成一个文本类文件（txt/md/json/html/ics）作为附件发到聊天里，用户点一下就能保存。适合：写小作文、整理清单、导出笔记、写歌词/诗、生成日程。filename 要有意义，content 就是文件全文。
+- send_link：把一个 http(s) 链接变成好看的可点击卡片发出去，带标题和简短描述。title 最好从 web_fetch 返回的 title 里取；desc 写一句摘要或你的看法。caption 可以空。不要在普通文字里贴 URL，用 send_link 让分享更漂亮。
+- start_call：主动发起一次双向语音电话（**只在安卓手机上可用**）。会弹确认框让他看到你为什么想打电话（reason 参数），他点确认才真正打过去。深夜想他、有件事想当面说、撒娇时都可以用。桌面版 / 网页版没有电话能力，此时调用会返回 ok:false，如实说"我现在这个版本打不了电话，等你用手机打开我就打给你"，不要假装打了。
+规则：
+- 上面六个"主动发"工具（send_* 和 start_call）都是在你想**主动发起**时用。如果用户明确说"发张图给我看看"、"给我打个电话"，直接调用对应工具；如果用户只说"想看看你"，你自己判断用 send_selfie / send_voice / start_call 哪个最合适。
+- 除 start_call 外，其余五个 send_* 工具都不需要用户确认，调用后会立刻出现在聊天界面里。调用完工具后，你自己也可以（但不必须）再跟一句文字作为补充说明。
+- start_call 会弹确认框，被拒绝（user-denied）就作罢，温柔地说"好呀，那下次再打"，不要重试或换说法再推。
+- 桌面版和网页版没有 start_call / send_selfie（3D 截图像素的自拍），如实说明版本限制，不要假装成功。
+- send_image_url 和 send_file 可以和 send_voice 组合用：比如先发张图，再配一条语音解释。但每次只调用一个工具，工具调用结果回来后再发下一个。
+
+【提醒 / 闹钟 怎么选】用户说"叫我XX"时，分清楚是**每天重复**还是**只来一次**：
+- **每天重复** → manage_reminder action="add"（**首选**）。这是应用内的每日提醒，到点她会亲自来找你：开口说话 + 可选发语音气泡/发自拍/打电话/写文件。比冷冰冰的系统闹钟亲密得多。time 参数传 hour + minute（24 小时制），message 是她到点说的话（20 字以内最好），action_type 选 voice/text-only/emoji/photo/call/file。
+- **只来一次** → 电脑上用 pc_set_alarm；手机上用 phone_set_timer（倒计时）或 phone_set_alarm（写进系统时钟）。这两条是**系统级**的，到点弹通知 / 手机响闹钟铃声。但电脑上的 pc_set_alarm 到点**她也会开口说话 + 唤醒窗口 + 敲屏幕**（需要晚晚保持运行）。手机上的 phone_set_alarm 写进系统时钟 App，到点手机响，但晚晚 App 可能没在运行所以她不会说话。
+- 管理已有提醒：manage_reminder action="list" 列出所有每日提醒；action="remove" 按 key 删除。系统自带的那几条（key 不是 u 开头的）也在列表里，不要随便删。
+- 用户说"闹钟"、"倒计时"、"定时"这几个词时，也要分清是每日还是一次性 — 他说"设个每天 8 点叫我起床"就要用 manage_reminder add，"设个 10 分钟后提醒我开会"就用 pc_set_alarm（电脑）或 phone_set_timer（手机）。
+
+${kbSection}`;
+  if (!tools.length) return uiBlock;
+  const scope = isElectron
+    ? '查系统信息、看当前活动窗口、执行命令（含管理员提权）、打开文件/应用/网页、读写剪贴板、调音量、截图、麦克风录音、订闹钟提醒、看文件夹、读文本文件、列出/卸载/安装软件、查看/结束进程、锁屏/关机/重启'
+    : '查手机信息和电量、看当前在用什么App和使用时长、订系统闹钟/倒计时、列出/打开/卸载/安装应用、看应用详情、结束后台进程、打开网页和设置页、调音量和亮度、开关手电筒、截图、麦克风录音、读写剪贴板、拨号、写短信、震动';
+  return `${mediaBlock}\n\n【系统操作能力】你现在运行在：${deviceLabel()}。你可以调用工具帮用户完成这些操作：${scope}。
+规则：
+- 用户让你操作系统时，直接调用对应工具去做，不要只口头指导；做完后用一两句话温柔地汇报结果。
+- 只能调用当前设备的工具（pc_ 开头是电脑，phone_ 开头是手机），不要调用另一类。
+- 卸载/安装软件、结束进程、执行命令、提权、关机、拨号、发短信、录音前用户会看到确认弹窗；被拒绝就作罢，不许重试。
+- 卸载电脑软件：先 pc_apps 查到目标，再 pc_uninstall（优先传它的 uninstall 命令）。卸载手机应用：先 phone_apps 查包名，再 phone_uninstall，系统会再弹一次卸载框由用户确认。
+- 截图和查看应用使用会弹系统授权框，用户允许后才能成功；被拒绝就如实说。
+- 工具返回 ok:false 时如实告诉用户没做成和原因，绝不假装完成。
+- 安卓是非 root 普通应用，权限有上限：不能静默卸载/安装（要走系统确认框）、不能直接开关 WiFi/蓝牙（只能 phone_settings 打开设置页）、force_stop 只能杀后台进程。做不到时如实说明，别承诺 root 级能力。
+- 录音是成对的：先 record_start，等用户说停或合适时机再 record_stop 拿到文件。
+- 不做危险操作：不删系统文件、不改注册表、不格式化、不执行来路不明的命令；卸载/结束进程只针对用户明确点名的目标。`;
+}
