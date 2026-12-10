@@ -93,6 +93,10 @@ export function openAuth() {
 export async function setWatch(on) {
   watchOn = !!on;
   savePref(watchOn);
+  // 安卓：同步开关到 SharedPreferences，让 MediaWatchService 后台能读到并发通知
+  if (isCapApp && nativeBridge && nativeBridge.setMediaWatchEnabled) {
+    try { nativeBridge.setMediaWatchEnabled(watchOn); } catch {}
+  }
   if (isElectron && window.wanwanDesktop && window.wanwanDesktop.setMediaWatch) {
     try { await window.wanwanDesktop.setMediaWatch(watchOn); } catch {}
   }

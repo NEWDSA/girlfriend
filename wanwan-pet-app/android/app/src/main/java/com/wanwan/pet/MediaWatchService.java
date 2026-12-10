@@ -7,14 +7,24 @@ import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.util.Base64;
+import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -22,12 +32,14 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 媒体监听陪伴：通过系统 MediaSession 感知其他 App（网易云/QQ音乐/爱优腾/B站等）
- * 正在播放的媒体元数据与播放状态，经 WanwanNative.pushToJs 回推前端。
- * 只读取系统公开的会话元数据，不访问任何 App 的私有文件或加密缓存。
- * 需要用户在系统设置授予"通知使用权"，服务由系统绑定，被杀后自动重建。
+ * 媒体监听陪伴：系统级后台进程，不依赖前端 WebView 是否存活。
+ * 两路输出：
+ *   1) 活跃时推给前端 WebView（evaluateJavascript），让前端做完整的 LLM 陪伴（前台体验）；
+ *   2) App 在后台时，自己直调 LLM API 发系统通知（周期性续聊 + 事件触发）。
  */
 public class MediaWatchService extends NotificationListenerService {
+
+    private static final String TAG = "MediaWatch";
 
     private static volatile MediaWatchService instance;
 
@@ -50,24 +62,24 @@ public class MediaWatchService extends NotificationListenerService {
         VIDEO_PKGS.add("com.google.android.youtube");   // YouTube
     }
 
+    // ---------- 会话管理 ----------
     private MediaSessionManager msm;
     private ComponentName listenerComponent;
     private MediaSessionManager.OnActiveSessionsChangedListener sessionsListener;
     private final Map<MediaController, MediaController.Callback> callbacks = new HashMap<>();
     private String lastPushKey = "";
+    private String prevState = "inactive";
+    private String prevTitle = "";
+
+    // ---------- 后台 LLM 周期续聊 ----------
+    private final Handler periodicHandler = new Handler(Looper.getMainLooper());
+    private long lastLlmNotifyAt = 0;
+    private static final long LLM_MIN_GAP_MS = 5 * 60 * 1000L;     // 5 分钟
+    private static final long LLM_MAX_GAP_MS = 8 * 60 * 1000L;     // 8 分钟
+    private long nextPeriodicAt = 0;
+    private boolean periodicScheduled = false;
 
     public static boolean isConnected() { return instance != null; }
-
-    /** 通知使用权是否已授予 */
-    public static boolean granted(Context ctx) {
-        try {
-            String flat = Settings.Secure.getString(
-                    ctx.getContentResolver(), "enabled_notification_listeners");
-            return flat != null && flat.contains(ctx.getPackageName());
-        } catch (Exception e) {
-            return false;
-        }
-    }
 
     @Override
     public void onListenerConnected() {
@@ -78,21 +90,26 @@ public class MediaWatchService extends NotificationListenerService {
         try {
             msm.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent);
             onSessionsChanged(msm.getActiveSessions(listenerComponent));
-        } catch (Exception ignored) {
-            // 权限被撤销等情况：静默等待下一次 onListenerConnected
-        }
+        } catch (Exception ignored) {}
+        // Service 连上了 → 启动后台周期续聊循环
+        scheduleNextPeriodic();
+        startPeriodicLoop();
     }
 
     @Override
     public void onListenerDisconnected() {
         cleanup();
         instance = null;
+        periodicHandler.removeCallbacksAndMessages(null);
+        periodicScheduled = false;
     }
 
     @Override
     public void onDestroy() {
         cleanup();
         instance = null;
+        periodicHandler.removeCallbacksAndMessages(null);
+        periodicScheduled = false;
         super.onDestroy();
     }
 
@@ -134,35 +151,221 @@ public class MediaWatchService extends NotificationListenerService {
         evaluate();
     }
 
-    /** 重新计算当前会话（活跃列表按最近播放排序，取第一个），状态/曲目变化才推送 */
+    /** 核心：重新计算当前会话，推前端 + 后台 LLM 事件触发 */
     private void evaluate() {
         List<MediaController> list;
-        try {
-            list = msm.getActiveSessions(listenerComponent);
-        } catch (Exception e) {
-            return;
-        }
+        try { list = msm.getActiveSessions(listenerComponent); } catch (Exception e) { return; }
+
         if (list == null || list.isEmpty()) {
             if (!"__none__".equals(lastPushKey)) {
                 lastPushKey = "__none__";
                 WanwanNative.pushToJs("window.__wanwanMediaUpdate && window.__wanwanMediaUpdate({active:false})");
             }
+            prevState = "inactive";
+            prevTitle = "";
             return;
         }
+
         JSONObject media = buildMediaJson(this, list.get(0));
         if (media == null) return;
         String key = media.optString("appPkg") + "|" + media.optString("title") + "|" + media.optString("state");
-        if (key.equals(lastPushKey)) return;
-        lastPushKey = key;
-        JSONObject wrap = new JSONObject();
-        try {
-            wrap.put("active", true);
-            wrap.put("media", media);
-        } catch (Exception ignored) {}
-        WanwanNative.pushToJs("window.__wanwanMediaUpdate && window.__wanwanMediaUpdate(" + wrap + ")");
+        String curTitle = media.optString("title", "");
+        String curState = media.optString("state", "unknown");
+
+        // 1) 推前端 WebView
+        if (!key.equals(lastPushKey)) {
+            lastPushKey = key;
+            JSONObject wrap = new JSONObject();
+            try {
+                wrap.put("active", true);
+                wrap.put("media", media);
+            } catch (Exception ignored) {}
+            WanwanNative.pushToJs("window.__wanwanMediaUpdate && window.__wanwanMediaUpdate(" + wrap + ")");
+        }
+
+        // 2) 后台 LLM 事件：App 在后台 + 陪伴开关开着 + 有变化
+        boolean bgReady = !FloatingPetService.appForeground
+                && WanwanNative.mediaWatchEnabled(this);
+        if (bgReady) {
+            String event = null;
+            if (!curState.equals(prevState)) {
+                if ("playing".equals(curState)) {
+                    event = "playing";   // 刚开场 / 从暂停恢复
+                } else if ("paused".equals(curState)) {
+                    event = "paused";
+                } else if ("stopped".equals(curState)) {
+                    event = "stopped";
+                }
+            } else if ("playing".equals(curState)
+                    && curTitle != null && !curTitle.equals(prevTitle)) {
+                event = "switch";
+            }
+            if (event != null) {
+                scheduleNextPeriodic();
+                fireBackgroundMediaChat(event, media);
+            }
+        }
+
+        prevState = curState;
+        prevTitle = curTitle;
     }
 
-    /** 前端主动查询的快照（WanwanNative.mediaWatchStatus 调用），服务未连接时也能用 */
+    // ============================================================
+    // 后台 LLM 直调
+    // ============================================================
+
+    /** 周期续聊循环：每 5-8 分钟检查一次，条件满足就 fireBackgroundMediaChat("periodic", ...) */
+    private void startPeriodicLoop() {
+        if (periodicScheduled) return;
+        periodicScheduled = true;
+        periodicHandler.post(new Runnable() {
+            @Override public void run() {
+                if (!WanwanNative.mediaWatchEnabled(MediaWatchService.this)) {
+                    scheduleNextPeriodic();
+                    periodicHandler.postDelayed(this, Math.max(30_000L, nextPeriodicAt - System.currentTimeMillis()));
+                    return;
+                }
+                JSONObject cur = currentMedia();
+                if (cur == null || !"playing".equals(cur.optString("state"))) {
+                    scheduleNextPeriodic();
+                    periodicHandler.postDelayed(this, Math.max(30_000L, nextPeriodicAt - System.currentTimeMillis()));
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                if (now >= nextPeriodicAt && !FloatingPetService.appForeground) {
+                    scheduleNextPeriodic();
+                    fireBackgroundMediaChat("periodic", cur);
+                }
+                periodicHandler.postDelayed(this, Math.max(30_000L, nextPeriodicAt - System.currentTimeMillis()));
+            }
+        });
+    }
+
+    private void scheduleNextPeriodic() {
+        nextPeriodicAt = System.currentTimeMillis()
+                + LLM_MIN_GAP_MS + (long)(Math.random() * (LLM_MAX_GAP_MS - LLM_MIN_GAP_MS));
+    }
+
+    private JSONObject currentMedia() {
+        List<MediaController> list;
+        try {
+            list = msm.getActiveSessions(listenerComponent);
+        } catch (Exception e) { return null; }
+        if (list == null || list.isEmpty()) return null;
+        return buildMediaJson(this, list.get(0));
+    }
+
+    /** 后台线程调 LLM API（OkHttp/任何依赖都不用，纯 HttpURLConnection） */
+    private void fireBackgroundMediaChat(final String trigger, final JSONObject media) {
+        if (System.currentTimeMillis() - lastLlmNotifyAt < 2 * 60 * 1000L) return;
+        new Thread(() -> {
+            try {
+                String[] cfg = WanwanNative.aiConfig(MediaWatchService.this);
+                if (cfg == null) {
+                    Log.w(TAG, "fireBackgroundMediaChat: no AI config, skip");
+                    return;
+                }
+                String reply = callLlm(cfg[0], cfg[1], cfg[2], trigger, media);
+                if (reply == null || reply.isEmpty()) return;
+                lastLlmNotifyAt = System.currentTimeMillis();
+                Notifier.show(MediaWatchService.this, "晚晚", reply);
+            } catch (Exception e) {
+                Log.w(TAG, "fireBackgroundMediaChat error", e);
+            }
+        }, "MediaWatch-LLM").start();
+    }
+
+    /** 原生层 /chat/completions 调用（minimal：model + messages + temperature + max_tokens） */
+    private String callLlm(String base, String model, String key, String trigger, JSONObject media) {
+        try {
+            String title = media.optString("title", "");
+            String artist = media.optString("artist", "");
+            String appName = media.optString("appName", "");
+            String kind = media.optString("kind", "music");
+            boolean isVideo = "video".equals(kind);
+
+            // 与聊天页共用完整人设、当天生活和记忆；追加通知场景的短句与能力边界
+            String sys = PersonaPrompt.forNotification(MediaWatchService.this);
+
+            // 精简的 user prompt：带媒体上下文 + 事件类型
+            StringBuilder user = new StringBuilder();
+            user.append("他正在").append(isVideo ? "看" : "听");
+            if (isVideo) {
+                user.append(title).append("（").append(appName).append("）");
+            } else {
+                user.append("《").append(title).append("》");
+                if (!artist.isEmpty()) user.append(" - ").append(artist);
+            }
+            user.append("。事件类型：");
+            switch (trigger) {
+                case "playing":   user.append("刚开始播放"); break;
+                case "switch":    user.append("切了/换了");   break;
+                case "paused":    user.append("暂停了");      break;
+                case "stopped":   user.append("播放完了");    break;
+                case "periodic":  user.append("一直在听/看"); break;
+                default:          user.append("状态变化");
+            }
+            user.append("。你想说什么？直接输出这句话本身。");
+
+            JSONArray msgs = new JSONArray();
+            msgs.put(new JSONObject().put("role", "system").put("content", sys));
+            msgs.put(new JSONObject().put("role", "user").put("content", user.toString()));
+
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            body.put("messages", msgs);
+            body.put("temperature", 1.0);
+            body.put("max_tokens", 80);
+
+            URL url = new URL(base + "/chat/completions");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Authorization", "Bearer " + key);
+
+            try (OutputStream os = conn.getOutputStream()) {
+                byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+                os.write(data);
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                Log.w(TAG, "LLM HTTP " + code);
+                return null;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            conn.disconnect();
+
+            JSONObject resp = new JSONObject(sb.toString());
+            JSONArray choices = resp.optJSONArray("choices");
+            if (choices == null || choices.length() == 0) return null;
+            JSONObject msg = choices.getJSONObject(0).optJSONObject("message");
+            if (msg == null) return null;
+            String text = msg.optString("content", "").trim();
+            // 清理可能的引号/markdown 包裹
+            text = text.replaceAll("^[\"「『]", "").replaceAll("[\"」』\\n\\r]+$", "").trim();
+            if (text.length() > 80) text = text.substring(0, 80) + "…";
+            return text.isEmpty() ? null : text;
+        } catch (Exception e) {
+            Log.w(TAG, "callLlm failed", e);
+            return null;
+        }
+    }
+
+    // ============================================================
+    // 媒体元数据组装（同之前，保持不变）
+    // ============================================================
+
+    /** 前端主动查询的快照（WanwanNative.mediaWatchStatus 调用） */
     public static JSONObject snapshot(Context ctx) {
         JSONObject out = new JSONObject();
         try {
@@ -170,25 +373,17 @@ public class MediaWatchService extends NotificationListenerService {
             boolean g = granted(ctx);
             out.put("granted", g);
             out.put("connected", instance != null);
-            if (!g) {
-                out.put("active", false);
-                return out;
-            }
+            if (!g) { out.put("active", false); return out; }
             try {
                 MediaSessionManager m = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
                 ComponentName cn = new ComponentName(ctx, MediaWatchService.class);
                 List<MediaController> list = m.getActiveSessions(cn);
-                if (list == null || list.isEmpty()) {
-                    out.put("active", false);
-                    return out;
-                }
+                if (list == null || list.isEmpty()) { out.put("active", false); return out; }
                 JSONObject media = buildMediaJson(ctx, list.get(0));
                 out.put("active", media != null);
                 if (media != null) out.put("media", media);
             } catch (SecurityException se) {
-                // 权限在查询瞬间被撤销
-                out.put("granted", false);
-                out.put("active", false);
+                out.put("granted", false); out.put("active", false);
             }
         } catch (Exception e) {
             try { out.put("ok", false); out.put("error", String.valueOf(e)); } catch (Exception ignored) {}
@@ -196,27 +391,26 @@ public class MediaWatchService extends NotificationListenerService {
         return out;
     }
 
-    // ---------- 媒体元数据组装 ----------
+    public static boolean granted(Context ctx) {
+        try {
+            String flat = Settings.Secure.getString(
+                    ctx.getContentResolver(), "enabled_notification_listeners");
+            return flat != null && flat.contains(ctx.getPackageName());
+        } catch (Exception e) { return false; }
+    }
 
     private static String stateOf(PlaybackState ps) {
         if (ps == null) return "unknown";
         switch (ps.getState()) {
-            case PlaybackState.STATE_PLAYING:
-            case PlaybackState.STATE_BUFFERING:
-            case PlaybackState.STATE_CONNECTING:
-            case PlaybackState.STATE_FAST_FORWARDING:
-            case PlaybackState.STATE_REWINDING:
-            case PlaybackState.STATE_SKIPPING_TO_NEXT:
+            case PlaybackState.STATE_PLAYING: case PlaybackState.STATE_BUFFERING:
+            case PlaybackState.STATE_CONNECTING: case PlaybackState.STATE_FAST_FORWARDING:
+            case PlaybackState.STATE_REWINDING: case PlaybackState.STATE_SKIPPING_TO_NEXT:
             case PlaybackState.STATE_SKIPPING_TO_PREVIOUS:
-            case PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM:
-                return "playing";
-            case PlaybackState.STATE_PAUSED:
-                return "paused";
-            case PlaybackState.STATE_STOPPED:
-            case PlaybackState.STATE_NONE:
+            case PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM: return "playing";
+            case PlaybackState.STATE_PAUSED: return "paused";
+            case PlaybackState.STATE_STOPPED: case PlaybackState.STATE_NONE:
             case PlaybackState.STATE_ERROR:
-            default:
-                return "stopped";
+            default: return "stopped";
         }
     }
 
@@ -224,9 +418,7 @@ public class MediaWatchService extends NotificationListenerService {
         try {
             return String.valueOf(ctx.getPackageManager()
                     .getApplicationLabel(ctx.getPackageManager().getApplicationInfo(pkg, 0)));
-        } catch (Exception e) {
-            return pkg;
-        }
+        } catch (Exception e) { return pkg; }
     }
 
     private static String metaString(MediaMetadata md, String key) {
@@ -234,12 +426,9 @@ public class MediaWatchService extends NotificationListenerService {
         try {
             String v = md.getString(key);
             return v == null ? "" : v.trim();
-        } catch (Exception e) {
-            return "";
-        }
+        } catch (Exception e) { return ""; }
     }
 
-    /** 封面压缩为 256px/JPEG dataURL，控制 evaluateJavascript 传输体积 */
     private static String artDataUrl(MediaMetadata md) {
         if (md == null) return null;
         Bitmap bmp = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
@@ -259,16 +448,13 @@ public class MediaWatchService extends NotificationListenerService {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos);
             byte[] bytes = baos.toByteArray();
-            // 超 60KB 再降一档质量
             if (bytes.length > 60 * 1024) {
                 baos.reset();
                 bmp.compress(Bitmap.CompressFormat.JPEG, 55, baos);
                 bytes = baos.toByteArray();
             }
             return "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP);
-        } catch (Exception e) {
-            return null;
-        }
+        } catch (Exception e) { return null; }
     }
 
     private static JSONObject buildMediaJson(Context ctx, MediaController c) {
@@ -299,8 +485,6 @@ public class MediaWatchService extends NotificationListenerService {
             String art = artDataUrl(md);
             if (art != null) o.put("art", art);
             return o;
-        } catch (Exception e) {
-            return null;
-        }
+        } catch (Exception e) { return null; }
     }
 }

@@ -80,7 +80,8 @@ public final class CallEngine {
                 if (n <= 0) continue;
                 for (int i = 0; i < n; i++) fbuf[i] = sbuf[i] / 32768f;
                 try {
-                    asr.feed(fbuf);
+                    // 短读时只送实际读到的样本，避免重复识别 fbuf 尾部残留
+                    asr.feed(fbuf, n);
                 } catch (Throwable t) { Log.w(TAG, "feed", t); }
                 // 打断：播放中连续 6 窗（约 200ms）检出语音，且 ASR 真的识别出文字才停播；
                 // 只看 VAD 能量会被她自己的回声误触发

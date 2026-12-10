@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.Window;
 import android.view.View;
+import android.view.WindowManager;
 
 import androidx.core.content.ContextCompat;
 
@@ -66,6 +67,10 @@ public class MainActivity extends BridgeActivity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
             decor.setSystemUiVisibility(ui);
         }
+        // 软键盘弹出时自动 resize WebView（而不是覆盖内容），适配沉浸式全屏
+        // IQOO 等自定义 ROM 上未声明时默认 adjustNothing，会导致输入法挡住输入框
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         // 初始图标：浅色背景默认配深色图标（会被 JS 在天气/昼夜切换时动态覆盖）
         setSystemBarAppearance(true);
 
@@ -88,6 +93,11 @@ public class MainActivity extends BridgeActivity {
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             need.add(Manifest.permission.RECORD_AUDIO);
+        }
+        // Android 12+ 连接蓝牙耳机做通话音频路由需要此权限（运行时申请，拒绝也不影响外放）
+        if (Build.VERSION.SDK_INT >= 31
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            need.add(Manifest.permission.BLUETOOTH_CONNECT);
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             need.add(Manifest.permission.ACCESS_FINE_LOCATION);
@@ -138,10 +148,11 @@ public class MainActivity extends BridgeActivity {
                 try {
                     SherpaAsr asr = new SherpaAsr();
                     final String[] finalText = new String[1];
-                    asr.start(getApplicationContext(), new SherpaAsr.Listener() {
+                    SherpaAsr.initOnce(getApplicationContext());
+                    asr.startSession(new SherpaAsr.Listener() {
                         @Override public void onPartial(String t) { android.util.Log.i("WanwanDebug", "asr partial: " + t); }
                         @Override public void onFinal(String t) { finalText[0] = t; android.util.Log.i("WanwanDebug", "asr final: " + t); }
-                    });
+                    }, false);
                     // 读 v_dbg.wav（TTS 合成的"你好呀我是晚晚"）跳过 44 字节头，回灌 ASR
                     java.io.File f = new java.io.File(getCacheDir(), "voice/v_dbg.wav");
                     java.io.FileInputStream in = new java.io.FileInputStream(f);
@@ -165,7 +176,12 @@ public class MainActivity extends BridgeActivity {
                             }
                         }
                     }
-                    Thread.sleep(2500);
+                    if (rate == 16000 && idx > 0) asr.feed(win, idx);
+                    Thread.sleep(300);
+                    float[] tailSilence = new float[SherpaAsr.WINDOW];
+                    for (int z = 0; z < 5; z++) asr.feed(tailSilence, tailSilence.length);
+                    String tail = asr.flush();
+                    if (!tail.isEmpty()) finalText[0] = tail;
                     asr.stop();
                     android.util.Log.i("WanwanDebug", "asr loopback done, final=" + finalText[0]);
                 } catch (Throwable e) {

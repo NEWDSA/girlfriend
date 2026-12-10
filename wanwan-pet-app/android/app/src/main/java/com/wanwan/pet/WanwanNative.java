@@ -18,6 +18,7 @@ import android.hardware.camera2.CameraManager;
 import android.media.AudioManager;
 import android.media.MediaRecorder;
 import android.net.Uri;
+import android.util.Log;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
@@ -336,6 +337,26 @@ public class WanwanNative {
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
 
+    /**
+     * 预热 ASR 模型：后台线程加载一次 SherpaAsr 并立即释放，
+     * 让 Android page cache 把 ~190MB 模型文件缓存住，
+     * 真正按住说话时 asr.start() 就不需要从磁盘慢读了。
+     * 前端进入聊天页时调用，异步不阻塞。
+     */
+    private static volatile boolean asrWarmed = false;
+    @JavascriptInterface
+    public void warmupAsr() {
+        if (!ModelManager.groupReady("asr") || asrWarmed) return;
+        new Thread(() -> {
+            try {
+                // 只加载 recognizer 到 page cache，不创建/释放识别 stream，避免与正式说话抢状态
+                SherpaAsr.initOnce(ctx);
+                asrWarmed = true;
+                Log.i("WanwanNative", "ASR warmup done (page cache hot)");
+            } catch (Throwable t) { Log.w("WanwanNative", "ASR warmup failed", t); }
+        }, "wwp-asr-warmup").start();
+    }
+
     @JavascriptInterface
     public String startVoiceInput() {
         try {
@@ -466,6 +487,41 @@ public class WanwanNative {
                 File f = new File(dir, filename);
                 try (FileOutputStream fo = new FileOutputStream(f)) {
                     fo.write(text.getBytes("UTF-8"));
+                }
+                o.put("ok", true);
+                o.put("path", f.getAbsolutePath());
+            }
+            return o.toString();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    // 保存二进制文件到手机本地 Downloads 目录（图片、音频等，base64 输入）
+    @JavascriptInterface
+    public String saveBinaryFile(String filename, String mimeType, String base64) {
+        try {
+            if (filename == null || filename.isEmpty()) filename = "wanwan_" + System.currentTimeMillis() + ".bin";
+            if (mimeType == null || mimeType.isEmpty()) mimeType = "application/octet-stream";
+            byte[] data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
+            JSONObject o = new JSONObject();
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return err("insert-failed");
+                try (OutputStream os = ctx.getContentResolver().openOutputStream(uri)) {
+                    if (os != null) os.write(data);
+                }
+                o.put("ok", true);
+                o.put("path", Environment.DIRECTORY_DOWNLOADS + "/" + filename);
+            } else {
+                File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (dir == null) dir = new File(ctx.getFilesDir(), "Downloads");
+                if (!dir.exists()) dir.mkdirs();
+                File f = new File(dir, filename);
+                try (FileOutputStream fo = new FileOutputStream(f)) {
+                    fo.write(data);
                 }
                 o.put("ok", true);
                 o.put("path", f.getAbsolutePath());
@@ -946,6 +1002,87 @@ public class WanwanNative {
             start(i);
             return ok();
         } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    /** 前端同步"媒体陪伴开关"到 SharedPreferences，供 MediaWatchService 后台读取 */
+    @JavascriptInterface
+    public void setMediaWatchEnabled(boolean on) {
+        ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                .putBoolean("media_watch_on", on).apply();
+    }
+
+    /** Service 侧查询开关状态（静态，Service 随时可调用） */
+    public static boolean mediaWatchEnabled(Context ctx) {
+        return ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE)
+                .getBoolean("media_watch_on", false);
+    }
+
+    /** 前端把当前启用的 LLM API 配置同步到 SharedPreferences，供后台 Service 直调 */
+    @JavascriptInterface
+    public void setAiConfig(String base, String model, String key) {
+        String cleanBase = base == null ? "" : base.replaceAll("/+$", "");
+        ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                .putString("ai_base", cleanBase)
+                .putString("ai_model", model == null ? "" : model)
+                .putString("ai_key", key == null ? "" : key)
+                .putLong("ai_config_at", System.currentTimeMillis())
+                .apply();
+    }
+
+    /** 前端同步聊天同款完整人设、当天生活、记忆与近期话语，供后台 Service 使用 */
+    @JavascriptInterface
+    public void setNativePersona(String json) {
+        try {
+            PersonaPrompt.saveSnapshot(ctx, json);
+        } catch (Exception e) {
+            Log.w("WanwanNative", "setNativePersona failed", e);
+        }
+    }
+
+    /** Service 侧读取 LLM API 配置；返回 null 表示未配置 */
+    public static String[] aiConfig(Context ctx) {
+        android.content.SharedPreferences sp = ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE);
+        String base = sp.getString("ai_base", "");
+        String model = sp.getString("ai_model", "");
+        String key = sp.getString("ai_key", "");
+        if (base.isEmpty() || model.isEmpty() || key.isEmpty()) return null;
+        return new String[]{base, model, key};
+    }
+
+    // ---------- 后台语音陪伴 ----------
+    @JavascriptInterface
+    public String startBackgroundVoice() {
+        try {
+            // 通话中禁止启动后台语音——两个 CallEngine 同时跑会叠音
+            if (CallActivity.active()) return err("通话中无法启动后台语音");
+            // 权限：RECORD_AUDIO 没授权直接拒绝（Service 不能弹权限框，只能 Activity 来）
+            if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return err("请先在设置里授权麦克风");
+            }
+            String[] cfg = aiConfig(ctx);
+            if (cfg == null) return err("请先在设置页配置 AI 模型");
+            if (!SherpaAsr.ready(ctx)) return err("ASR 模型未就绪");
+            if (!SherpaTts.ready()) return err("TTS 模型未就绪");
+            Intent i = new Intent(ctx, BackgroundVoiceService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i);
+            else ctx.startService(i);
+            return ok();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public String stopBackgroundVoice() {
+        try {
+            Intent i = new Intent(ctx, BackgroundVoiceService.class);
+            ctx.stopService(i);
+            return ok();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public boolean backgroundVoiceRunning() {
+        return BackgroundVoiceService.instance != null;
     }
 
     // ---------- 使用时长守护：连着玩满阈值就提醒 ----------

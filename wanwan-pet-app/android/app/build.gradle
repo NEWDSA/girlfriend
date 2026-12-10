@@ -7,8 +7,8 @@ android {
         applicationId "com.wanwan.pet"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.2.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // sherpa-onnx AAR 只带 arm/x86 的 native 库，限定 abi 减小包体并避免缺库崩溃
         ndk {

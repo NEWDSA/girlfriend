@@ -1,4 +1,4 @@
-import { createPet, saveCustomModel, clearCustomModel } from './scene.js';
+import { createPet, saveCustomModel, deleteCustomModel, listModels, setModelDefault, getModelDefault } from './scene.js';
 import { createWeather } from './weather.js';
 import { createAvatar2D, OUTFITS2D, CUSTOM2D, registerCustom2D } from './avatar2d.js';
 import * as brain from './brain.js';
@@ -6,13 +6,14 @@ import * as life from './life.js';
 import { getTtsConfig, setTtsConfig, testTts, speakText, initTts, neuralAvailable, neuralVoices, nativeEngineReady, speakNative } from './tts.js';
 import * as nvoice from './native-voice.js';
 import { notify, wakePet, isElectron, isCapApp, isPhoneApp, isOverlayWeb, nativeBridge, enterDesktopPet, setDesktopMode, showMainWindow, getDesktopMode, onPetState, androidOverlay, androidOverlayState, androidServiceStart, setOverlayFocus } from './platform.js';
-import { sysOpsEnabled, setSysOpsEnabled, setSystemUi, deviceLabel, setUiToolHandler, setPcAlarmCb, kbAutoLearnEnabled } from './system.js';
+import { sysOpsEnabled, setSysOpsEnabled, setSystemUi, deviceLabel, setUiToolHandler, setPcAlarmCb, kbAutoLearnEnabled, gameWriteEnabled } from './system.js';
 import { pickFiles, imageAttachment, videoAttachment, fileAttachment, readFileText, FILE_ACCEPT } from './attach.js';
 import * as kb from './kb.js';
 import { localCommand } from './commands.js';
 import * as wxApi from './weather-api.js';
 import * as wardrobe from './wardrobe.js';
 import * as mediaWatch from './media-watch.js';
+import * as creations from './creations.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -20,6 +21,21 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('wwp-' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('wwp-' + k, JSON.stringify(v)); } catch {} },
 };
+
+/** 把聊天同款人设、当天状态和记忆同步给原生后台 Service（后台无法执行 WebView JS） */
+function syncNativePersona() {
+  // 悬浮窗可能是独立 WebView，不能用它自己的 localStorage 覆盖主界面的记忆快照
+  if (isOverlayWeb || !nativeBridge) return;
+  try {
+    const cfg = brain.getApi();
+    if (cfg?.base && cfg?.key && cfg?.model) {
+      nativeBridge.setAiConfig(cfg.base, cfg.model, cfg.key);
+    }
+    if (nativeBridge.setNativePersona) {
+      nativeBridge.setNativePersona(brain.getNativePersonaSync());
+    }
+  } catch {}
+}
 
 const PET_ONLY = new URLSearchParams(location.search).get('mode') === 'pet';
 // Windows 主窗口：沉浸舞台 + 底部悬浮条 + 右侧抽屉，和手机端彻底两种样子
@@ -431,6 +447,7 @@ function renderPetWeather(w) {
 function say(text, expr = 'neutral', hold = 6000, opts = {}) {
   lastSay = Date.now();
   life.rememberLine(text);
+  syncNativePersona();
   bubble.hidden = false;
   bubble.classList.add('on');
   if (expr) pet?.setExpression(expr, Math.max(1800, hold));
@@ -792,6 +809,9 @@ function scheduleLocalReminder({ hour, minute, minutes, msg }) {
 
 let sheetOpenedAt = 0;
 let sheetHistoryPushed = false;
+// 换装 / 聊天页关闭时的清理钩子。closeSheet 里会读取，必须先声明，否则抛 ReferenceError 导致弹层关不掉
+let _owCleanup = null;
+let _chatCleanup = null;
 function onSheetPop() {
   // 安卓返回键 / 浏览器后退：先摘掉监听再关页，避免 closeSheet 里 history.back 递归
   window.removeEventListener('popstate', onSheetPop);
@@ -816,8 +836,10 @@ function openSheet(title, html, cls = '') {
     if (Date.now() - sheetOpenedAt < 400) { e && e.preventDefault && e.preventDefault(); return; }
     closeSheet();
   };
-  // 聊天/全屏页 pet 已被遮住，不再切 peek；其他弹层仍保持原 peek 行为
-  $('#pet').classList.toggle('peek', !cls.includes('chat-sheet') && !cls.includes('full-sheet') && cls && !DESKTOP_APP);
+  // 聊天/全屏/换装页 pet 位置不变（本身 dock 上方小卡或页面已遮住），其他弹层让 pet peek 到左边避让
+  const hidePetForMore = cls.includes('more-sheet');
+  $('#pet').classList.toggle('peek', !hidePetForMore && !cls.includes('chat-sheet') && !cls.includes('full-sheet') && !cls.includes('outfit-sheet') && cls && !DESKTOP_APP);
+  document.body.classList.toggle('more-open', hidePetForMore);
   document.body.classList.add('sheet-open');
   document.body.classList.remove('full-open');
   if (cls.includes('chat-sheet') && !DESKTOP_APP) document.body.classList.add('chat-open');
@@ -838,10 +860,15 @@ function openSheet(title, html, cls = '') {
 
 function closeSheet() {
   const s = $('#sheet');
+  const bd = $('#sheetBackdrop');
   s.classList.remove('on');
-  $('#sheetBackdrop').classList.remove('on');
+  bd.classList.remove('on');
+  // 先立刻把遮罩和 sheet 都设为不拦截事件，防止过渡动画期间继续吞 dock 上的按钮点击
+  bd.style.pointerEvents = 'none';
+  s.style.pointerEvents = 'none';
   document.body.classList.remove('sheet-open');
   document.body.classList.remove('chat-open');
+  document.body.classList.remove('more-open');
   document.body.classList.remove('full-open');
   document.body.classList.remove('ow-open');
   // 有压栈历史时先摘监听再后退，popstate 触发时监听已不存在，不会递归关页
@@ -851,8 +878,13 @@ function closeSheet() {
     history.back();
   }
   if (_owCleanup) { _owCleanup(); _owCleanup = null; }
+  if (_chatCleanup) { _chatCleanup(); _chatCleanup = null; }
   setTimeout(() => {
-    s.hidden = true; $('#sheetBackdrop').hidden = true;
+    s.hidden = true; bd.hidden = true;
+    bd.style.pointerEvents = '';
+    s.style.pointerEvents = '';
+    // 彻底清空 sheet 的 class，防止 outfit-sheet / chat-sheet 等特殊样式残留
+    s.className = 'sheet';
     s.innerHTML = '<div class="sheet-head"><h3 id="sheetTitle"></h3><button id="sheetClose" aria-label="关闭">×</button></div><div id="sheetBody"></div>';
     // innerHTML 重建会换掉按钮节点，必须重新绑定，否则下一次点 × 没反应
     $('#sheetClose').onclick = closeSheet;
@@ -920,11 +952,10 @@ function enterTab(name) {
   host.hidden = false;
   body.classList.add('tab-' + name);
 
-  const activePage = document.getElementById({ chat:'pageChat', fit:'pageFit', feed:'pageFeed' }[name]);
+  const activePage = document.getElementById({ chat:'pageChat', feed:'pageFeed' }[name]);
   if (activePage) { activePage.hidden = false; activePage.classList.add('on'); }
 
   if (name === 'chat') initChatPage();
-  else if (name === 'fit') initFitPage();
   else if (name === 'feed') initFeedPage();
 }
 
@@ -941,13 +972,14 @@ function initChatPage() {
     $('#emojiBtn').innerHTML = ICON.smile;
     $('#plusBtn').innerHTML = ICON.plus;
     _wireChatCommon();
+    nvoice.warmupAsr(); // 首次进入聊天页就后台预热 ASR 模型，减少按住说话延迟
   }
 
   // 每次进入都刷新消息
   const scroll = $('#chatScroll');
   scroll.innerHTML = '';
   if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-  chatLog.forEach(m => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location }));
+  chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, quote: m.quote, _restoreIdx: i }));
   syncAttBar();
   plusLabels();
   renderAttPreview();
@@ -1032,6 +1064,7 @@ function _wireChatCommon() {
     $$('#modelPicker [data-pick]').forEach(b => {
       b.onclick = () => {
         brain.setActiveId(b.dataset.pick);
+        syncNativePersona();
         $('#chatNet').textContent = brain.apiReady() ? 'AI 在线' : '本地';
         plusLabels();
         syncAttBar();
@@ -1139,62 +1172,6 @@ function _wireChatCommon() {
   // 状态条
   const net = $('#chatNet');
   net.textContent = brain.apiReady() ? 'AI 在线' : '本地';
-}
-
-// ---------- 换装 page ----------
-function initFitPage() {
-  $('#pageFit').hidden = false;
-  const body = $('#fitBody');
-  const current = store.get(avatarMode === '2d' ? 'outfit2d' : 'outfit', 'cream');
-
-  if (avatarMode === '2d') {
-    const all2d = OUTFITS2D.concat(CUSTOM2D.map(c => ({ id: c.id, name: c.name, tag: '自定义', src: c.src })));
-    body.innerHTML = `
-      <p style="margin: 4px 2px 14px; font-size: 12px; color: #8a6f5c;">她想穿给你看。选一件吧。</p>
-      <div class="outfit-grid">
-        ${all2d.map(o => `
-          <button class="outfit-card ${o.id === current ? 'active' : ''}" data-outfit2d="${o.id}">
-            <img class="thumb2d" src="${o.src || `assets2d/${o.id}.webp`}" alt="${o.name}" draggable="false">
-            <span class="oname">${o.name} · ${o.tag}</span>
-            <span class="osel">穿着中</span>
-          </button>`).join('')}
-      </div>`;
-  } else {
-    body.innerHTML = `
-      <p style="margin: 4px 2px 14px; font-size: 12px; color: #8a6f5c;">她想穿给你看。选一件吧。</p>
-      <div class="outfit-grid">
-        ${Object.entries(OUT_TINTS).map(([id, o]) => `
-          <button class="outfit-card ${id === current ? 'active' : ''}" data-outfit="${id}">
-            <span class="swatch" style="--c:${o.color}"></span>
-            <span class="oname">${o.name}</span>
-            <span class="osel">穿着中</span>
-          </button>`).join('')}
-      </div>`;
-  }
-
-  // 绑定点击
-  body.querySelectorAll('[data-outfit]').forEach(btn => {
-    btn.onclick = () => {
-      const id = btn.dataset.outfit;
-      setOutfit(id);
-      body.querySelectorAll('[data-outfit]').forEach(b => b.classList.toggle('active', b.dataset.outfit === id));
-      const lines = {
-        cream: '这件软软的，像刚晒过太阳。', sakura: '粉色…会不会太甜了？',
-        mist: '蓝色安静一点，画画的时候穿刚好。', lavender: '紫色少见吧？我今天想特别一点。',
-        suit: '墨色这件是见甲方才穿的。今天？今天只想穿给你看。',
-      };
-      say(lines[id] || '换好了。', id === 'suit' ? 'shy' : 'happy', 5200, { tap: true });
-      pop();
-    };
-  });
-  body.querySelectorAll('[data-outfit2d]').forEach(btn => {
-    btn.onclick = () => {
-      const id = btn.dataset.outfit2d;
-      setOutfit2D(id);
-      body.querySelectorAll('[data-outfit2d]').forEach(b => b.classList.toggle('active', b.dataset.outfit2d === id));
-      say('好，换这件。稍等～', 'happy', 4200, { tap: true });
-    };
-  });
 }
 
 // ---------- 投喂互动 page（轮播式） ----------
@@ -1517,20 +1494,32 @@ async function saveTextToLocal(filename, text) {
   }
 }
 
+let _msgIdxSeq = 0;
 function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
   const voice = opts.voice || null;
   const kind = opts.kind || null;
+  const quote = opts.quote || null;
+  let _idx = -1;
   if (record) {
+    _idx = chatLog.length;
     const entry = { text, who, atts: atts && atts.length ? atts : undefined };
     if (voice) entry.voice = voice;
     if (kind) entry.kind = kind;
     if (opts.location) entry.location = opts.location;
+    if (quote) entry.quote = quote;
     chatLog.push(entry); persistChat();
+  } else if (opts._restoreIdx != null) {
+    _idx = opts._restoreIdx;
+  } else {
+    _idx = chatLog.length - 1;
   }
   const scroll = $('#chatScroll');
   if (!scroll) return;
   const wrap = document.createElement('div');
   wrap.className = 'msg ' + who;
+  wrap.dataset.idx = _idx;
+  // 长按/右键弹出消息操作菜单（引用、删除等）
+  bindMsgLongPress(wrap);
   // 通话记录：居中一行，不进她的对话语气
   if (kind === 'call') {
     const line = document.createElement('div');
@@ -1611,7 +1600,22 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     img.className = 'att-photo';
     img.src = opts.photo;
     img.alt = '照片';
+    img.style.cursor = 'zoom-in';
+    img.onclick = ev => { ev.stopPropagation(); openImageLightbox([{ src: opts.photo, name: '照片' }], 0); };
     b.appendChild(img);
+  }
+  // 引用气泡：前置在消息顶部
+  if (quote && quote.text) {
+    const qb = document.createElement('div');
+    qb.className = 'quote-bubble';
+    const qwho = document.createElement('div');
+    qwho.className = 'qb-who';
+    qwho.textContent = (quote.who === 'me' ? '你' : '晚晚') + ' 引用';
+    const qtxt = document.createElement('div');
+    qtxt.className = 'qb-text';
+    qtxt.textContent = quote.text.length > 80 ? quote.text.slice(0, 80) + '…' : quote.text;
+    qb.append(qwho, qtxt);
+    b.appendChild(qb);
   }
   let proposeAtt = null;
   if (atts && atts.length) {
@@ -1623,7 +1627,27 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
         img.className = a.proposeId ? 'att-thumb propose-img' : 'att-thumb';
         img.src = a.thumb || '';
         img.alt = a.name;
-        if (a.srcKey) wardrobe.loadImg(a.srcKey).then(src => { if (src && document.contains(img)) img.src = src; });
+        img.style.cursor = 'zoom-in';
+        img.dataset.name = a.name || '图片';
+        // 收集所有大图源用于 lightbox 滑动切换
+        const collectAllImages = () => {
+          const imgs = [...scroll.querySelectorAll('.att-thumb, .att-photo')];
+          return imgs.map((el, idx) => ({
+            src: el.src,
+            name: el.dataset.name || el.alt || '图片',
+            idx,
+          })).filter(x => x.src && !x.src.startsWith('data:,') && x.src.length > 10);
+        };
+        img.onclick = ev => {
+          ev.stopPropagation();
+          const all = collectAllImages();
+          const clicked = all.findIndex(x => x.src === img.src || x.idx === all.length - 1);
+          if (clicked >= 0) openImageLightbox(all, clicked);
+          else openImageLightbox(all, 0);
+        };
+        if (a.srcKey) wardrobe.loadImg(a.srcKey).then(src => {
+          if (src && document.contains(img)) { img.src = src; }
+        });
         aw.appendChild(img);
         if (a.proposeId) proposeAtt = a;
       } else {
@@ -1659,6 +1683,280 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
   wrap.appendChild(b);
   scroll.appendChild(wrap);
   scroll.scrollTop = scroll.scrollHeight;
+}
+
+// ---------- 消息长按菜单 / 删除 / 引用 ----------
+function bindMsgLongPress(wrap) {
+  let pressTimer = null, startX = 0, startY = 0, fired = false;
+  const start = (x, y) => {
+    fired = false;
+    startX = x; startY = y;
+    if (pressTimer) clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => {
+      fired = true;
+      const r = wrap.getBoundingClientRect();
+      openMsgMenu(Number(wrap.dataset.idx), r.left + r.width / 2, r.top + r.height / 2);
+    }, 550);
+  };
+  const move = (x, y) => {
+    if (!pressTimer) return;
+    if (Math.abs(x - startX) > 6 || Math.abs(y - startY) > 6) {
+      clearTimeout(pressTimer); pressTimer = null;
+    }
+  };
+  const end = () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } };
+  wrap.addEventListener('pointerdown', e => { if (e.pointerType === 'mouse' && e.button !== 2) return; start(e.clientX, e.clientY); });
+  wrap.addEventListener('pointermove', e => move(e.clientX, e.clientY));
+  wrap.addEventListener('pointerup', end);
+  wrap.addEventListener('pointercancel', end);
+  wrap.addEventListener('pointerleave', end);
+  wrap.addEventListener('contextmenu', e => {
+    const idx = Number(wrap.dataset.idx);
+    if (!isNaN(idx) && idx >= 0) {
+      e.preventDefault();
+      openMsgMenu(idx, e.clientX, e.clientY);
+    }
+  });
+  // 吞掉长按后的合成 click（避免误触图片打开 lightbox）
+  wrap.addEventListener('click', e => {
+    if (fired) { e.stopPropagation(); e.preventDefault(); fired = false; }
+  }, true);
+}
+
+function openMsgMenu(idx, x, y) {
+  if (idx < 0 || idx >= chatLog.length) return;
+  closeMsgMenu();
+  const entry = chatLog[idx];
+  const menu = document.createElement('div');
+  menu.className = 'msg-menu';
+  const mask = document.createElement('div');
+  mask.className = 'msg-menu-mask';
+  document.body.append(mask, menu);
+
+  // 菜单项：引用、删除此条、清空全部
+  const items = [
+    { icon: ICON.quote, label: '引用这条消息', action: () => { quoteMessage(idx); } },
+    { icon: ICON.trash, label: '删除这一条', action: () => { deleteMsgAt(idx); } },
+    { icon: ICON.broom, label: '清空全部记录', danger: true, action: () => { clearAllChat(); } },
+  ];
+  menu.innerHTML = items.map(it => `
+    <button type="button" class="${it.danger ? 'danger' : ''}" data-mm="${it.label}">${it.icon}<span>${it.label}</span></button>
+  `).join('');
+  menu.querySelectorAll('button').forEach((btn, i) => {
+    btn.onclick = () => { items[i].action(); closeMsgMenu(); };
+  });
+
+  // 定位
+  const mw = 220, mh = items.length * 52 + 16;
+  const sw = window.innerWidth, sh = window.innerHeight;
+  let l = Math.min(Math.max(x - mw / 2, 12), sw - mw - 12);
+  let t = Math.min(Math.max(y - mh / 2, 60), sh - mh - 12);
+  menu.style.left = l + 'px';
+  menu.style.top = t + 'px';
+  // 轻微弹入动画
+  menu.classList.add('on');
+
+  mask.onclick = closeMsgMenu;
+  document.addEventListener('keydown', _msgMenuEsc, { once: true });
+}
+function _msgMenuEsc(e) { if (e.key === 'Escape') closeMsgMenu(); }
+function closeMsgMenu() {
+  document.querySelectorAll('.msg-menu, .msg-menu-mask').forEach(el => el.remove());
+  document.removeEventListener('keydown', _msgMenuEsc);
+}
+
+function deleteMsgAt(idx) {
+  if (idx < 0 || idx >= chatLog.length) return;
+  chatLog.splice(idx, 1);
+  persistChat();
+  // 重建整个聊天列表（简单可靠，避免维护 DOM idx 和数组 idx 的同步）
+  const scroll = $('#chatScroll');
+  if (!scroll) return;
+  scroll.innerHTML = '';
+  chatLog.forEach((m, i) => {
+    const opts = { _restoreIdx: i };
+    if (m.voice) opts.voice = m.voice;
+    if (m.kind) opts.kind = m.kind;
+    if (m.location) opts.location = m.location;
+    if (m.quote) opts.quote = m.quote;
+    // photo 不持久化，恢复时跳过
+    addMsg(m.text, m.who, false, m.atts || null, opts);
+  });
+  toast('已删除');
+}
+
+function clearAllChat() {
+  if (!confirm('确定清空全部聊天记录？这个不能撤销。')) return;
+  chatLog.length = 0;
+  persistChat();
+  const scroll = $('#chatScroll');
+  if (scroll) scroll.innerHTML = '';
+  toast('聊天记录已清空');
+}
+
+// ---------- 引用消息（选中消息 → 输入框上方气泡 → 发送时带上） ----------
+let _pendingQuote = null;
+function quoteMessage(idx) {
+  if (idx < 0 || idx >= chatLog.length) return;
+  const m = chatLog[idx];
+  if (!m.text && !(m.atts && m.atts.length)) { toast('这条消息没有可引用的内容'); return; }
+  _pendingQuote = { who: m.who, text: m.text || (m.atts && m.atts.map(a => a.name).join(', ')) || '' };
+  toast('已引用，现在说话就会带上');
+  // 聚焦输入框
+  const inp = $('#chatInput');
+  if (inp) inp.focus();
+  renderQuoteBar();
+}
+function clearPendingQuote() { _pendingQuote = null; renderQuoteBar(); }
+function renderQuoteBar() {
+  let bar = $('#quoteBar');
+  if (!_pendingQuote) { if (bar) { bar.remove(); } return; }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'quoteBar';
+    bar.className = 'quote-bar';
+    // 插到 composer 前面
+    const c = $('#composer'); if (c) c.parentElement.insertBefore(bar, c);
+  }
+  const txt = (_pendingQuote.text || '').length > 60 ? _pendingQuote.text.slice(0, 60) + '…' : (_pendingQuote.text || '（图片/文件）');
+  bar.innerHTML = `
+    <div class="qb-left">
+      <span class="qb-line"></span>
+      <div class="qb-main">
+        <b>${_pendingQuote.who === 'me' ? '你' : '晚晚'} 引用</b>
+        <span>${esc(txt)}</span>
+      </div>
+    </div>
+    <button type="button" id="quoteBarClose" aria-label="取消引用">×</button>
+  `;
+  $('#quoteBarClose').onclick = clearPendingQuote;
+}
+
+// ---------- 图片全屏预览（lightbox） ----------
+let _lb = null;
+function openImageLightbox(images, startIdx = 0) {
+  if (!images || !images.length) return;
+  closeImageLightbox();
+  const lb = document.createElement('div');
+  lb.className = 'lightbox';
+  lb.innerHTML = `
+    <button class="lb-close" aria-label="关闭">×</button>
+    <button class="lb-prev" aria-label="上一张">${ICON.chevronL}</button>
+    <button class="lb-next" aria-label="下一张">${ICON.chevronR}</button>
+    <div class="lb-stage"><img id="lbImg" alt="预览"></div>
+    <div class="lb-foot">
+      <span id="lbIdx">${startIdx + 1} / ${images.length}</span>
+      <button id="lbSave" class="lb-save">${ICON.download}<span>保存</span></button>
+    </div>
+  `;
+  document.body.appendChild(lb);
+  _lb = { el: lb, images, idx: startIdx, scale: 1, tx: 0, ty: 0 };
+  lb.classList.add('on');
+  lb.querySelector('.lb-close').onclick = closeImageLightbox;
+  lb.querySelector('.lb-prev').onclick = () => { _lb.idx = (_lb.idx - 1 + images.length) % images.length; _lb.scale = 1; _lb.tx = 0; _lb.ty = 0; renderLightboxImg(); };
+  lb.querySelector('.lb-next').onclick = () => { _lb.idx = (_lb.idx + 1) % images.length; _lb.scale = 1; _lb.tx = 0; _lb.ty = 0; renderLightboxImg(); };
+  lb.onclick = e => { if (e.target === lb || e.target.classList.contains('lb-stage')) closeImageLightbox(); };
+  document.addEventListener('keydown', _lbKeyNav);
+  // 双指缩放 + 拖拽
+  setupLightboxGestures(lb);
+  // 点击保存
+  $('#lbSave').onclick = () => saveLightboxImage();
+  renderLightboxImg();
+}
+function _lbKeyNav(e) {
+  if (!_lb) return;
+  if (e.key === 'Escape') closeImageLightbox();
+  else if (e.key === 'ArrowLeft') { _lb.idx = (_lb.idx - 1 + _lb.images.length) % _lb.images.length; _lb.scale = 1; _lb.tx = 0; _lb.ty = 0; renderLightboxImg(); }
+  else if (e.key === 'ArrowRight') { _lb.idx = (_lb.idx + 1) % _lb.images.length; _lb.scale = 1; _lb.tx = 0; _lb.ty = 0; renderLightboxImg(); }
+}
+function closeImageLightbox() {
+  if (!_lb) return;
+  document.removeEventListener('keydown', _lbKeyNav);
+  _lb.el.classList.remove('on');
+  setTimeout(() => { if (_lb && _lb.el && _lb.el.parentNode) _lb.el.parentNode.removeChild(_lb.el); _lb = null; }, 240);
+}
+function renderLightboxImg() {
+  if (!_lb) return;
+  const img = _lb.el.querySelector('#lbImg');
+  const foot = _lb.el.querySelector('#lbIdx');
+  img.src = _lb.images[_lb.idx].src;
+  foot.textContent = `${_lb.idx + 1} / ${_lb.images.length}`;
+  img.style.transform = `translate(${_lb.tx}px, ${_lb.ty}px) scale(${_lb.scale})`;
+}
+function setupLightboxGestures(lb) {
+  const img = lb.querySelector('#lbImg');
+  let pinchStartDist = 0, pinchStartScale = 1, panStartX = 0, panStartY = 0, panStartTx = 0, panStartTy = 0, dragging = false;
+  lb.addEventListener('pointerdown', e => {
+    if (_lb.scale > 1) {
+      dragging = true; panStartX = e.clientX; panStartY = e.clientY;
+      panStartTx = _lb.tx; panStartTy = _lb.ty;
+      img.setPointerCapture(e.pointerId);
+    }
+  });
+  lb.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    _lb.tx = panStartTx + (e.clientX - panStartX);
+    _lb.ty = panStartTy + (e.clientY - panStartY);
+    renderLightboxImg();
+  });
+  lb.addEventListener('pointerup', () => { dragging = false; });
+  lb.addEventListener('dblclick', e => {
+    if (_lb.scale > 1) { _lb.scale = 1; _lb.tx = 0; _lb.ty = 0; }
+    else { _lb.scale = 2.2; }
+    renderLightboxImg();
+  });
+  // 滚轮缩放（桌面端）
+  lb.addEventListener('wheel', e => {
+    e.preventDefault();
+    const delta = e.deltaY > 0 ? -0.15 : 0.15;
+    _lb.scale = Math.max(1, Math.min(4, _lb.scale + delta));
+    if (_lb.scale === 1) { _lb.tx = 0; _lb.ty = 0; }
+    renderLightboxImg();
+  }, { passive: false });
+}
+async function saveLightboxImage() {
+  if (!_lb) return;
+  const item = _lb.images[_lb.idx];
+  const src = item.src;
+  const name = (item.name || '图片.jpg').replace(/[^\w.\-]/g, '_');
+  // dataURL：直接 decode 成 Blob 保存
+  if (src.startsWith('data:')) {
+    const m = src.match(/^data:(image\/\w+);base64,(.*)$/);
+    if (!m) return toast('图片格式不支持');
+    const mime = m[1], b64 = m[2];
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: mime });
+    await saveBlobToLocal(name, blob);
+  } else {
+    // URL 图片：fetch
+    try {
+      const resp = await fetch(src);
+      const blob = await resp.blob();
+      await saveBlobToLocal(name, blob);
+    } catch { toast('下载失败，可能是网络图片'); }
+  }
+}
+async function saveBlobToLocal(filename, blob) {
+  // 安卓走原生 bridge
+  if (isCapApp && nativeBridge && nativeBridge.saveBinaryFile) {
+    try {
+      const arr = new Uint8Array(await blob.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+      const b64 = btoa(bin);
+      const j = JSON.parse(nativeBridge.saveBinaryFile(filename, blob.type || 'image/jpeg', b64) || '{}');
+      if (j.ok) { toast('已保存到：' + (j.path || 'Downloads')); return; }
+    } catch {}
+  }
+  // 桌面/Web 退化
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  toast('已触发下载');
 }
 
 // ---------- 语音气泡播放 ----------
@@ -1775,6 +2073,10 @@ function mediaSheetBodyHtml() {
       <div class="media-switch-text"><b>陪伴模式</b><small>打开后她能知道你在听什么歌、看什么剧，随时陪你聊</small></div>
       <label class="switch"><input type="checkbox" id="mediaSwitch" ${on ? 'checked' : ''}><i></i></label>
     </div>
+    <div class="switch-row media-switch" ${isCapApp && mediaWatch.watchSupported() ? '' : 'hidden'}>
+      <div class="media-switch-text"><b>后台语音陪伴</b><small>App 在后台时她也能听你说话，随时语音回复你（常驻通知栏）</small></div>
+      <label class="switch"><input type="checkbox" id="bgVoiceSwitch" ${store.get('bgVoiceOn', false) ? 'checked' : ''}><i></i></label>
+    </div>
     <div class="media-auth" ${needAuth ? '' : 'hidden'}>
       <p>安卓需要授予<b>通知使用权</b>才能读取系统播放状态。只会获取歌名/剧名和播放状态，不读取通知内容，也不碰其他 App 的文件。</p>
       <button type="button" class="media-auth-btn" id="mediaAuthBtn">去系统设置授权</button>
@@ -1790,6 +2092,22 @@ function bindMediaSheetEvents() {
     await mediaWatch.setWatch(sw.checked);
     toast(sw.checked ? '陪伴模式打开啦' : '陪伴模式已关');
     refreshMediaSheet();
+  };
+  const bgSw = $('#bgVoiceSwitch');
+  if (bgSw) bgSw.onchange = async () => {
+    store.set('bgVoiceOn', bgSw.checked);
+    if (!bgSw.checked) {
+      try { nativeBridge.stopBackgroundVoice && nativeBridge.stopBackgroundVoice(); } catch {}
+      toast('后台语音陪伴已关闭');
+      return;
+    }
+    // 启动前同步 AI 配置、完整人设和最新记忆（Service 启动时要读）
+    syncNativePersona();
+    try {
+      const r = nativeBridge.startBackgroundVoice && JSON.parse(nativeBridge.startBackgroundVoice());
+      if (r && r.ok) toast('后台语音陪伴启动啦，通知栏会常驻一条');
+      else { bgSw.checked = false; store.set('bgVoiceOn', false); toast('启动失败：' + (r?.msg || '未知错误')); }
+    } catch (e) { bgSw.checked = false; store.set('bgVoiceOn', false); toast('启动失败：' + e.message); }
   };
   const authBtn = $('#mediaAuthBtn');
   if (authBtn) authBtn.onclick = () => {
@@ -1867,6 +2185,10 @@ function syncComposer() {
   if (!inp || inp.tagName !== 'TEXTAREA') return;
   inp.style.height = 'auto';
   inp.style.height = Math.min(inp.scrollHeight, 96) + 'px';
+  // textarea 增高后 chat-scroll 可用空间被压缩，最后一条消息可能被 composer 遮挡，
+  // 等 flex 布局稳定后补一次滚到底
+  const sc = $('#chatScroll');
+  if (sc) requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
 }
 
 function plusLabels() {
@@ -1891,6 +2213,12 @@ const ICON = {
   person: `<svg ${SVG_ATTR}><circle cx="12" cy="8.4" r="3.8"/><path d="M4.9 20.2a7.6 7.6 0 0 1 14.2 0"/></svg>`,
   speaker: `<svg ${SVG_ATTR}><path d="M4.2 9.4v5.2h3.4l4.6 3.8V5.6L7.6 9.4z"/><path d="M15.4 9.2a4 4 0 0 1 0 5.6M17.9 6.7a7.5 7.5 0 0 1 0 10.6"/></svg>`,
   location: `<svg ${SVG_ATTR}><path d="M12 21.8s-6.8-6.2-6.8-11.2a6.8 6.8 0 0 1 13.6 0c0 5-6.8 11.2-6.8 11.2z"/><circle cx="12" cy="10.6" r="2.6"/></svg>`,
+  quote: `<svg ${SVG_ATTR}><path d="M7 7h3v4H7c0 2 1 3 3 3"/><path d="M14 7h3v4h-3c0 2 1 3 3 3"/></svg>`,
+  trash: `<svg ${SVG_ATTR}><path d="M3.4 6h17.2"/><path d="M8.2 6V4.6a1.4 1.4 0 0 1 1.4-1.4h4.8a1.4 1.4 0 0 1 1.4 1.4V6"/><path d="M6.6 6.4l1 12.2a1.6 1.6 0 0 0 1.6 1.4h5.6a1.6 1.6 0 0 0 1.6-1.4l1-12.2"/></svg>`,
+  broom: `<svg ${SVG_ATTR}><path d="M14 4.6a2.8 2.8 0 0 1 4 4L7.4 19.2l-3.6-3.6z"/><path d="M7.4 19.2l-.8 1.4a1.2 1.2 0 0 0 1.6-1.6z"/></svg>`,
+  chevronL: `<svg ${SVG_ATTR}><path d="m15 6-6 6 6 6"/></svg>`,
+  chevronR: `<svg ${SVG_ATTR}><path d="m9 6 6 6-6 6"/></svg>`,
+  download: `<svg ${SVG_ATTR}><path d="M12 3.4v11.2"/><path d="m7.6 10.4 4.4 4.4 4.4-4.4"/><path d="M4.2 17v2a1.6 1.6 0 0 0 1.6 1.6h12.4A1.6 1.6 0 0 0 19.8 19v-2"/></svg>`,
 };
 
 const EMOJIS = ['😀','😂','🥰','😍','😘','🤗','😊','😉','😌','🤔','😏','😳','🥺','😢','😭','😤','😡','🙄','😅','🤣','🙂','😇','🤩','😜','🤭','😬','😮','🙃','😎','🥳','😋','🤤','👍','👏','🙏','💪','❤️','💔','💕','🌹','🎂','🎉','✨','🔥','💯','🍚','☕','🌙','⭐','🐱','🐶','🌸','🍉','🧸'];
@@ -1943,7 +2271,7 @@ function openChat() {
     </div>`, 'chat-sheet');
   setTimeout(() => {
     if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-    chatLog.forEach(m => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location }));
+    chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, quote: m.quote, _restoreIdx: i }));
     syncAttBar();
     plusLabels();
     renderAttPreview();
@@ -1966,6 +2294,8 @@ function openChat() {
       syncComposer();
     };
     inp.oninput = syncComposer;
+    // 从小游戏退出后，安卓 WebView 偶发"点输入框却不聚焦、键盘不弹"。点击时若没聚焦就显式聚焦一次兜底
+    inp.addEventListener('pointerup', () => { if (document.activeElement !== inp) inp.focus(); });
     var doSend = () => {
       if (typeof form.requestSubmit === 'function') form.requestSubmit();
       else form.dispatchEvent(new Event('submit', { cancelable: true }));
@@ -1992,6 +2322,10 @@ function openChat() {
       var el = $(sel), was = el.hidden;
       hidePanels(sel);
       el.hidden = !was;
+      // panel 高度变化后，聊天区域空间变了，消息需要重新滚到底
+      requestAnimationFrame(() => {
+        var sc = $('#chatScroll'); if (sc) sc.scrollTop = sc.scrollHeight;
+      });
     };
     $('#plusBtn').onclick = () => togglePanel('#plusPanel');
     $('#emojiBtn').onclick = () => togglePanel('#emojiPanel');
@@ -2022,6 +2356,7 @@ function openChat() {
       $$('#modelPicker [data-pick]').forEach(b => {
         b.onclick = () => {
           brain.setActiveId(b.dataset.pick);
+        syncNativePersona();
           $('#chatNet').textContent = brain.apiReady() ? 'AI 在线' : '本地';
           plusLabels();
           syncAttBar();
@@ -2112,6 +2447,27 @@ function openChat() {
         else toast('没听清，再说一遍？');
       }
     });
+
+    // ---- 键盘弹出/收起 + 窗口 resize 时补一次滚到底 ----
+    // 安卓 WebView 用 visualViewport，桌面/旧系统 fallback 到 window.resize
+    var scrollToBottomSoon = () => {
+      var sc = $('#chatScroll');
+      if (!sc) return;
+      // 两次 rAF：等 flex 布局完全稳定后再读 scrollHeight
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        sc.scrollTop = sc.scrollHeight;
+      }));
+    };
+    var _vvResize = scrollToBottomSoon;
+    var _winResize = scrollToBottomSoon;
+    var _vv = window.visualViewport;
+    if (_vv) _vv.addEventListener('resize', _vvResize);
+    window.addEventListener('resize', _winResize);
+    // 同步到全局清理钩子
+    _chatCleanup = () => {
+      if (_vv) _vv.removeEventListener('resize', _vvResize);
+      window.removeEventListener('resize', _winResize);
+    };
   }, 70);
 }
 
@@ -2270,7 +2626,9 @@ window.__wanwanTick = async () => {
 async function sendToHer(text, atts = []) {
   life.note('chat');
   const meta = atts.map(a => ({ kind: a.kind, name: a.name, thumb: a.thumb }));
-  addMsg(text, 'me', true, meta);
+  const quote = _pendingQuote ? { ..._pendingQuote } : null;
+  _pendingQuote = null; renderQuoteBar();
+  addMsg(text, 'me', true, meta, quote ? { quote } : {});
   if (atts.length && !brain.apiReady()) toast('本地模式看不了附件，去设置里配一个 AI 模型吧');
   typing(true);
   const learned = brain.learnFromUser(text);
@@ -2318,106 +2676,65 @@ async function sendToHer(text, atts = []) {
   }
   pop();
   if (learned) toast('她记住了 ' + learned + ' 件关于你的事');
-  brain.learnFromChat(chatLog).then(n => { if (n) toast('她记住了 ' + n + ' 件关于你的事'); });
+  brain.learnFromChat(chatLog).then(n => {
+    if (n) toast('她记住了 ' + n + ' 件关于你的事');
+    syncNativePersona();
+  });
   if (r.act === 'outfits') setTimeout(openOutfits, 600);
   if (r.act === 'schedule') setTimeout(openSchedule, 600);
 }
 
 // ---------- outfits ----------
-// ---------- 换装：dock 上方居中聚焦轮播（2D/3D 共用一套机制） ----------
-let _owCleanup = null;
-function _openOutfitCarousel({ items, currentId, renderCard, onPick }) {
-  // 每次打开先解绑上一轮挂在 window 上的监听，避免残留
-  if (_owCleanup) { _owCleanup(); _owCleanup = null; }
-
+// ---------- 换装：横向可滚动卡片 + CSS scroll-snap，一张卡点一次就穿上 ----------
+function _openOutfitStrip({ items, currentId, renderCard, onPick }) {
   const startIndex = Math.max(0, items.findIndex(o => o.id === currentId));
   openSheet('换装', `
-    <div class="ow">
-      <p class="ow-hint">左右滑动挑选，点中间卡片穿上</p>
-      <div class="ow-viewport" id="owViewport">
-        <div class="ow-track" id="owTrack">
-          ${items.map((o, i) => renderCard(o, o.id === currentId)).join('')}
-        </div>
+    <div class="ow-strip">
+      <p class="ow-hint">左右滑动浏览，点一下就穿上</p>
+      <div class="ow-scroll" id="owScroll">
+        ${items.map((o, i) => renderCard(o, o.id === currentId)).join('')}
       </div>
       <div class="ow-dots" id="owDots">${items.map((_, i) => `<i data-i="${i}"></i>`).join('')}</div>
     </div>
   `, 'outfit-sheet');
   document.body.classList.add('ow-open');
 
-  const viewport = $('#owViewport');
-  const track = $('#owTrack');
-  const dots = $('#owDots');
-  const cards = [...track.children];
-  const dotEls = [...dots.children];
-  let cur = startIndex;
-  let dragging = false, startX = 0, startOffset = 0, suppressClick = false;
+  const scroll = $('#owScroll');
+  const cards = [...scroll.children];
+  const dotEls = [...$('#owDots').children];
+  const cardW = () => cards[0]?.getBoundingClientRect().width || 160;
 
-  // 几何：卡片宽 56%、两侧各 7% 间距，单件占 70% 视口宽
-  const layout = () => {
-    const V = viewport.clientWidth;
-    if (!V) return;
-    const cardW = cards[0].getBoundingClientRect().width || V * 0.56;
-    const step = cardW + V * 0.14;
-    const offset = V / 2 - cardW / 2 - cur * step;
-    track.style.transform = `translateX(${offset}px)`;
-    cards.forEach((c, i) => c.classList.toggle('curr', i === cur));
-    dotEls.forEach((d, i) => d.classList.toggle('on', i === cur));
-  };
-  const goTo = i => { cur = Math.max(0, Math.min(i, items.length - 1)); layout(); };
+  // 滚到当前穿着的那张
+  requestAnimationFrame(() => {
+    const gap = 12;
+    scroll.scrollTo({ left: startIndex * (cardW() + gap), behavior: 'auto' });
+  });
 
+  // 点卡片 → 直接穿上（不管当前位置，一次点一次生效）
   cards.forEach((card, i) => {
     card.addEventListener('click', () => {
-      if (suppressClick) return;          // 拖拽结束的合成 click 不触发换装
-      if (i !== cur) { goTo(i); return; } // 侧边卡片：先居中，再点一次才穿上
       onPick(items[i]);
       cards.forEach((c, j) => c.classList.toggle('wearing', j === i));
+      scroll.scrollTo({ left: i * (cardW() + 12), behavior: 'smooth' });
     });
   });
-  dotEls.forEach(d => d.addEventListener('click', () => goTo(+d.dataset.i)));
+  // 点 dot → 滚动到对应位置（只浏览，不换装）
+  dotEls.forEach((d, i) => d.addEventListener('click', () => {
+    scroll.scrollTo({ left: i * (cardW() + 12), behavior: 'smooth' });
+  }));
 
-  // 拖拽：与投喂轮播同一套 touch/mouse 事件模型
-  const onDown = e => {
-    dragging = true;
-    startX = e.touches ? e.touches[0].clientX : e.clientX;
-    startOffset = parseFloat(track.style.transform.match(/-?[\d.]+/)?.[0] || 0);
-    track.classList.add('dragging');
-  };
-  const onMove = e => {
-    if (!dragging) return;
-    const cx = e.touches ? e.touches[0].clientX : e.clientX;
-    track.style.transform = `translateX(${startOffset + (cx - startX)}px)`;
-  };
-  const onUp = e => {
-    if (!dragging) return;
-    dragging = false;
-    track.classList.remove('dragging');
-    const cx = e.changedTouches ? e.changedTouches[0].clientX : e.clientX;
-    const dx = cx - startX;
-    if (dx > 30) { goTo(cur - 1); suppressClick = true; setTimeout(() => { suppressClick = false; }, 60); }
-    else if (dx < -30) { goTo(cur + 1); suppressClick = true; setTimeout(() => { suppressClick = false; }, 60); }
-    else layout();
-  };
-  const onResize = () => layout();
-  viewport.addEventListener('touchstart', onDown, { passive: true });
-  viewport.addEventListener('touchmove', onMove, { passive: true });
-  viewport.addEventListener('touchend', onUp);
-  viewport.addEventListener('mousedown', onDown);
-  window.addEventListener('mousemove', onMove);
-  window.addEventListener('mouseup', onUp);
-  window.addEventListener('resize', onResize);
-  _owCleanup = () => {
-    window.removeEventListener('mousemove', onMove);
-    window.removeEventListener('mouseup', onUp);
-    window.removeEventListener('resize', onResize);
-  };
-  requestAnimationFrame(layout);
+  // 滚动时更新 dot 高亮（scroll-snap 吸附后会停在某张卡）
+  scroll.addEventListener('scroll', () => {
+    const idx = Math.round(scroll.scrollLeft / (cardW() + 12));
+    dotEls.forEach((d, j) => d.classList.toggle('on', j === idx));
+  }, { passive: true });
 }
 
 function openOutfits() {
   if (avatarMode === '2d') { openOutfits2D(); return; }
   const current = store.get('outfit', 'cream');
   const items = Object.entries(OUT_TINTS).map(([id, o]) => ({ id, name: o.name, color: o.color }));
-  _openOutfitCarousel({
+  _openOutfitStrip({
     items, currentId: current,
     renderCard: (o, wearing) => `
       <button class="ow-card ${wearing ? 'wearing' : ''}" type="button">
@@ -2436,6 +2753,7 @@ function openOutfits() {
       };
       say(lines[o.id] || '换好了。', o.id === 'suit' ? 'shy' : 'happy', 5200, { tap: true });
       pop();
+      closeSheet();
     },
   });
 }
@@ -2443,7 +2761,7 @@ function openOutfits() {
 function openOutfits2D() {
   const current = store.get('outfit2d', 'casual');
   const all2d = OUTFITS2D.concat(CUSTOM2D.map(c => ({ id: c.id, name: c.name, tag: '自定义', src: c.src })));
-  _openOutfitCarousel({
+  _openOutfitStrip({
     items: all2d, currentId: current,
     renderCard: (o, wearing) => `
       <button class="ow-card ${wearing ? 'wearing' : ''}" type="button">
@@ -2454,8 +2772,10 @@ function openOutfits2D() {
     onPick: o => {
       store.set('outfit2d', o.id);
       pet2d?.setOutfit(o.id);
+      toast(`换好了 · ${o.name}`);
       say(`换好了，${o.name}。喜欢吗？`, 'shy', 5200, { tap: true });
       pop();
+      closeSheet();
     },
   });
 }
@@ -2604,6 +2924,7 @@ function openSchedule() {
       };
     });
   };
+  renderSchedItems(); // 打开 sheet 时立即填充列表（之前漏了这行，导致塌缩）
   $('#addRemind').onclick = () => {
     editIdx = -1;
     $('#sfTime').value = '12:00';
@@ -2901,9 +3222,16 @@ function applyFraming() {
 
 function setMini(on) {
   if (on && !$('#sheet').hidden) closeSheet();
+  // 兜底：不管 sheet 状态，确保所有弹层相关的 body class 和 backdrop 都清掉
+  document.body.classList.remove('sheet-open', 'chat-open', 'more-open', 'full-open', 'ow-open');
+  const bd = $('#sheetBackdrop');
+  if (bd) { bd.classList.remove('on'); bd.hidden = true; bd.style.pointerEvents = ''; }
+  const s = $('#sheet');
+  if (s && !s.hidden) { s.classList.remove('on'); s.hidden = true; s.className = 'sheet'; }
   store.set('mini', on);
   document.body.classList.toggle('mini-mode', on);
   $('#pet').classList.toggle('mini', on);
+  $('#pet').classList.remove('peek');
   if (on) {
     renderToday();
     bubble.classList.remove('on');
@@ -3287,32 +3615,98 @@ function proactiveLoop() {
   });
 }
 
-// ---------- 媒体陪伴监听：检测播放/切歌 → 触发 fireProactive('media') ----------
+// ---------- 媒体陪伴独立主动互动（不走全局 fireProactive 频率限制） ----------
+let lastMediaChatAt = 0;
+let nextPeriodicAt = 0;                    // 下次周期性续聊的时间点（触发时预设，避免每次重算随机）
+const MEDIA_GAP_EVENT = 2 * 60000;         // 事件触发（开场/切歌/状态变化）最小间隔
+const MEDIA_PERIODIC_MIN = 5 * 60000;      // 周期性续聊最小间隔
+const MEDIA_PERIODIC_MAX = 8 * 60000;      // 周期性续聊最大间隔
+function scheduleNextPeriodic() {
+  nextPeriodicAt = Date.now() + MEDIA_PERIODIC_MIN + Math.random() * (MEDIA_PERIODIC_MAX - MEDIA_PERIODIC_MIN);
+}
+
+async function fireMediaChat(trigger, extraSys) {
+  if (talking) return; // 她正在说话就跳过本次，避免打断
+  const now = Date.now();
+  // 事件触发走统一冷却，周期性的由 scheduleNextPeriodic 预设时间点控制
+  if (trigger !== 'periodic' && now - lastMediaChatAt < MEDIA_GAP_EVENT) return;
+  lastMediaChatAt = now;
+  // 每次搭话（无论事件还是周期性）后都重设下次续聊时间
+  scheduleNextPeriodic();
+  let r = null;
+  try { r = await brain.proactiveChat('media', { extraSys: extraSys || '' }); } catch {}
+  if (!r) {
+    try { r = life.composeProactive('media'); } catch {}
+  }
+  if (!r) return;
+  life.rememberLine(r.t);
+  const kindMap = {
+    start: '陪他开始听', switch: '陪他切歌',
+    pause: '关心一下暂停', resume: '陪他继续', end: '陪他听完',
+    periodic: '陪着聊两句', seek: '注意到他跳进度',
+  };
+  life.logEvent('媒体陪伴主动搭话（' + (kindMap[trigger] || trigger) + '）');
+  addMsg(r.t, 'her');
+  if (document.hidden) { notify('晚晚', r.t); }
+  else { say(r.t, r.e, 6500, { tap: true }); pop(); }
+}
+
 function startMediaProactive() {
-  let prevActive = false;
+  let prevState = 'inactive';
   let prevTitle = '';
-  let lastMediaFire = 0;
-  const MIN_MEDIA_GAP = 2 * 60000; // 两次 media 主动开口至少间隔 2 分钟，避免切歌就刷屏
+  let prevPosition = -1;
+
   mediaWatch.onUpdate((state) => {
-    if (!mediaWatch.watchEnabled()) { prevActive = false; prevTitle = ''; return; }
-    if (!state || !state.media) return;
-    const now = Date.now();
+    if (!mediaWatch.watchEnabled()) { prevState = 'inactive'; prevTitle = ''; prevPosition = -1; return; }
+    if (!state || !state.media) { prevState = 'inactive'; return; }
     const m = state.media;
-    const meaningful = (() => {
-      // 刚开始播放（从 inactive 变 active）
-      if (!prevActive && state.active && m.state === 'playing') return true;
-      // 切了新歌/新剧
-      if (state.active && prevActive && m.title && m.title !== prevTitle && m.state === 'playing') return true;
-      return false;
-    })();
-    prevActive = !!state.active;
-    prevTitle = state.active ? (m.title || '') : '';
-    if (!meaningful) return;
-    if (now - lastMediaFire < MIN_MEDIA_GAP) return;
-    lastMediaFire = now;
-    // fireProactive 内部还会校验 talking / sheet 打开 / 90 秒冷却 / 频率上限，这里只负责派发
-    fireProactive('media').catch(() => {});
+    const wasActive = prevState !== 'inactive';
+    const nowActive = !!state.active;
+    const titleChanged = m.title && m.title !== prevTitle;
+
+    if (!wasActive && nowActive && m.state === 'playing') {
+      // 刚开场：从 inactive → playing
+      fireMediaChat('start', '他刚开始播放，主动搭第一句话，自然顺着内容开场。');
+    } else if (nowActive && wasActive && titleChanged && m.state === 'playing') {
+      // 切歌/换剧
+      fireMediaChat('switch', '他切了一首新歌/新剧，顺着新的内容搭话。');
+    } else if (m.state === 'paused' && prevState !== 'paused' && prevState !== 'inactive') {
+      // 暂停
+      fireMediaChat('pause', '他把播放暂停了，可以自然关心一下，比如"怎么停啦？"或者"要去忙别的吗？"语气轻轻的，别逼他回答。');
+    } else if (m.state === 'playing' && prevState === 'paused') {
+      // 恢复播放
+      fireMediaChat('resume', '他又继续播放了，可以自然接一句，比如"又回来啦~"或者"继续听呀"。');
+    } else if (m.state === 'stopped' && prevState === 'playing') {
+      // 播放完了
+      fireMediaChat('end', '他听完了/看完了，可以说"这首好听吗？"或者"这集看爽了？"简短就行。');
+    } else if (m.state === 'playing' && prevPosition >= 0) {
+      // 大幅跳进度（快进/快退超过 30 秒）
+      const jump = Math.abs(m.position - prevPosition);
+      if (jump > 30000) {
+        fireMediaChat('seek', '他跳了一下进度（可能快进到高潮或者跳过一段），可以顺势搭话，比如"跳到哪儿啦？"');
+      }
+    }
+
+    prevState = m.state;
+    prevTitle = nowActive ? (m.title || '') : '';
+    prevPosition = nowActive ? m.position : -1;
   });
+
+  // 周期性续聊：播放中每隔 5-8 分钟随机搭一句话，让她全程有存在感
+  setInterval(() => {
+    if (!mediaWatch.watchEnabled()) return;
+    const st = mediaWatch.currentMediaState();
+    if (!st || !st.active || !st.media || st.media.state !== 'playing') return;
+    const now = Date.now();
+    if (now < nextPeriodicAt) return;
+    const m = st.media;
+    const isVideo = m.kind === 'video';
+    fireMediaChat('periodic',
+      `他正在${isVideo ? '看' : '听'}${m.title}，已经持续播放好一阵子了。` +
+      `自然地顺着当前内容搭一句话，可以聊聊氛围、节奏、歌词/台词、或者简单陪一句。` +
+      `不要说"我一直在听你..."这种，就像自然而然想到什么说什么。1~2 句，口语化。`
+    );
+  }, 30000);
 }
 
 // 知识库定期清理：每 7 天触发一次，让她自己 kb_list_entries + kb_del_entry
@@ -3374,6 +3768,22 @@ function bindGlobalControls() {
 }
 
 async function boot() {
+  // visualViewport 监听：软键盘弹出/收起时动态更新 --vv-h
+  // 双重保险：AndroidManifest 已加 adjustResize，但某些 ROM WebView 的 100dvh 不跟随软键盘
+  (function initVvHeight() {
+    const setVv = () => {
+      const vv = window.visualViewport;
+      const h = vv ? vv.height : window.innerHeight;
+      document.documentElement.style.setProperty('--vv-h', h + 'px');
+    };
+    setVv();
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', setVv);
+      window.visualViewport.addEventListener('scroll', setVv);
+    }
+    window.addEventListener('resize', setVv);
+  })();
+
   await loadPortraits2D();
   // 恢复待确认的换装/换场景提案（重开聊天后按钮还在）
   const savedProp = store.get('proposal', null);
@@ -3396,8 +3806,11 @@ async function boot() {
   if (mediaWatch.watchSupported() && mediaWatch.watchEnabled()) {
     mediaWatch.setWatch(true).catch(() => {});
   }
+  // 把当前 LLM 配置和聊天同款人设/记忆同步到原生层，供后台 Service 直调
+  syncNativePersona();
   // 从系统设置授权回来 / App 回前台：主动拉一次快照校正授权与播放状态
   document.addEventListener('visibilitychange', () => {
+    syncNativePersona();
     if (document.hidden || !mediaWatch.watchEnabled() || !mediaWatch.watchSupported()) return;
     mediaWatch.watchStatus().then(st => {
       mediaAuthInfo = { granted: st.granted !== false };
@@ -3597,7 +4010,9 @@ async function boot() {
       const att = { kind: 'file', name: safeName, text: content };
       addMsg(caption || '', 'her', true, [att]);
       if (caption) say(caption, 'happy', 4000, { noVoice: true });
-      return JSON.stringify({ ok: true, note: '文件已发出，用户点击附件就能保存' });
+      // 归档进她的"创作柜"（自动推断类型：html → 游戏，md/txt → 故事，其他 → 杂项）
+      try { creations.addCreation(creations.guessType(safeName, content), safeName.replace(/\.[^.]+$/, ''), content, { filename: safeName, caption }); } catch {}
+      return JSON.stringify({ ok: true, note: '文件已发出，也存进她的柜子了' });
     }
     if (name === 'send_link') {
       const url = String(args.url || '').trim();
@@ -3962,11 +4377,12 @@ function openSettings() {
       </div>
       <b class="set-subtitle">3D 模型</b>
       <div class="field">
+        <div class="model3d-list" id="model3dList"></div>
+        <p class="sheet-sub">可以导入多个 GLB 模型，点一个作为默认模型；导入的模型可以删除，内置模型不能删。</p>
         <div class="sheet-actions">
           <button class="ghost" id="model3dPick">导入 GLB…</button>
-          <button class="ghost" id="model3dClear">恢复默认模型</button>
         </div>
-        <input type="file" id="model3dFile" accept=".glb,model/gltf-binary" hidden>
+        <input type="file" id="model3dFile" accept=".glb,model/gltf-binary" multiple hidden>
       </div>
       <b class="set-subtitle">服装包</b>
       <div class="field">
@@ -4135,6 +4551,7 @@ function openSettings() {
     };
     if (!p.base || !p.model) return toast('接口地址和模型要填');
     const saved = brain.upsertProfile(p);
+    syncNativePersona();
     $('#modelForm').dataset.editing = saved.id;
     $('#modelList').innerHTML = modelListHtml();
     bindModelList();
@@ -4270,7 +4687,13 @@ function openSettings() {
         + '（已下载 ' + fmtMB(st.sizeBytes || 0) + '）';
       $('#ovDownload').disabled = !!st.downloading;
       $('#ovDownload').textContent = st.downloading ? '下载中…' : (st.ttsReady && st.asrReady && st.vadReady ? '重新下载' : '下载语音模型');
-      if (!st.downloading) { $('#ovProg').hidden = true; $('#ovFile').textContent = st.error && st.state === 'error' ? ('上次失败：' + st.error) : ''; }
+      $('#ovCancel').hidden = !st.downloading; // 只在下载中显示取消按钮
+      if (!st.downloading) {
+        $('#ovProg').hidden = true;
+        if (st.state === 'cancelled') $('#ovFile').textContent = '已暂停（已下载的 .part 文件可续传）';
+        else if (st.error && st.state === 'error') $('#ovFile').textContent = '上次失败：' + st.error;
+        else $('#ovFile').textContent = '';
+      }
     };
     nvoice.onModelEvent(o => {
       if (o.event === 'progress') {
@@ -4453,21 +4876,53 @@ function openSettings() {
     model: $('#imgApiModel').value.trim(),
   });
   ['#imgApiBase', '#imgApiKey', '#imgApiModel'].forEach(sel => { $(sel).oninput = saveImgApi; });
+  const fmtMB = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+  const reloadSoon = () => setTimeout(() => location.reload(), 900);
+  const renderModel3dList = async () => {
+    const box = $('#model3dList');
+    const cur = getModelDefault();
+    let models = [];
+    try { models = await listModels(); } catch { models = []; }
+    box.innerHTML = models.map(m => `
+      <div class="model3d-row${m.id === cur ? ' on' : ''}" data-id="${esc(m.id)}" role="button" tabindex="0">
+        <div class="model3d-info">
+          <b>${esc(m.name)}</b>
+          <span>${m.builtin ? '内置模型' : '导入 · ' + fmtMB(m.size || 0)}</span>
+        </div>
+        ${m.id === cur ? '<span class="model3d-tag">当前</span>' : ''}
+        ${m.builtin ? '' : `<button class="model3d-del" data-del="${esc(m.id)}">删除</button>`}
+      </div>`).join('') || '<p class="sheet-sub">模型列表读取失败，请重试。</p>';
+  };
+  $('#model3dList').onclick = async e => {
+    const del = e.target.closest('[data-del]');
+    if (del) {
+      const id = del.dataset.del;
+      try {
+        const wasDefault = await deleteCustomModel(id);
+        toast(wasDefault ? '已删除，恢复为内置模型，正在重启…' : '模型已删除');
+        if (wasDefault) reloadSoon(); else renderModel3dList();
+      } catch { toast('删除失败，重试一下'); }
+      return;
+    }
+    const row = e.target.closest('[data-id]');
+    if (!row || row.dataset.id === getModelDefault()) return;
+    setModelDefault(row.dataset.id);
+    toast('已设为默认模型，正在重启…');
+    reloadSoon();
+  };
   $('#model3dPick').onclick = () => $('#model3dFile').click();
   $('#model3dFile').onchange = async e => {
-    const f = e.target.files[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!f) return;
+    if (!files.length) return;
     try {
-      await saveCustomModel(await f.arrayBuffer());
-      toast('模型已导入，正在重启…');
-      setTimeout(() => location.reload(), 900);
+      // 多选时全部存入，最后一个设为默认
+      for (const f of files) await saveCustomModel(await f.arrayBuffer(), f.name.replace(/\.glb$/i, ''));
+      toast(files.length > 1 ? `已导入 ${files.length} 个模型，正在重启…` : '模型已导入并设为默认，正在重启…');
+      reloadSoon();
     } catch { toast('这个文件读不了'); }
   };
-  $('#model3dClear').onclick = async () => {
-    try { await clearCustomModel(); toast('恢复默认模型'); setTimeout(() => location.reload(), 900); }
-    catch { toast('清不掉，重试一下'); }
-  };
+  renderModel3dList();
   $('#lookReset').onclick = () => {
     store.set('look', {}); applyLook();
     lookOp.value = 100; $('#lookOpVal').textContent = '100%'; $('#lookBg').value = '#f1e3d3';
@@ -4501,7 +4956,7 @@ function openSettings() {
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     toast(`已导出 ${mem.length} 条记忆`);
   };
-  $('#memClear').onclick = () => { brain.clearMem(); $('#memWrap').innerHTML = memListHtml(); bindMem(); toast('她忘光了，重新认识你'); };
+  $('#memClear').onclick = () => { brain.clearMem(); syncNativePersona(); $('#memWrap').innerHTML = memListHtml(); bindMem(); toast('她忘光了，重新认识你'); };
   bindMem();
 
   $('#sysOpsHint').textContent = isElectron
@@ -4557,6 +5012,7 @@ function bindMem() {
   $$('#memWrap [data-mem]').forEach(b => {
     b.onclick = () => {
       brain.delMem(Number(b.dataset.mem));
+      syncNativePersona();
       $('#memWrap').innerHTML = memListHtml();
       bindMem();
     };
@@ -4622,6 +5078,7 @@ function bindModelList() {
       if (!p) return;
       if (!confirm(`删除模型配置「${p.name || p.model}」？`)) return;
       brain.delProfile(p.id);
+      syncNativePersona();
       refresh();
       toast('已删除');
     };
@@ -4661,9 +5118,14 @@ function openMore() {
       <div><b>自主学习</b><span>允许晚晚把聊天和网页里有价值的内容自己存进知识库。关掉后她只能查看、清理，不能再添加；你在设置里手动添加不受影响。</span></div>
       <label class="switch"><input type="checkbox" id="kbAutoSwitch" ${kbAutoLearnEnabled() ? 'checked' : ''}><i></i></label>
     </div>
+    <div class="switch-row">
+      <div><b>写小游戏</b><span>允许晚晚用 send_file 给你写 HTML5 小游戏。写一个要输出几千 token，聊天里也容易顺嘴触发；关着她就不会写，也不会主动提。</span></div>
+      <label class="switch"><input type="checkbox" id="gameWriteSwitch" ${gameWriteEnabled() ? 'checked' : ''}><i></i></label>
+    </div>
     <div class="sheet-actions col">
       <button class="ghost" id="openSettings">设置 · 模型 / 知识库 / 语音 / 外观 / 记忆 / 桌面模式</button>
       <button class="ghost" id="openMedia">陪伴 · 一起听歌 / 看剧</button>
+      <button class="ghost" id="openCreations">📦 晚晚的柜子 · 她自己写的小游戏/故事</button>
       <button class="ghost" id="resetPos">把她放回原位</button>
       <button class="ghost" id="clearCache">清空今天的提醒状态</button>
     </div>
@@ -4683,8 +5145,13 @@ function openMore() {
     store.set('kbAutoLearn', e.target.checked);
     toast(e.target.checked ? '自主学习已开启，她可以自己积累知识了' : '自主学习已关闭，她不能再自己添加知识了');
   };
+  $('#gameWriteSwitch').onchange = e => {
+    store.set('gameWrite', e.target.checked);
+    toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭');
+  };
   $('#openSettings').onclick = openSettings;
   $('#openMedia').onclick = openMediaSheet;
+  $('#openCreations').onclick = () => creations.openCreationsSheet();
   $('#resetPos').onclick = () => {
     store.set('pos', { dx: 0, dy: 0 });
     petPos.dx = 0; petPos.dy = 0;
@@ -4707,9 +5174,37 @@ window.__wwDebug = {
   getWeather: () => wxApi.getWeather(),
   renderPetWeather,
   closeSheet,
+  openSheet,
   openChat,
   openOutfits,
   getScenes: () => SCENES.map(s => s.id),
+  $,
 };
 
 boot().then(takePendingChat);
+
+// ---------- postMessage 监听：接住晚晚写的 HTML5 游戏回传结果 ----------
+// 一次性注册（boot 之后、模块末尾），游戏 iframe 里调 parent.postMessage({type:'game-result', score, name}) 就会落到这里
+// 加了"是否有游戏遮罩在跑"的作用域守卫（经验：避免污染其他聊天场景），只在 creations.js 创建的 game-preview-mask 存在时才响应
+window.addEventListener('message', ev => {
+  const data = ev.data;
+  if (!data || typeof data !== 'object' || data.type !== 'game-result') return;
+  // 作用域守卫：只在有游戏遮罩（creations.openHtmlGame 创建的）时响应
+  if (!document.querySelector('.game-preview-mask')) return;
+  const score = Number(data.score);
+  const name = String(data.name || '小游戏');
+  if (!Number.isFinite(score)) return; // 非法分数不响应
+
+  // 关闭游戏遮罩（让用户看到聊天窗口里晚晚的回应）；统一走 closeHtmlGame，收掉返回键监听和历史记录
+  creations.closeHtmlGame();
+
+  // 自动把用户分数说出来，触发晚晚的 AI 回应链路
+  const text = `我在你写的${name}里拿了${score}分！`;
+  // sendToHer 是内部 async 函数，这里 fire-and-forget（不要 await，消息发出去就行）
+  sendToHer(text).catch(() => {
+    // sendToHer 失败（比如没配 AI）时兜底：本地说一句话
+    addMsg(text, 'me');
+    addMsg(`哇 ${score} 分……不错嘛。`, 'her');
+    say('哇 不错嘛。', 'happy', 3000, { noVoice: true });
+  });
+});

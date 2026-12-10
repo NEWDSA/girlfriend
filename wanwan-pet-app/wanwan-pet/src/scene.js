@@ -6,8 +6,16 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 // 安卓悬浮窗模式（index.html?mode=pet）：待机走路片段默认冻结，没人点就不跳动
 const PET_OVERLAY = new URLSearchParams(location.search).get('mode') === 'pet';
 
-// 自定义 3D 模型（GLB）持久化：IndexedDB 存二进制，重启后自动加载
+// 3D 模型库：内置模型随安装包发布；用户导入的 GLB 以二进制存 IndexedDB，可以存多个，
+// 在设置里选一个作为默认模型，导入的模型可以删除。
 const ASSET_DB = 'wwp-assets';
+const MODEL_PREFIX = 'model3d-';          // 自定义模型记录的键前缀
+const LEGACY_MODEL_KEY = 'model-glb';     // 旧版只有一个模型槽位
+const DEFAULT_MODEL_KEY = 'model3dDefault';
+export const BUILTIN_MODELS = [
+  { id: 'wanwan', name: '晚晚', builtin: true, url: 'assets3d/wanwan.glb?v=rig1' },
+  { id: 'alina', name: 'Alina', builtin: true, url: 'assets3d/alina.glb?v=hd-raw' },
+];
 function assetDb() {
   return new Promise((res, rej) => {
     const rq = indexedDB.open(ASSET_DB, 1);
@@ -16,31 +24,96 @@ function assetDb() {
     rq.onerror = () => rej(rq.error);
   });
 }
-export async function saveCustomModel(buf) {
-  const d = await assetDb();
-  return new Promise((res, rej) => {
-    const t = d.transaction('kv', 'readwrite');
-    t.objectStore('kv').put(buf, 'model-glb');
-    t.oncomplete = res; t.onerror = () => rej(t.error);
-  });
+function kvGet(key) {
+  return assetDb().then(d => new Promise((res, rej) => {
+    const rq = d.transaction('kv', 'readonly').objectStore('kv').get(key);
+    rq.onsuccess = () => res(rq.result || null);
+    rq.onerror = () => rej(rq.error);
+  }));
 }
-export async function clearCustomModel() {
-  const d = await assetDb();
-  return new Promise((res, rej) => {
+function kvPut(key, val) {
+  return assetDb().then(d => new Promise((res, rej) => {
     const t = d.transaction('kv', 'readwrite');
-    t.objectStore('kv').delete('model-glb');
+    t.objectStore('kv').put(val, key);
     t.oncomplete = res; t.onerror = () => rej(t.error);
-  });
+  }));
 }
-async function loadCustomModel() {
+function kvDel(key) {
+  return assetDb().then(d => new Promise((res, rej) => {
+    const t = d.transaction('kv', 'readwrite');
+    t.objectStore('kv').delete(key);
+    t.oncomplete = res; t.onerror = () => rej(t.error);
+  }));
+}
+function kvKeys() {
+  return assetDb().then(d => new Promise((res, rej) => {
+    const rq = d.transaction('kv', 'readonly').objectStore('kv').getAllKeys();
+    rq.onsuccess = () => res(rq.result || []);
+    rq.onerror = () => rej(rq.error);
+  }));
+}
+
+export function getModelDefault() {
+  let id = null;
+  try { id = localStorage.getItem(DEFAULT_MODEL_KEY); } catch { id = null; }
+  return id || BUILTIN_MODELS[0].id;
+}
+export function setModelDefault(id) {
+  try { localStorage.setItem(DEFAULT_MODEL_KEY, id); } catch { /* 隐私模式等存不进去，仅本次有效 */ }
+}
+
+async function readCustomModels() {
   try {
-    const d = await assetDb();
-    return await new Promise((res, rej) => {
-      const rq = d.transaction('kv', 'readonly').objectStore('kv').get('model-glb');
-      rq.onsuccess = () => res(rq.result || null);
-      rq.onerror = () => rej(rq.error);
-    });
-  } catch { return null; }
+    // 旧版单槽位数据迁移成一条可管理的记录（留在列表里，默认模型仍是新内置的“晚晚”）
+    const legacy = await kvGet(LEGACY_MODEL_KEY);
+    if (legacy && !(await kvKeys()).some(k => String(k).startsWith(MODEL_PREFIX))) {
+      const rec = { id: 'm-legacy', name: '导入的模型', size: legacy.byteLength, addedAt: Date.now(), data: legacy };
+      await kvPut(MODEL_PREFIX + rec.id, rec);
+      await kvDel(LEGACY_MODEL_KEY);
+    }
+    const keys = (await kvKeys()).filter(k => String(k).startsWith(MODEL_PREFIX));
+    const recs = [];
+    for (const k of keys) {
+      const r = await kvGet(k);
+      if (r && r.data) recs.push(r);
+    }
+    return recs.sort((a, b) => b.addedAt - a.addedAt);
+  } catch { return []; }
+}
+
+/** 内置模型在前、导入的模型在后；不带 data，供界面列出。 */
+export async function listModels() {
+  const custom = await readCustomModels();
+  return [...BUILTIN_MODELS, ...custom.map(({ data, ...meta }) => ({ ...meta, builtin: false }))];
+}
+
+/** 存入一个导入的模型并把它设为默认。 */
+export async function saveCustomModel(buf, name) {
+  const rec = { id: 'm-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: String(name || '导入的模型').slice(0, 40), size: buf.byteLength, addedAt: Date.now(), data: buf };
+  await kvPut(MODEL_PREFIX + rec.id, rec);
+  setModelDefault(rec.id);
+  return rec.id;
+}
+
+export async function deleteCustomModel(id) {
+  await kvDel(MODEL_PREFIX + id);
+  // 删掉的正是默认模型时退回第一个内置模型
+  if (getModelDefault() === id) {
+    setModelDefault(BUILTIN_MODELS[0].id);
+    return true;
+  }
+  return false;
+}
+
+/** 当前默认模型的加载来源：内置模型给 url，导入的模型给二进制。 */
+async function resolveModel() {
+  const id = getModelDefault();
+  const builtin = BUILTIN_MODELS.find(m => m.id === id);
+  if (builtin) return builtin;
+  const rec = (await readCustomModels()).find(m => m.id === id);
+  if (rec) return { id: rec.id, url: null, buf: rec.data };
+  setModelDefault(BUILTIN_MODELS[0].id);  // 默认指向的模型已被删除
+  return BUILTIN_MODELS[0];
 }
 
 const EXPR = {
@@ -134,12 +207,14 @@ export async function createPet(canvas, opts = {}) {
   loader.setMeshoptDecoder(MeshoptDecoder);
 
   let gltf;
-  const customGlb = await loadCustomModel();
-  if (customGlb) {
-    try { gltf = await new Promise((res, rej) => loader.parse(customGlb, '', res, rej)); }
-    catch { gltf = null; }
-  }
-  if (!gltf) gltf = await loader.loadAsync('assets3d/alina.glb?v=hd-raw');
+  const src = await resolveModel();
+  try {
+    gltf = src.buf
+      ? await new Promise((res, rej) => loader.parse(src.buf, '', res, rej))
+      : await loader.loadAsync(src.url);
+  } catch { gltf = null; }
+  // 选中的模型打不开时退回第一个内置模型，保证人物一定能出来
+  if (!gltf && src.id !== BUILTIN_MODELS[0].id) gltf = await loader.loadAsync(BUILTIN_MODELS[0].url);
   const model = gltf.scene;
   scene.add(model);
   model.updateMatrixWorld(true);
@@ -155,9 +230,16 @@ export async function createPet(canvas, opts = {}) {
       if (m.map) m.map.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
       if (m.name === 'Camisole') topMat = m;
       if (m.name === 'Skullcap_MAT_Transparency') o.visible = false;
-      if (/^Hair/.test(m.name)) { m.roughness = 0.85; m.envMapIntensity = 0.2; m.alphaTest = 0.12; }
-      // alpha-tested hair/eyelash cards alias badly; MSAA alpha-to-coverage gives them soft edges
-      if (m.alphaTest > 0) { m.alphaToCoverage = true; m.needsUpdate = true; }
+      if (/^Hair/.test(m.name)) { m.roughness = 0.85; m.envMapIntensity = 0.2; }
+      // 头发/睫毛是透明贴图卡片。手机端 MSAA 的 alphaToCoverage 经常失效，
+      // 导致发丝硬边和穿孔。改用 hashed alpha（屏幕空间抖动裁剪）：不依赖 MSAA，
+      // 边缘柔和且跨设备一致。alphaTest 必须归零，否则与 alphaHash 叠加成双重硬裁剪。
+      if (m.alphaTest > 0) {
+        m.alphaTest = 0;
+        m.alphaHash = true;
+        m.alphaToCoverage = false;
+        m.needsUpdate = true;
+      }
     }
   });
 

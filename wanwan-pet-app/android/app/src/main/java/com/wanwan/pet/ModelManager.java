@@ -15,6 +15,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -37,11 +39,12 @@ public final class ModelManager {
             "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx",
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx",
     };
-    // ASR: 流式 zipformer 中英双语 int8（~190MB）
+    // ASR: 流式 zipformer 中英双语（encoder/joiner int8，decoder 全精度）
+    // int8 decoder 已实测会导致中文叠字，故不能为了省 1MB 用量化版。
     private static final String ASR_REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20";
     private static final String[] ASR_FILES = {
             "encoder-epoch-99-avg-1.int8.onnx",
-            "decoder-epoch-99-avg-1.int8.onnx",
+            "decoder-epoch-99-avg-1.onnx",
             "joiner-epoch-99-avg-1.int8.onnx",
             "tokens.txt",
     };
@@ -60,9 +63,11 @@ public final class ModelManager {
     private static Context appCtx;
     private static volatile Progress listener;
     private static final AtomicBoolean downloading = new AtomicBoolean(false);
-    private static volatile String state = "idle"; // idle | downloading | done | error
+    private static volatile String state = "idle"; // idle | downloading | done | error | cancelled
     private static volatile String lastError = "";
     private static Thread worker;
+    private static ExecutorService pool;
+    private static final AtomicBoolean cancelled = new AtomicBoolean(false);
 
     private ModelManager() {}
 
@@ -82,14 +87,35 @@ public final class ModelManager {
 
     public static boolean groupReady(String group) {
         SharedPreferences p = appCtx.getSharedPreferences("wwp", Context.MODE_PRIVATE);
-        if (!p.getBoolean(prefKey(group), false)) return false;
         File dir = groupDir(group);
-        if (!dir.exists()) return false;
-        // tts 组额外校验 matcha 关键文件：老 Kokoro 用户 flag 为真但文件不对，自动触发重下
-        if (group.equals("tts"))
-            return new File(dir, "model-steps-3.onnx").exists()
-                    && new File(dir, "vocos-22khz-univ.onnx").exists();
-        return true;
+        boolean filesOk = dir.exists();
+        if (filesOk) {
+            if (group.equals("tts"))
+                filesOk = new File(dir, "model-steps-3.onnx").exists()
+                        && new File(dir, "vocos-22khz-univ.onnx").exists();
+            else if (group.equals("asr")) {
+                File[] mandatory = {
+                        new File(dir, "encoder-epoch-99-avg-1.int8.onnx"),
+                        new File(dir, "decoder-epoch-99-avg-1.onnx"),
+                        new File(dir, "joiner-epoch-99-avg-1.int8.onnx"),
+                        new File(dir, "tokens.txt"),
+                };
+                for (File f : mandatory) if (!f.exists()) { filesOk = false; break; }
+            } else if (group.equals("vad"))
+                filesOk = new File(dir, "silero_vad.onnx").exists();
+        }
+        boolean flag = p.getBoolean(prefKey(group), false);
+        if (filesOk && !flag) {
+            // 文件齐了但 flag 丢了（可能 .apply() 进程被杀），自动补上
+            p.edit().putBoolean(prefKey(group), true).commit();
+            return true;
+        }
+        if (!filesOk && flag) {
+            // flag 还在但文件没了，清掉 flag 让前端知道需要重下
+            p.edit().putBoolean(prefKey(group), false).commit();
+            return false;
+        }
+        return flag && filesOk;
     }
 
     public static boolean allReady() {
@@ -141,22 +167,25 @@ public final class ModelManager {
         if (downloading.getAndSet(true)) return;
         final String g = (group == null || group.isEmpty()) ? "all" : group;
         final String mir = (mirror == null || mirror.isEmpty()) ? DEFAULT_MIRRORS[0] : mirror;
+        cancelled.set(false);
         state = "downloading";
         lastError = "";
         worker = new Thread(() -> {
             try {
                 for (String grp : GROUPS) {
+                    if (cancelled.get()) break;
                     if (!g.equals("all") && !g.equals(grp)) continue;
                     if (groupReady(grp)) continue;
                     downloadGroup(grp, mir);
                 }
-                state = allReady() ? "done" : "error";
-                if (!allReady() && lastError.isEmpty()) lastError = "incomplete";
+                if (cancelled.get()) state = "cancelled";
+                else state = allReady() ? "done" : "error";
+                if (!allReady() && lastError.isEmpty() && !cancelled.get()) lastError = "incomplete";
             } catch (Exception e) {
-                state = "error";
-                lastError = String.valueOf(e);
-                Log.w(TAG, "download failed", e);
+                if (cancelled.get()) { state = "cancelled"; }
+                else { state = "error"; lastError = String.valueOf(e); Log.w(TAG, "download failed", e); }
             } finally {
+                if (pool != null) { pool.shutdownNow(); pool = null; }
                 downloading.set(false);
                 push(null);
             }
@@ -166,9 +195,10 @@ public final class ModelManager {
     }
 
     public static void cancel() {
+        cancelled.set(true);
+        if (pool != null) { pool.shutdownNow(); pool = null; }
         if (worker != null) { try { worker.interrupt(); } catch (Exception ignored) {} }
-        downloading.set(false);
-        state = "idle";
+        state = "cancelled";
     }
 
     /** 老版本 Kokoro 文件全部作废，删掉腾出 200MB+ 给 matcha。 */
@@ -205,24 +235,31 @@ public final class ModelManager {
                 jobs.add(new String[]{mirror + "/" + TTS_REPO + "/resolve/main/" + rel, null, rel});
             jobs.add(new String[]{VOCODER_URLS[0], VOCODER_URLS[1], "vocos-22khz-univ.onnx"});
         } else {
-            for (String rel : ASR_FILES)
+            for (String rel : ASR_FILES) {
+                // 老版本升级时只补缺失文件（例如全精度 decoder），不要重下 182MB encoder
+                File dest = new File(dir, rel);
+                if (dest.isFile() && dest.length() > 0) continue;
                 jobs.add(new String[]{mirror + "/" + ASR_REPO + "/resolve/main/" + rel, null, rel});
+            }
         }
         // espeak-ng-data 有几百个小文件，每个都要重定向握手；4 路并发把总时长压到 1/4
-        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        pool = Executors.newFixedThreadPool(4);
         java.util.List<java.util.concurrent.Future<?>> fs = new ArrayList<>();
         final Exception[] failure = new Exception[1];
         for (String[] j : jobs) {
             fs.add(pool.submit(() -> {
-                if (failure[0] != null || Thread.currentThread().isInterrupted()) return;
+                if (cancelled.get() || failure[0] != null) return;
                 try { downloadFile(j[0], j[1], new File(dir, j[2]), group, j[2]); }
-                catch (Exception e) { synchronized (jobs) { if (failure[0] == null) failure[0] = e; } }
+                catch (Exception e) { synchronized (jobs) { if (failure[0] == null && !cancelled.get()) failure[0] = e; } }
             }));
         }
         for (java.util.concurrent.Future<?> f : fs) { try { f.get(); } catch (Exception ignored) {} }
         pool.shutdown();
+        pool = null;
+        if (cancelled.get()) throw new Exception("cancelled");
         if (failure[0] != null) throw failure[0];
-        appCtx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit().putBoolean(prefKey(group), true).apply();
+        // 后台线程用 commit() 同步落盘，避免 apply() 进程被杀时丢失
+        appCtx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit().putBoolean(prefKey(group), true).commit();
         push(group);
     }
 
@@ -233,11 +270,12 @@ public final class ModelManager {
         Exception last = null;
         // 移动网络下大文件经常中途断，重试 4 次并从 .part 断点续传
         for (int attempt = 1; attempt <= 4; attempt++) {
-            if (Thread.currentThread().isInterrupted()) throw new Exception("cancelled:" + rel);
+            if (cancelled.get()) throw new Exception("cancelled:" + rel);
             long have = part.exists() ? part.length() : 0;
             boolean ok = tryFetch(url, part, have, group, rel);
             if (!ok && fallbackUrl != null) ok = tryFetch(fallbackUrl, part, part.exists() ? part.length() : 0, group, rel);
             if (ok) break;
+            if (cancelled.get()) throw new Exception("cancelled:" + rel);
             last = new Exception("download-failed:" + rel + " attempt " + attempt);
             Log.w(TAG, rel + " attempt " + attempt + " failed, retry in " + (attempt * 2) + "s");
             try { Thread.sleep(attempt * 2000L); } catch (InterruptedException e) { throw new Exception("cancelled:" + rel); }
@@ -283,7 +321,7 @@ public final class ModelManager {
                 long lastPush = 0;
                 int n;
                 while ((n = in.read(b)) > 0) {
-                    if (Thread.currentThread().isInterrupted()) { out.close(); in.close(); c.disconnect(); return false; }
+                    if (cancelled.get()) { out.close(); in.close(); c.disconnect(); return false; }
                     out.write(b, 0, n);
                     done += n;
                     long now = System.currentTimeMillis();

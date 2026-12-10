@@ -1,6 +1,6 @@
 {
   "name": "wanwan-pet-app",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "晚晚 · 陪伴型电子女友（Web / Windows 桌面 / Android）",
   "main": "desktop/main.js",
   "scripts": {
@@ -29,6 +29,7 @@
       "wanwan-pet/assets/**/*",
       "wanwan-pet/assets2d/**/*",
       "wanwan-pet/assets3d/alina.glb",
+      "wanwan-pet/assets3d/wanwan.glb",
       "wanwan-pet/assets3d/pet.js",
       "package.json"
     ],

@@ -78,6 +78,12 @@ export function stopWav() {
 // ---------- 按住说话（聊天语音输入） ----------
 export function voiceInputAvailable() { return has('startVoiceInput'); }
 
+/** 预热 ASR 模型到 page cache，后台异步，不阻塞 UI。进入聊天页时调用。 */
+export function warmupAsr() {
+  if (!has('warmupAsr')) return;
+  try { nativeBridge.warmupAsr(); } catch {}
+}
+
 export function startVoiceInput() {
   if (!has('startVoiceInput')) return { ok: false, error: 'no-native-bridge' };
   return parse(nativeBridge.startVoiceInput());
@@ -93,10 +99,10 @@ export function cancelVoiceInput() {
   try { nativeBridge.cancelVoiceInput(); } catch {}
 }
 
-const voiceInputListeners = [];
-export function onVoiceInputEvent(cb) { voiceInputListeners.push(cb); }
-window.__wanwanVoicePartial = t => { for (const cb of voiceInputListeners) { try { cb('partial', t); } catch {} } };
-window.__wanwanVoiceResult = t => { for (const cb of voiceInputListeners) { try { cb('result', t); } catch {} } };
+let voiceInputCb = null; // 只保留最新注册的一个（防止 initChatPage + openChat 双注册导致一条 result 发两次）
+export function onVoiceInputEvent(cb) { voiceInputCb = cb; }
+window.__wanwanVoicePartial = t => { if (voiceInputCb) { try { voiceInputCb('partial', t); } catch {} } };
+window.__wanwanVoiceResult = t => { if (voiceInputCb) { try { voiceInputCb('result', t); } catch {} } };
 
 // ---------- 通话 ----------
 export function startCall(cfg) {  if (!has('startCall')) return { ok: false, error: 'no-native-bridge' };

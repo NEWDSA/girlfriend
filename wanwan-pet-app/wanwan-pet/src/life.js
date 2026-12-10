@@ -161,8 +161,9 @@ function loadState() {
   return _st;
 }
 
-export function drift() {
-  const st = loadState();
+export function drift({ passive = false } = {}) {
+  // passive 仅用于生成后台快照：基于副本计算，不推进/保存活跃时间与情绪状态
+  const st = passive ? { ...loadState() } : loadState();
   const now = Date.now();
   const base = today().mood.v;
   // 向今日基调缓慢回归（每小时约 1/3 的差距）
@@ -186,7 +187,7 @@ export function drift() {
     st.dayAt = now;
   }
   st.lastSeen = now;
-  S.set('state', st);
+  if (!passive) S.set('state', st);
   return st;
 }
 
@@ -221,8 +222,8 @@ export function note(kind) {
   return st;
 }
 
-export function moodSentence() {
-  const st = drift();
+export function moodSentence(opts) {
+  const st = drift(opts);
   const v = st.valence, e = st.energy;
   if (e < 0.3) return '有点困了，说话都软软的';
   if (v > 1.2) return '现在心情特别好，看什么都想笑';
@@ -318,13 +319,40 @@ export function pickFresh(pool, key, ok) {
 
 // ---------- 结构化记忆 ----------
 export function facts() { return S.get('facts', []); }
+
+// 把文本归一化成便于相似度比较的关键词序列：去人称代词、去泛化动词、提取核心名词
+const _NORM_STOP = /^(?:他|我|她|喜欢|爱|讨厌|不喜欢|不爱|不吃|不会|对|不|很|特别|挺|还|真的|确实|就是|真的是|一直|从来|都)$/;
+function _keyOf(t) {
+  // 简单 char-gram + 停用词过滤得到特征集合
+  const cleaned = String(t).replace(/[，。,.!！?？、;；\s]+/g, '');
+  if (cleaned.length <= 2) return cleaned;
+  const grams = new Set();
+  for (let i = 0; i < cleaned.length - 1; i++) grams.add(cleaned.slice(i, i + 2));
+  return grams;
+}
+function _sim(a, b) {
+  if (!a.size || !b.size) return a.size === b.size ? 1 : 0;
+  let inter = 0;
+  for (const g of a) if (b.has(g)) inter++;
+  return inter / (a.size + b.size - inter); // Jaccard
+}
+
 export function addFact(t, type = 'info') {
   t = String(t || '').trim().slice(0, 60);
   if (!t || t.length < 2) return false;
   const list = facts();
   if (list.some(f => f.t === t)) return false;
+  // 模糊去重：同 type 且 2-gram Jaccard ≥ 0.7 视为同一事实（防 learnFromUser 正则 vs learnFromChat LLM 措辞微差）
+  const newKey = _keyOf(t);
+  const dup = list.some(f => f.type === type && _sim(newKey, _keyOf(f.t)) >= 0.7);
+  if (dup) return false;
   list.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), t, type, at: Date.now(), askedAt: 0 });
-  while (list.length > 80) list.shift();
+  // 淘汰策略：info 杂项可牺牲，其余类型永不被 shift
+  while (list.length > 80) {
+    const infoIdx = list.findIndex(f => f.type === 'info');
+    if (infoIdx >= 0) list.splice(infoIdx, 1);
+    else list.shift(); // 全部都是硬约束时才 FIFO 淘汰最早一条
+  }
   S.set('facts', list);
   return true;
 }
@@ -430,6 +458,16 @@ const PROACTIVE = {
     { t: '你今天话好少。是不是累了，还是……不想理我？', e: 'lost' },
     { t: '我这边一切都好，就是想你了。就这样，没别的事。', e: 'shy' },
     { t: '画到一半走了个神，想的都是你。你要对我负责啊。', e: 'shy' },
+  ],
+  media: [
+    { t: '这首好听吗？我刚才也跟着哼了两句。', e: 'happy' },
+    { t: '听什么呢~ 分享一下好不好？', e: 'joy' },
+    { t: '这首歌循环好久了，喜欢这种风格吗？', e: 'think' },
+    { t: '看完这集要不要休息一下？坐太久了。', e: 'sad' },
+    { t: '你那边放的东西声音还不错，我在这边能"听到"一点点~', e: 'happy' },
+    { t: '听那么入神，这首歌对你来说有什么特别的吗？', e: 'think' },
+    { t: '诶，这段副歌好抓耳，我好像被洗脑了。', e: 'joy' },
+    { t: '看剧呢？这集演到哪儿了？', e: 'think' },
   ],
 };
 
@@ -598,9 +636,9 @@ export function reminderLinesForNative() {
 }
 
 // ---------- 给 LLM 的上下文 ----------
-export function herContext() {
+export function herContext({ passive = false } = {}) {
   const day = today();
-  const st = drift();
+  const st = drift({ passive });
   const fs = facts();
   const follow = pendingTopic();
   const diary = diaryBlock(4);
@@ -612,25 +650,40 @@ export function herContext() {
     `- 你今天在做：${day.projects.join('、')}；${day.errand}\n` +
     `- 今天的小开心：${day.joy}\n` +
     (day.gripe ? `- 今天的小烦恼：${day.gripe}\n` : '') +
-    `- 你此刻：${moodSentence()}；你们连续互动第 ${st.streak || 1} 天\n` +
+    `- 你此刻：${moodSentence({ passive })}；你们连续互动第 ${st.streak || 1} 天\n` +
     (follow ? `- 有件你想追问他的事：${follow.t}（找自然的时机问，别生硬）\n` : '') +
     (diary ? `\n【你们最近发生过的事】\n${diary}\n` : '')
   );
   if (fs.length) {
     const typeCn = { person: '他的人', preference: '喜好', routine: '作息', worry: '烦心事', event: '近况', project: '正在做的事', info: '信息' };
-    // 核心身份事实（名字/年龄/生日）不参与截断，防止被新记忆挤出提示词
+    // 分层 pin：关键约束永不截断，只有 info 杂项会被挤出 prompt
+    const MUST_TYPES = { preference: 1, worry: 1, person: 1, routine: 1, event: 1, project: 1 };
     const isCore = f => /(?:他|我)(?:叫|名叫|的?名字(?:叫|是))|\d{1,2}岁|生日/.test(f.t);
-    const shown = fs.slice(-30);
-    const pinned = fs.filter(f => isCore(f) && !shown.includes(f));
-    const use = [...pinned, ...shown];
+    const pinned = fs.filter(f => isCore(f) || MUST_TYPES[f.type]);
+    const shown = fs.slice(-50);                    // 其余杂项最多 50 条
+    const pinIds = new Set(pinned.map(f => f.id));
+    const use = [...pinned, ...shown.filter(f => !pinIds.has(f.id))];
     const groups = {};
     for (const f of use) (groups[f.type] = groups[f.type] || []).push(f.t);
     const nameF = fs.filter(f => /(?:他|我)(?:叫|名叫|的?名字(?:叫|是))/.test(f.t)).pop();
     const nameLine = nameF
       ? `\n★ 最重要：${nameF.t.replace(/^我/, '他')}——他是你的男朋友，平时就这样称呼他，永远不要忘记。`
       : '';
-    parts.push('\n【关于他的记忆】' + nameLine + '\n' + Object.keys(groups).map(t =>
-      `${typeCn[t] || t}：${groups[t].join('；')}`).join('\n'));
+    let memBlock = '\n【关于他的记忆】' + nameLine + '\n';
+    // preference 分组单独高亮否定偏好（讨厌/不喜欢/不吃/不爱），让模型一眼看到不能碰的雷区
+    for (const t of Object.keys(typeCn)) {
+      const items = groups[t];
+      if (!items || !items.length) continue;
+      if (t === 'preference') {
+        const neg = items.filter(x => /(?:讨厌|不喜欢|不吃|不爱|不会|怕|过敏|忌口)/.test(x));
+        const pos = items.filter(x => !/(?:讨厌|不喜欢|不吃|不爱|不会|怕|过敏|忌口)/.test(x));
+        memBlock += `${typeCn[t]}（偏好正面）：${pos.join('；')}\n`;
+        if (neg.length) memBlock += `⚠️ 他的雷区（绝对不要说/做/推荐）：${neg.join('；')}\n`;
+      } else {
+        memBlock += `${typeCn[t]}：${items.join('；')}\n`;
+      }
+    }
+    parts.push(memBlock.replace(/\n$/, ''));
   }
   if (recent.length) {
     parts.push(`\n【你最近说过的话——严禁重复或换壳复用下面任何一句】\n${recent.map(l => '- ' + l).join('\n')}`);

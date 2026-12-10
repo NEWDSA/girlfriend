@@ -7,6 +7,7 @@ import android.graphics.Typeface;
 import android.media.AudioManager;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
+import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -52,12 +53,20 @@ public class CallActivity extends Activity {
     private final List<JSONObject> transcript = new ArrayList<>();
 
     private CallEngine engine;
+    private AudioRouter audioRouter;
     private Ringtone ringtone;
     private Vibrator vibrator;
     private volatile boolean connected = false;
     private volatile boolean ended = false;
     private long connectAt = 0;
+    private long lastActivityAt = 0;       // 最后一次有对话的时间戳
     private final AtomicInteger turn = new AtomicInteger(0); // 打断/新一轮：作废在途合成与 LLM 流
+
+    // 沉默/超时控制
+    private static final long PROACTIVE_GAP_MS = 20_000L;   // 沉默 20 秒后主动搭话
+    private static final long SILENCE_HANGUP_MS = 180_000L; // 连续沉默 3 分钟自动挂断
+    private static final long MAX_CALL_MS = 30 * 60_000L;   // 最长通话 30 分钟
+    private Runnable silenceCheckRunnable;
 
     private TextView statusTv, timerTv;
     private LinearLayout msgCol;
@@ -87,6 +96,11 @@ public class CallActivity extends Activity {
         // 正在播的其它语音立刻停下，避免和通话叠音
         Tts.stop();
         VoicePlayer.stop();
+        // 后台语音服务必须停——两个 CallEngine 同时采集+播放会产生两种声音
+        try {
+            Intent stopBg = new Intent(this, BackgroundVoiceService.class);
+            stopService(stopBg);
+        } catch (Exception ignored) {}
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true); }
         else getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
@@ -97,7 +111,15 @@ public class CallActivity extends Activity {
             base = cfg.optString("base", "").replaceAll("/+$", "");
             key = cfg.optString("key", "");
             model = cfg.optString("model", "");
-            systemPrompt = cfg.optString("systemPrompt", "你是一个温柔体贴的女朋友，正在和男朋友语音通话。用简短口语化的句子回答，每次不超过三句，不要列表和表情符号。");
+            systemPrompt = cfg.optString("systemPrompt", 
+                "你是晚晚，他的女朋友，正在和他打电话。\n"
+                + "说话要口语化、自然，像真实情侣打电话那样。\n"
+                + "短句子，每次不超过两三句，像在聊天不是写作文。\n"
+                + "带点情绪和温度——可以撒娇、可以关心、可以开玩笑。\n"
+                + "主动找话题：问问他在干嘛、今天怎么样、想吃什么、想不想你。\n"
+                + "偶尔用点语气词：嗯、哦、对吧、好不好、嘻嘻。\n"
+                + "他沉默的时候你主动搭话，不要让冷场超过10秒。\n"
+                + "聊天气氛轻松甜蜜，像真的在打电话一样。");
         } catch (Exception ignored) {}
 
         buildUi();
@@ -297,13 +319,12 @@ public class CallActivity extends Activity {
     private void connect() {
         if (connected || ended) return;
         stopRinging();
-        try {
-            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
-            am.setSpeakerphoneOn(true);
-        } catch (Exception ignored) {}
+        // 自动路由：蓝牙耳机/有线耳机优先，没耳机才外放（原写死 speakerphone 会压住蓝牙）
+        audioRouter = new AudioRouter(this);
+        audioRouter.start();
         connected = true;
         connectAt = System.currentTimeMillis();
+        lastActivityAt = connectAt;
         statusTv.setText("已接通");
         acceptBtn.setVisibility(View.GONE); // 接通后只保留一个挂断按钮
         ui.post(ticker);
@@ -330,10 +351,145 @@ public class CallActivity extends Activity {
                 @Override public void onPlayDone() { }
             });
             engine.start();
+            // 启动沉默检查：每 5 秒看看要不要主动搭话或超时挂断
+            startSilenceCheck();
+            // 接通后让晚晚先开口打个招呼，不要干等用户说第一句
+            ui.postDelayed(() -> proactiveSay("喂~ 你在干嘛呀？我是晚晚~", turn.get()), 1200);
         } catch (Exception e) {
             statusTv.setText("麦克风不可用: " + e.getMessage());
             ui.postDelayed(this::hangup, 2500);
         }
+    }
+
+    /** 沉默循环：每隔 5 秒检查一次，沉默超时就主动搭话，太长就温柔挂断 */
+    private void startSilenceCheck() {
+        ui.removeCallbacks(silenceCheckRunnable);
+        silenceCheckRunnable = new Runnable() {
+            @Override public void run() {
+                if (!connected || ended) return;
+                long now = System.currentTimeMillis();
+                long silenceMs = now - lastActivityAt;
+                long callMs = now - connectAt;
+
+                // 最长通话 30 分钟 → 温柔道别后挂断
+                if (callMs >= MAX_CALL_MS) {
+                    proactiveSay("亲爱的，我们打了好久啦，你该休息了哦~ 晚安，爱你~", turn.get());
+                    ui.postDelayed(() -> { if (connected && !ended) hangup(); }, 4000);
+                    return;
+                }
+
+                // 连续沉默 3 分钟 → 温柔挂断（可能他把手机放一边了）
+                if (silenceMs >= SILENCE_HANGUP_MS) {
+                    proactiveSay("喂？你还在吗？那我先挂啦，想我了再打给我哦~", turn.get());
+                    ui.postDelayed(() -> { if (connected && !ended) hangup(); }, 4000);
+                    return;
+                }
+
+                // 沉默 20 秒但引擎没在播放 → 主动搭话
+                if (silenceMs >= PROACTIVE_GAP_MS && engine != null && !engine.isPlaying()) {
+                    lastActivityAt = now; // 先更新防止重复触发
+                    proactiveAsk();
+                }
+
+                ui.postDelayed(this, 5000);
+            }
+        };
+        ui.postDelayed(silenceCheckRunnable, 5000);
+    }
+
+    /** 让 LLM 生成一句主动搭话（作为 system 指令注入，不走正常 user 消息通道） */
+    private void proactiveAsk() {
+        final int myTurn = turn.get();
+        new Thread(() -> {
+            HttpURLConnection c = null;
+            StringBuilder full = new StringBuilder();
+            StringBuilder sentBuf = new StringBuilder();
+            try {
+                JSONObject body = new JSONObject();
+                body.put("model", model);
+                body.put("stream", true);
+                body.put("max_tokens", 60); // 主动搭话要短
+                body.put("temperature", 1.0); // 搭话可以更有创造性
+                JSONArray msgs = new JSONArray();
+                JSONObject sys = new JSONObject();
+                sys.put("role", "system");
+                sys.put("content", systemPrompt);
+                msgs.put(sys);
+                synchronized (history) {
+                    for (Map<String, String> m : history) {
+                        JSONObject mm = new JSONObject();
+                        mm.put("role", m.get("role"));
+                        mm.put("content", m.get("content"));
+                        msgs.put(mm);
+                    }
+                }
+                // 注入一条虚拟的 user 消息，引导 LLM 主动搭话
+                JSONObject hint = new JSONObject();
+                hint.put("role", "user");
+                hint.put("content", "[系统提示：现在对方沉默了，你主动说点什么吧，问个问题或者聊个话题，自然一点。]");
+                msgs.put(hint);
+                body.put("messages", msgs);
+
+                c = (HttpURLConnection) new URL(base + "/chat/completions").openConnection();
+                c.setRequestMethod("POST");
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(30000); // 主动搭话不需要太长时间
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setRequestProperty("Authorization", "Bearer " + key);
+                c.setDoOutput(true);
+                OutputStream os = c.getOutputStream();
+                os.write(body.toString().getBytes("UTF-8"));
+                os.flush();
+                os.close();
+
+                BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (ended || turn.get() != myTurn) break;
+                    if (!line.startsWith("data:")) continue;
+                    String payload = line.substring(5).trim();
+                    if ("[DONE]".equals(payload)) break;
+                    try {
+                        JSONObject o = new JSONObject(payload);
+                        JSONArray ch = o.optJSONArray("choices");
+                        if (ch == null || ch.length() == 0) continue;
+                        Object dc = ch.getJSONObject(0).getJSONObject("delta").opt("content");
+                        String delta = (dc == null || dc instanceof JSONObject || dc == JSONObject.NULL) ? "" : String.valueOf(dc);
+                        if (delta.isEmpty() || "null".equals(delta)) continue;
+                        full.append(delta);
+                        for (int i = 0; i < delta.length(); i++) {
+                            char ch2 = delta.charAt(i);
+                            sentBuf.append(ch2);
+                            if ("。！？!?；;\n".indexOf(ch2) >= 0 || sentBuf.length() >= 30) {
+                                String s = sentBuf.toString().trim();
+                                sentBuf.setLength(0);
+                                if (!s.isEmpty()) speakSentence(s, myTurn);
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                br.close();
+                String tail = sentBuf.toString().trim();
+                if (!tail.isEmpty() && turn.get() == myTurn) speakSentence(tail, myTurn);
+                String reply = full.toString().trim();
+                if (!reply.isEmpty()) {
+                    Map<String, String> am = new HashMap<>();
+                    am.put("role", "assistant");
+                    am.put("content", reply);
+                    synchronized (history) { history.add(am); }
+                }
+            } catch (Exception e) {
+                android.util.Log.w("CallActivity", "proactive failed: " + e.getMessage());
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }, "wwp-call-proactive").start();
+    }
+
+    /** 直接播一句固定内容（接通招呼/道别） */
+    private void proactiveSay(String text, int myTurn) {
+        speakSentence(text, myTurn);
+        ui.post(() -> addBubble("her", text));
     }
 
     private final Runnable ticker = new Runnable() {
@@ -347,6 +503,8 @@ public class CallActivity extends Activity {
 
     // ---------- 对话回路 ----------
     private void onHeard(String userText) {
+        // 用户说话了 → 重置沉默计时器
+        lastActivityAt = System.currentTimeMillis();
         // 用户说新句子不再作废她正在生成的回复（电话节奏：说完这句再接新的）；
         // 只有明确打断（barge-in）才丢弃本轮剩余语音
         final int myTurn = turn.get();
@@ -529,8 +687,10 @@ public class CallActivity extends Activity {
         if (ended) return;
         ended = true;
         stopRinging();
+        ui.removeCallbacks(silenceCheckRunnable); // 停掉沉默检测
         long dur = connected ? (System.currentTimeMillis() - connectAt) / 1000 : 0;
         if (engine != null) engine.stop();
+        if (audioRouter != null) { audioRouter.stop(); audioRouter = null; }
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             am.setMode(AudioManager.MODE_NORMAL);

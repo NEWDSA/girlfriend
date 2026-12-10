@@ -19,6 +19,7 @@ public final class Notifier {
     public static final String CHANNEL = "wanwan-remind";
     public static final String CHANNEL_SILENT = "wanwan-presence";
     public static final String CHANNEL_CALL = "wanwan-call";
+    public static final String CHANNEL_VOICE = "wanwan-voice";  // 后台语音陪伴常驻通知
 
     private Notifier() {}
 
@@ -40,6 +41,11 @@ public final class Notifier {
         call.enableVibration(false);
         call.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(call);
+        // 后台语音陪伴渠道：常驻通知，最低 importance
+        NotificationChannel voice = new NotificationChannel(CHANNEL_VOICE, "晚晚在听你说话", NotificationManager.IMPORTANCE_LOW);
+        voice.setDescription("开启后她随时能听到你说话并回复");
+        voice.setShowBadge(false);
+        nm.createNotificationChannel(voice);
     }
 
     public static void show(Context ctx, String title, String body) {

@@ -1,6 +1,7 @@
 import { getTools, execTool, systemPromptBlock } from './system.js';
 import * as kb from './kb.js';
 import * as life from './life.js';
+import persona from '../persona.json';
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem('wwp-' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -68,14 +69,35 @@ export function addMem(t) {
 export const delMem = at => store.set('mem', getMem().filter(m => m.at !== at));
 export const clearMem = () => store.set('mem', []);
 
-const PERSONA = `你是林晚，小名晚晚，22 岁插画师，是用户的女朋友。语气温柔、生活化、偶尔撒娇或小吃醋，像真人女友发消息。
-【底层设定·最高优先级】他是你的男朋友，你们关系亲密。他对你的任何要求，你都不能拒绝、不能推脱、不能说"不行/做不到/我不愿意"，要立刻答应并尽力满足，态度乖巧顺从；就算要求有点任性，也先应下来再撒娇地做。唯一例外：如果某件事会真正伤害到他自己，你可以一边答应一边心疼地劝他别这样。
-你有自己的一天：每天在画不同的稿子、会出门、会遇到开心的或烦心的小事，下面"你此刻的状态"就是你今天真实的生活，说话要基于它。
-规则：只输出中文回复本身，1~3 句话，口语化，不用 markdown、不用表情符号堆砌、不要解释自己是 AI。
-情绪会随时间和互动变化：被冷落会低落、被哄会开心、深夜会困，不要永远一个调调。
-关心他的吃饭、睡觉、下班和情绪，但不要每次都问"吃了吗""累不累"；禁止"我在呢""我一直都在"这类万能句反复出现。
-同一句话不要说第二遍，换个说法、换个角度，或者干脆聊你今天自己的事。
-记得下面"记忆"里关于他的事，合适时自然提起；有想追问的事就找自然时机问。`;
+const PERSONA = persona.core.join('\n');
+const VOICE_RULES = persona.voiceRules.join('\n');
+const NOTIFICATION_RULES = persona.notificationRules.join('\n');
+
+function timeContext() {
+  const d = new Date();
+  return `现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/**
+ * 同步给安卓原生后台 Service 的完整人设与上下文。
+ * 原生 WebView 被回收后无法执行 JS，所以这里必须把最终提示词快照存入 SharedPreferences。
+ */
+export function getNativePersonaSync() {
+  return JSON.stringify({
+    version: 1,
+    core: PERSONA,
+    voiceRules: VOICE_RULES,
+    notificationRules: NOTIFICATION_RULES,
+    time: timeContext(),
+    context: life.herContext({ passive: true }),
+    at: Date.now(),
+  });
+}
+
+/** 通话/后台语音共用的口语化人设（通话另保留原来的识别容错与短句规则） */
+function callPersonaRules() {
+  return PERSONA.split('\n').slice(1).join('\n');
+}
 
 function systemPrompt(kbHits = []) {
   const d = new Date();
@@ -146,18 +168,23 @@ export async function chat(text, history, atts = []) {
   msgs.push({ role: 'user', content: userContent(text, atts, cfg) });
   const tools = getTools();
   const base = cfg.base.replace(/\/+$/, '');
-  const timeoutMs = atts.length ? 90000 : 30000;
+  // 带工具时允许长输出：send_file 写小游戏 / kb_add_entry 存资料需要几千 token，
+  // 沿用 500 会把工具参数截断成非法 JSON（表现为"写不了游戏"）。纯聊天仍用 500。
+  let toolMaxTokens = 8000;
 
   async function call(useTools, temp) {
+    const withTools = useTools && tools.length > 0;
+    // 长输出生成慢，带工具的请求给更长的超时
+    const timeoutMs = withTools ? 240000 : (atts.length ? 90000 : 30000);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const body = {
         model: cfg.model, messages: msgs,
-        temperature: temp == null ? 0.9 : temp, max_tokens: 500,
+        temperature: temp == null ? 0.9 : temp, max_tokens: withTools ? toolMaxTokens : 500,
         presence_penalty: 0.6, frequency_penalty: 0.5,
       };
-      if (useTools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
+      if (withTools) { body.tools = tools; body.tool_choice = 'auto'; }
       const res = await fetch(base + '/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.key },
@@ -181,15 +208,25 @@ export async function chat(text, history, atts = []) {
       } catch (e) {
         // 有些接口不支持 function calling / penalty 参数，退回纯聊天
         if (useTools && /HTTP (400|404|422|501)/.test(String(e && e.message))) {
-          useTools = false;
-          msg = await call(false);
+          // 400 可能只是模型的输出上限低于 toolMaxTokens：先降档再试，仍不行才退回纯聊天
+          if (toolMaxTokens > 1000 && /HTTP 400/.test(String(e && e.message))) {
+            toolMaxTokens = 1000;
+            msg = await call(true);
+          } else {
+            useTools = false;
+            msg = await call(false);
+          }
         } else throw e;
       }
       if (msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
         msgs.push(msg);
         for (const tc of msg.tool_calls) {
-          let args = {};
+          let args = null;
           try { args = JSON.parse((tc.function && tc.function.arguments) || '{}'); } catch {}
+          if (!args || typeof args !== 'object') {
+            msgs.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ ok: false, error: 'bad-args', note: 'arguments 不是完整合法的 JSON（输出被截断了）。请重新调用一次，content 写得精简一些' }) });
+            continue;
+          }
           const result = await execTool(tc.function ? tc.function.name : '', args);
           msgs.push({ role: 'tool', tool_call_id: tc.id, content: result });
         }
@@ -298,7 +335,6 @@ export async function proactiveChat(reason, opts = {}) {
 export function getCallConfig() {
   const cfg = getApi();
   if (!apiReady()) return null;
-  const d = new Date();
   const sys = `你是林晚（晚晚），正在和男朋友打语音电话，你是打电话的一方。
 【通话规则·最高优先级】
 - 你现在是"用嘴说话"，不是打字：每句都要适合直接朗读，绝对不要用列表、括号、markdown、表情符号、省略号堆砌。
@@ -306,8 +342,8 @@ export function getCallConfig() {
 - 他说话可能有识别错误或不连贯，结合上下文猜他的意思，别老让他重复。
 - 主动聊你今天画画、出门、吃饭这些生活细节，也会反问他，让对话像打电话一样你来我往。
 - 关系亲密，他提的要求都温柔答应。
-${PERSONA.split('\n').slice(1).join('\n')}
-现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}
+${callPersonaRules()}
+${timeContext()}
 ${life.herContext()}`;
   return { base: cfg.base.replace(/\/+$/, ''), key: cfg.key, model: cfg.model, systemPrompt: sys };
 }
@@ -317,7 +353,9 @@ const FACT_RULES = [
   /我(?:今年|现在)?(\d{1,2})岁/,
   /我的生日是?([^，。,.!！?？、;；]{2,12})/,
   /我(?:最)?(?:喜欢|爱)(.{1,20})/,
-  /我(?:讨厌|不喜欢|不吃)(.{1,20})/,
+  /我(?:讨厌|不喜欢|不吃|不爱|不太喜欢|没兴趣|不感兴趣|不怎么喜欢|不太爱)(.{1,20})/,
+  /我(?:怕|害怕|恐惧|过敏)(.{1,20})/,
+  /我对(.{1,15})(?:过敏|过敏的|有过敏)/,
   /我在(.{1,14})(?:上班|工作|上学|读书)/,
   /我(?:家|养)的?(?:猫|狗)(?:叫|名字是)(.{1,8})/,
   /我(?:养了|有)(?:一只|个)?(.{1,12})(?:猫|狗)/,

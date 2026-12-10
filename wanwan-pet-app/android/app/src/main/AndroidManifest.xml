@@ -27,6 +27,7 @@
             android:label="@string/title_activity_main"
             android:theme="@style/AppTheme.NoActionBarLaunch"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize|stateHidden"
             android:exported="true">
 
             <intent-filter>
@@ -95,6 +96,12 @@
             </intent-filter>
         </service>
 
+        <!-- 后台语音陪伴：前台麦克风服务，常驻录音 + ASR + LLM + TTS -->
+        <service
+            android:name=".BackgroundVoiceService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -135,4 +142,8 @@
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+    <!-- 后台语音陪伴：前台麦克风服务 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- 蓝牙耳机通话路由（Android 12+ 运行时申请；仅用于选择音频输出设备，不扫描/不配对） -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 </manifest>
