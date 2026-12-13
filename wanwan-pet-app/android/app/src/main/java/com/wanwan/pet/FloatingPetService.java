@@ -1,6 +1,7 @@
 package com.wanwan.pet;
 
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -34,8 +35,35 @@ public class FloatingPetService extends Service {
 
     public static FloatingPetService self() { return instance; }
 
+    /** 用户是否开启“悬浮桌宠”。与后台提醒服务是否存活分开保存。 */
+    public static boolean overlayEnabled(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_OVERLAY_ENABLED, false);
+    }
+
+    public static void setOverlayEnabled(Context ctx, boolean on) {
+        ctx.getApplicationContext().getSharedPreferences(PREFS, MODE_PRIVATE)
+                .edit().putBoolean(KEY_OVERLAY_ENABLED, on)
+                .putBoolean(KEY_OVERLAY_MIGRATED, true).apply();
+    }
+
+    /** 旧版开关在主 WebView localStorage；由前端首次启动同步一次，避免原生猜测用户意图。 */
+    public static boolean overlayStateMigrated(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_OVERLAY_MIGRATED, false);
+    }
+
+    public boolean hasOverlayView() { return web != null; }
+
+    /** 没有使用时长守护时，关闭悬浮层后仍按旧行为停掉前台服务；提醒由 AlarmManager 负责。 */
+    public static void stopIfNoUsageGuard(Context ctx) {
+        if (!UsageGuard.isOn(ctx) || !UsageGuard.hasPermission(ctx)) {
+            ctx.stopService(new Intent(ctx, FloatingPetService.class));
+        }
+    }
+
     private WindowManager wm;
-    private WebView web;
+    private volatile WebView web;
     private WindowManager.LayoutParams params;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -51,6 +79,9 @@ public class FloatingPetService extends Service {
     // 页面画布固定 320×480dp；窗口裁剪到内容矩形（clip*）后按 origin+clip 定位，
     // 矩形之外加了 FLAG_NOT_TOUCH_MODAL，桌面图标不再被整块 320×480 挡住点不到
     private static final int CANVAS_W = 320, CANVAS_H = 480;
+    private static final String PREFS = "wwp";
+    private static final String KEY_OVERLAY_ENABLED = "ov_enabled";
+    private static final String KEY_OVERLAY_MIGRATED = "ov_enabled_migrated";
     private volatile float originX, originY;
     private int clipX = 0, clipY = 0, clipW = CANVAS_W, clipH = CANVAS_H;
     // 浮窗整体缩放（0.6~1.6）：只放大 WebView 渲染，页面画布仍是 320×480，
@@ -78,9 +109,13 @@ public class FloatingPetService extends Service {
         startForeground(1, Notifier.presence(this));
         running = true;
         // 开机/升级后只为跑使用时长守护而启动时，不弹出悬浮桌宠打扰用户；
-        // 主 App 在前台时同样不弹，等 onPause 回桌面再显示
+        // 主 App 在前台时同样不弹，等 onPause 回桌面再显示。
+        // 即使用户开过悬浮窗后临时进主 App，也必须等 onPause 且开关仍为开启才恢复。
         boolean guardOnly = intent != null && intent.getBooleanExtra("guard_only", false);
-        if (!guardOnly && !appForeground && !CallActivity.active() && Settings.canDrawOverlays(this)) setOverlayVisible(true);
+        if (!guardOnly && overlayEnabled(this)
+                && !appForeground && !CallActivity.active() && Settings.canDrawOverlays(this)) {
+            setOverlayVisible(true);
+        }
         ReminderScheduler.scheduleNext(this);
         if (!guardRunning) {
             guardRunning = true;
@@ -120,6 +155,7 @@ public class FloatingPetService extends Service {
     public void setOverlayVisible(boolean on) {
         // JS 桥在 binder 线程调用时，View/WindowManager 操作必须切回主线程，否则直接崩
         if (Looper.myLooper() != Looper.getMainLooper()) { ui.post(() -> setOverlayVisible(on)); return; }
+        if (on && !overlayEnabled(this)) return;
         if (on) {
             if (web != null || !Settings.canDrawOverlays(this)) return;
             if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)

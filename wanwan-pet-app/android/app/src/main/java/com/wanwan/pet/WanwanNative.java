@@ -63,6 +63,28 @@ public class WanwanNative {
         MainActivity.setSystemBarAppearance("dark".equals(style));
     }
 
+    /** 状态栏高度（dp，WebView 里 1 CSS px = 1 dp）。前端顶部悬浮 UI 用它避开状态栏触摸区域。 */
+    @JavascriptInterface
+    public int statusBarHeightDp() {
+        try {
+            float density = ctx.getResources().getDisplayMetrics().density;
+            if (density <= 0) return 0;
+            return Math.round(MainActivity.statusBarInsetPx() / density);
+        } catch (Throwable e) {
+            return 0;
+        }
+    }
+
+    /**
+     * 全屏 HTML 游戏（尤其包含输入框）关闭后，部分 MIUI WebView 不会主动重建
+     * InputConnection：页面里 textarea 能 focusin，但系统 mServedInputConnection=null，
+     * 软键盘不弹、物理输入也进不去。让 MainActivity 在主线程上清焦点并 restartInput。
+     */
+    @JavascriptInterface
+    public void restoreWebInput() {
+        MainActivity.restoreWebInputConnection();
+    }
+
     // ---------- 通话时保持安静 ----------
     /** 通话进行中且开关打开：除通话语音外，本应用其它播报一律静音。 */
     public static boolean mutedForCall(Context ctx) {
@@ -212,7 +234,11 @@ public class WanwanNative {
     // 浮窗 WebView 里没有 Capacitor bridge，关闭悬浮层必须走这个原生桥
     @JavascriptInterface
     public void stopOverlay() {
-        ctx.stopService(new Intent(ctx, FloatingPetService.class));
+        // 悬浮窗自己的“关闭悬浮层”只关宠物，不影响提醒/使用时长守护。
+        FloatingPetService.setOverlayEnabled(ctx, false);
+        FloatingPetService s = FloatingPetService.self();
+        if (s != null) s.setOverlayVisible(false);
+        FloatingPetService.stopIfNoUsageGuard(ctx);
     }
 
     @JavascriptInterface
@@ -225,7 +251,8 @@ public class WanwanNative {
     @JavascriptInterface
     public void hidePet() { if (svc != null) svc.setOverlayVisible(false); }
 
-    // 跳主 App 聊天用：主界面前台本来就会收起浮窗，这里只是提前一点收掉
+    // 跳主 App 聊天用：只临时隐藏，不改“用户已开启悬浮桌宠”的持久状态。
+    // 主界面 onPause 时仍按 ov_enabled 决定是否恢复。
     @JavascriptInterface
     public void hidePetTemp() {
         FloatingPetService s = FloatingPetService.self();
@@ -539,6 +566,46 @@ public class WanwanNative {
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
 
+    // ---------- Telegram 私聊同步 ----------
+    @JavascriptInterface
+    public String telegramOp(String op, String argsJson) {
+        try {
+            String action = op == null ? "" : op;
+            JSONObject args = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+            switch (action) {
+                case "snapshot":
+                    return TelegramService.snapshot(ctx).toString();
+                case "saveToken":
+                    return TelegramService.saveToken(ctx, args.optString("token", "")).toString();
+                case "setEnabled":
+                    return TelegramService.setEnabled(ctx, args.optBoolean("enabled", false)).toString();
+                case "startPair":
+                    return TelegramService.startPair(ctx).toString();
+                case "test":
+                    return TelegramService.testConnection(ctx,
+                            args.has("token") ? args.optString("token", "") : null).toString();
+                case "syncContext": {
+                    JSONArray history = args.optJSONArray("history");
+                    Boolean chatOpen = args.has("chatOpen") ? args.optBoolean("chatOpen", false) : null;
+                    TelegramService.syncContext(ctx, history, chatOpen,
+                            args.has("ai") && !args.isNull("ai") ? args.optJSONObject("ai") : null);
+                    return ok();
+                }
+                case "setChatVisible":
+                    TelegramService.setChatVisible(ctx, args.optBoolean("visible", false));
+                    return ok();
+                case "clearContext":
+                    TelegramService.clearContext(ctx);
+                    return ok();
+                default:
+                    return err("unknown-op");
+            }
+        } catch (Exception e) {
+            // 不回显原始异常消息：其中可能夹带请求 URL、Token 或私聊正文。
+            return err("telegram-op-failed:" + e.getClass().getSimpleName());
+        }
+    }
+
     // ---------- 系统操作 ----------
     private static String ok() { return "{\"ok\":true}"; }
 
@@ -627,6 +694,24 @@ public class WanwanNative {
             String s = u.getScheme();
             if (s == null || !(s.equals("http") || s.equals("https"))) return err("only-http-https");
             start(new Intent(Intent.ACTION_VIEW, u));
+            return ok();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    /** 聊天里的网页链接：在应用内浏览器打开；AI 的 phone_open_url 仍走系统浏览器。 */
+    @JavascriptInterface
+    public String openWebPage(String url, String title) {
+        try {
+            Uri u = Uri.parse(url == null ? "" : url.trim());
+            String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+            if ((!scheme.equals("http") && !scheme.equals("https")) || u.getHost() == null) {
+                return err("only-http-https");
+            }
+            Intent i = new Intent(ctx, WebBrowserActivity.class);
+            i.putExtra(WebBrowserActivity.EXTRA_URL, u.toString());
+            i.putExtra(WebBrowserActivity.EXTRA_TITLE, title == null ? "" : title);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
             return ok();
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
@@ -1025,6 +1110,7 @@ public class WanwanNative {
                 .putString("ai_base", cleanBase)
                 .putString("ai_model", model == null ? "" : model)
                 .putString("ai_key", key == null ? "" : key)
+                // 旧三参数接口没有 local 标记；若此前已标记本地，必须保留，否则空 Key 会失效。
                 .putLong("ai_config_at", System.currentTimeMillis())
                 .apply();
     }
@@ -1039,14 +1125,108 @@ public class WanwanNative {
         }
     }
 
-    /** Service 侧读取 LLM API 配置；返回 null 表示未配置 */
+    /** 一次同步主模型与故障备用模型；local=true 时允许空 Key。 */
+    @JavascriptInterface
+    public void setAiConfigJson(String json) {
+        try {
+            JSONObject root = new JSONObject(json);
+            JSONObject primary = root.optJSONObject("primary");
+            JSONObject fallback = root.optJSONObject("fallback");
+            SharedPreferences.Editor ed = ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit();
+            saveAiProfile(ed, "ai_", primary);
+            saveAiProfile(ed, "ai_fb_", fallback);
+            // 配置被取消或删除时必须清掉旧值，否则原生后台仍会继续请求旧地址。
+            if (primary == null) {
+                ed.remove("ai_base").remove("ai_model").remove("ai_key").remove("ai_local");
+            }
+            if (fallback == null) {
+                ed.remove("ai_fb_base").remove("ai_fb_model").remove("ai_fb_key").remove("ai_fb_local");
+            }
+            ed.putInt("ai_paid_limit", root.optInt("paidLimit", 0));
+            ed.putLong("ai_config_at", System.currentTimeMillis()).apply();
+        } catch (Exception e) {
+            Log.w("WanwanNative", "setAiConfigJson failed", e);
+        }
+    }
+
+    private static void saveAiProfile(SharedPreferences.Editor ed, String prefix, JSONObject p) {
+        if (p == null) return;
+        String base = p.optString("base", "").replaceAll("/+$", "");
+        String model = p.optString("model", "");
+        String key = p.optString("key", "");
+        boolean local = p.optBoolean("local", false);
+        ed.putString(prefix + "base", base)
+          .putString(prefix + "model", model)
+          .putString(prefix + "key", key)
+          .putBoolean(prefix + "local", local);
+    }
+
+    /** Service 侧读取主 LLM API 配置；返回 null 表示未配置 */
     public static String[] aiConfig(Context ctx) {
-        android.content.SharedPreferences sp = ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE);
-        String base = sp.getString("ai_base", "");
-        String model = sp.getString("ai_model", "");
-        String key = sp.getString("ai_key", "");
-        if (base.isEmpty() || model.isEmpty() || key.isEmpty()) return null;
-        return new String[]{base, model, key};
+        SharedPreferences sp = ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE);
+        return readAiProfile(sp, "ai_");
+    }
+
+    /** Service 侧读取故障备用配置；没有备用时返回 null。 */
+    public static String[] fallbackAiConfig(Context ctx) {
+        return readAiProfile(ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE), "ai_fb_");
+    }
+
+    private static String[] readAiProfile(SharedPreferences sp, String prefix) {
+        String base = sp.getString(prefix + "base", "");
+        String model = sp.getString(prefix + "model", "");
+        String key = sp.getString(prefix + "key", "");
+        boolean local = sp.getBoolean(prefix + "local", false);
+        if (base == null || base.isEmpty() || model == null || model.isEmpty()) return null;
+        if ((key == null || key.isEmpty()) && !local) return null;
+        return new String[]{base, model, key == null ? "" : key, Boolean.toString(local)};
+    }
+
+    private static String usageMonth() {
+        Calendar c = Calendar.getInstance();
+        return c.get(Calendar.YEAR) + "-" + String.format(Locale.US, "%02d", c.get(Calendar.MONTH) + 1);
+    }
+
+    /** JS 读取本月付费对话轮次；仅用于预算，不是实际费用。 */
+    @JavascriptInterface
+    public String getAiUsageJson() {
+        SharedPreferences sp = ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE);
+        String month = usageMonth();
+        int count = month.equals(sp.getString("ai_paid_month", "")) ? sp.getInt("ai_paid_count", 0) : 0;
+        try {
+            return new JSONObject().put("month", month).put("count", count)
+                .put("limit", sp.getInt("ai_paid_limit", 0)).toString();
+        } catch (Exception e) {
+            return "{\"month\":\"" + month + "\",\"count\":" + count + "}";
+        }
+    }
+
+    /** 云端对话首轮前原子扣一次；limit=0 表示不限。返回 false 表示预算已用完。 */
+    @JavascriptInterface
+    public boolean consumeAiRequest(boolean force) {
+        return consumePaidRequest(ctx);
+    }
+
+    public static boolean consumePaidRequest(Context context) {
+        SharedPreferences sp = context.getSharedPreferences("wwp", Context.MODE_PRIVATE);
+        synchronized (WanwanNative.class) {
+            String month = usageMonth();
+            SharedPreferences.Editor ed = sp.edit();
+            int count = month.equals(sp.getString("ai_paid_month", "")) ? sp.getInt("ai_paid_count", 0) : 0;
+            int limit = sp.getInt("ai_paid_limit", 0);
+            if (limit > 0 && count >= limit) return false;
+            ed.putString("ai_paid_month", month).putInt("ai_paid_count", count + 1).apply();
+            return true;
+        }
+    }
+
+    public static boolean paidRequestAllowed(Context context) {
+        SharedPreferences sp = context.getSharedPreferences("wwp", Context.MODE_PRIVATE);
+        int limit = sp.getInt("ai_paid_limit", 0);
+        if (limit <= 0) return true;
+        String month = usageMonth();
+        int count = month.equals(sp.getString("ai_paid_month", "")) ? sp.getInt("ai_paid_count", 0) : 0;
+        return count < limit;
     }
 
     // ---------- 后台语音陪伴 ----------

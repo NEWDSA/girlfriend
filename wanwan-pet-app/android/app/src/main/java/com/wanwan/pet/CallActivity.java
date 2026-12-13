@@ -49,6 +49,16 @@ public class CallActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private String base = "", key = "", model = "", systemPrompt = "";
+    private String fallbackBase = "", fallbackKey = "", fallbackModel = "";
+    private boolean localModel = false, fallbackLocal = false;
+    private String paidRequestId = "";
+
+    private synchronized boolean chargePaidOnce(String requestId, boolean local) {
+        if (local || requestId.equals(paidRequestId)) return true;
+        if (!WanwanNative.consumePaidRequest(this)) return false;
+        paidRequestId = requestId;
+        return true;
+    }
     private final List<Map<String, String>> history = new ArrayList<>();
     private final List<JSONObject> transcript = new ArrayList<>();
 
@@ -111,6 +121,14 @@ public class CallActivity extends Activity {
             base = cfg.optString("base", "").replaceAll("/+$", "");
             key = cfg.optString("key", "");
             model = cfg.optString("model", "");
+            localModel = cfg.optBoolean("local", false);
+            JSONObject fb = cfg.optJSONObject("fallback");
+            if (fb != null) {
+                fallbackBase = fb.optString("base", "").replaceAll("/+$", "");
+                fallbackKey = fb.optString("key", "");
+                fallbackModel = fb.optString("model", "");
+                fallbackLocal = fb.optBoolean("local", false);
+            }
             systemPrompt = cfg.optString("systemPrompt", 
                 "你是晚晚，他的女朋友，正在和他打电话。\n"
                 + "说话要口语化、自然，像真实情侣打电话那样。\n"
@@ -400,6 +418,8 @@ public class CallActivity extends Activity {
     /** 让 LLM 生成一句主动搭话（作为 system 指令注入，不走正常 user 消息通道） */
     private void proactiveAsk() {
         final int myTurn = turn.get();
+        final String requestId = "p-" + myTurn + "-" + System.nanoTime();
+        if (!chargePaidOnce(requestId, localModel)) return;
         new Thread(() -> {
             HttpURLConnection c = null;
             StringBuilder full = new StringBuilder();
@@ -408,21 +428,15 @@ public class CallActivity extends Activity {
                 JSONObject body = new JSONObject();
                 body.put("model", model);
                 body.put("stream", true);
-                body.put("max_tokens", 60); // 主动搭话要短
+                body.put("max_tokens", localModel ? 100 : 60); // 本地预留少量正文 token
                 body.put("temperature", 1.0); // 搭话可以更有创造性
+                applyLocalOptions(body, localModel);
                 JSONArray msgs = new JSONArray();
                 JSONObject sys = new JSONObject();
                 sys.put("role", "system");
-                sys.put("content", systemPrompt);
+                sys.put("content", llmSystemPrompt(localModel));
                 msgs.put(sys);
-                synchronized (history) {
-                    for (Map<String, String> m : history) {
-                        JSONObject mm = new JSONObject();
-                        mm.put("role", m.get("role"));
-                        mm.put("content", m.get("content"));
-                        msgs.put(mm);
-                    }
-                }
+                appendLlmHistory(msgs, localModel);
                 // 注入一条虚拟的 user 消息，引导 LLM 主动搭话
                 JSONObject hint = new JSONObject();
                 hint.put("role", "user");
@@ -435,7 +449,7 @@ public class CallActivity extends Activity {
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(30000); // 主动搭话不需要太长时间
                 c.setRequestProperty("Content-Type", "application/json");
-                c.setRequestProperty("Authorization", "Bearer " + key);
+                setLlmAuth(c, key);
                 c.setDoOutput(true);
                 OutputStream os = c.getOutputStream();
                 os.write(body.toString().getBytes("UTF-8"));
@@ -502,6 +516,43 @@ public class CallActivity extends Activity {
     };
 
     // ---------- 对话回路 ----------
+    private String llmSystemPrompt(boolean local) {
+      if (!local) return systemPrompt;
+      return "你是林晚（晚晚），正在和男朋友打语音电话。用温柔自然的中文口语回复，每次最多两三句短句，"
+          + "不要列表、markdown、表情或解释，不要假装执行了操作。认真回应他说的话，可以自然反问。";
+    }
+
+    private void appendLlmHistory(JSONArray msgs, boolean local) throws Exception {
+      synchronized (history) {
+        int start = local ? Math.max(0, history.size() - 6) : 0;
+        for (int i = start; i < history.size(); i++) {
+          Map<String, String> m = history.get(i);
+          JSONObject mm = new JSONObject();
+          mm.put("role", m.get("role"));
+          mm.put("content", m.get("content"));
+          msgs.put(mm);
+        }
+      }
+    }
+
+    private static void setLlmAuth(HttpURLConnection c, String key) {
+      if (key != null && !key.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + key);
+    }
+
+    private static void applyLocalOptions(JSONObject body, boolean local) throws Exception {
+      if (local) body.put("chat_template_kwargs", new JSONObject().put("enable_thinking", false));
+    }
+
+    private static boolean retriableHttp(HttpURLConnection c) {
+      if (c == null) return true;
+      try {
+        int code = c.getResponseCode();
+        return code == 408 || code == 429 || code >= 500;
+      } catch (Exception e) {
+        return true;
+      }
+    }
+
     private void onHeard(String userText) {
         // 用户说话了 → 重置沉默计时器
         lastActivityAt = System.currentTimeMillis();
@@ -512,11 +563,17 @@ public class CallActivity extends Activity {
         um.put("role", "user");
         um.put("content", userText);
         synchronized (history) { history.add(um); }
-        new Thread(() -> llmTurn(userText, myTurn), "wwp-call-llm").start();
+        final String requestId = "u-" + myTurn + "-" + System.nanoTime();
+        new Thread(() -> llmTurn(userText, myTurn, requestId), "wwp-call-llm").start();
     }
 
     /** 流式 LLM：按句切分，逐句 TTS 入队播放。 */
-    private void llmTurn(String userText, int myTurn) {
+    private void llmTurn(String userText, int myTurn, String requestId) {
+        if (!chargePaidOnce(requestId, localModel)) {
+            if (fallbackLocal && !fallbackBase.isEmpty())
+                fallbackNonStream(userText, myTurn, fallbackBase, fallbackModel, fallbackKey, true, requestId);
+            return;
+        }
         HttpURLConnection c = null;
         StringBuilder full = new StringBuilder();
         StringBuilder sentBuf = new StringBuilder();
@@ -527,27 +584,21 @@ public class CallActivity extends Activity {
             JSONArray msgs = new JSONArray();
             JSONObject sys = new JSONObject();
             sys.put("role", "system");
-            sys.put("content", systemPrompt);
+            sys.put("content", llmSystemPrompt(localModel));
             msgs.put(sys);
-            synchronized (history) {
-                for (Map<String, String> m : history) {
-                    JSONObject mm = new JSONObject();
-                    mm.put("role", m.get("role"));
-                    mm.put("content", m.get("content"));
-                    msgs.put(mm);
-                }
-            }
+            appendLlmHistory(msgs, localModel);
             body.put("messages", msgs);
             // 电话场景必须短：限制输出长度，首句才能快速进合成
-            body.put("max_tokens", 150);
+            body.put("max_tokens", localModel ? 180 : 150);
             body.put("temperature", 0.9);
+            applyLocalOptions(body, localModel);
 
             c = (HttpURLConnection) new URL(base + "/chat/completions").openConnection();
             c.setRequestMethod("POST");
             c.setConnectTimeout(15000);
             c.setReadTimeout(60000);
             c.setRequestProperty("Content-Type", "application/json");
-            c.setRequestProperty("Authorization", "Bearer " + key);
+            setLlmAuth(c, key);
             c.setDoOutput(true);
             OutputStream os = c.getOutputStream();
             os.write(body.toString().getBytes("UTF-8"));
@@ -597,39 +648,41 @@ public class CallActivity extends Activity {
                 synchronized (transcript) { transcript.add(tr); }
             }
         } catch (Exception e) {
-            // 流式失败：非流式回退一次
-            if (full.length() == 0 && !ended) fallbackNonStream(userText, myTurn);
+            // 流式失败：先非流式回退；主模型完全无正文且属于可重试错误时才换备用。
+            if (full.length() == 0 && !ended) {
+                boolean retriable = retriableHttp(c);
+                boolean got = fallbackNonStream(userText, myTurn, base, model, key, localModel, requestId);
+                if (!got && retriable && !fallbackBase.isEmpty() && turn.get() == myTurn) {
+                    fallbackNonStream(userText, myTurn, fallbackBase, fallbackModel, fallbackKey, fallbackLocal, requestId);
+                }
+            }
         } finally {
             if (c != null) c.disconnect();
         }
     }
 
-    private void fallbackNonStream(String userText, int myTurn) {
+    private boolean fallbackNonStream(String userText, int myTurn, String apiBase, String apiModel, String apiKey, boolean local, String requestId) {
         HttpURLConnection c = null;
         try {
+            if (!chargePaidOnce(requestId, local)) return false;
             JSONObject body = new JSONObject();
-            body.put("model", model);
+            body.put("model", apiModel);
             body.put("stream", false);
+            body.put("max_tokens", local ? 180 : 150);
+            applyLocalOptions(body, local);
             JSONArray msgs = new JSONArray();
             JSONObject sys = new JSONObject();
             sys.put("role", "system");
-            sys.put("content", systemPrompt);
+            sys.put("content", llmSystemPrompt(local));
             msgs.put(sys);
-            synchronized (history) {
-                for (Map<String, String> m : history) {
-                    JSONObject mm = new JSONObject();
-                    mm.put("role", m.get("role"));
-                    mm.put("content", m.get("content"));
-                    msgs.put(mm);
-                }
-            }
+            appendLlmHistory(msgs, local);
             body.put("messages", msgs);
-            c = (HttpURLConnection) new URL(base + "/chat/completions").openConnection();
+            c = (HttpURLConnection) new URL(apiBase + "/chat/completions").openConnection();
             c.setRequestMethod("POST");
             c.setConnectTimeout(15000);
-            c.setReadTimeout(60000);
+            c.setReadTimeout(local ? 90000 : 60000);
             c.setRequestProperty("Content-Type", "application/json");
-            c.setRequestProperty("Authorization", "Bearer " + key);
+            setLlmAuth(c, apiKey);
             c.setDoOutput(true);
             OutputStream os = c.getOutputStream();
             os.write(body.toString().getBytes("UTF-8"));
@@ -656,11 +709,13 @@ public class CallActivity extends Activity {
                 tr.put("a", reply);
                 synchronized (transcript) { transcript.add(tr); }
                 speakSentence(reply, myTurn);
+                return true;
             }
         } catch (Exception ignored) {
         } finally {
             if (c != null) c.disconnect();
         }
+        return false;
     }
 
     private void speakSentence(String sentence, int myTurn) {
@@ -709,7 +764,8 @@ public class CallActivity extends Activity {
         self = null;
         // 通话结束，若主 App 不在前台则把浮窗放回来
         FloatingPetService fs = FloatingPetService.self();
-        if (fs != null && !FloatingPetService.appForeground
+        if (fs != null && FloatingPetService.overlayEnabled(this)
+                && !FloatingPetService.appForeground
                 && android.provider.Settings.canDrawOverlays(this)) fs.setOverlayVisible(true);
         finish();
     }

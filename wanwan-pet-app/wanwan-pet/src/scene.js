@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 
 // 安卓悬浮窗模式（index.html?mode=pet）：待机走路片段默认冻结，没人点就不跳动
 const PET_OVERLAY = new URLSearchParams(location.search).get('mode') === 'pet';
@@ -13,7 +14,6 @@ const MODEL_PREFIX = 'model3d-';          // 自定义模型记录的键前缀
 const LEGACY_MODEL_KEY = 'model-glb';     // 旧版只有一个模型槽位
 const DEFAULT_MODEL_KEY = 'model3dDefault';
 export const BUILTIN_MODELS = [
-  { id: 'wanwan', name: '晚晚', builtin: true, url: 'assets3d/wanwan.glb?v=rig1' },
   { id: 'alina', name: 'Alina', builtin: true, url: 'assets3d/alina.glb?v=hd-raw' },
 ];
 function assetDb() {
@@ -56,7 +56,10 @@ function kvKeys() {
 export function getModelDefault() {
   let id = null;
   try { id = localStorage.getItem(DEFAULT_MODEL_KEY); } catch { id = null; }
-  return id || BUILTIN_MODELS[0].id;
+  if (id?.startsWith(MODEL_PREFIX)) return id;
+  // 内置模型可能随版本精简；已不存在的旧内置 id 一律使用当前第一个模型。
+  if (!BUILTIN_MODELS.some(m => m.id === id)) return BUILTIN_MODELS[0].id;
+  return id;
 }
 export function setModelDefault(id) {
   try { localStorage.setItem(DEFAULT_MODEL_KEY, id); } catch { /* 隐私模式等存不进去，仅本次有效 */ }
@@ -168,7 +171,29 @@ const TOP_TINTS = {
   suit: '#414653',
 };
 
+const CC_TO_VRM_BONE = {
+  CC_Base_Hip: 'hips',
+  CC_Base_Spine01: 'spine',
+  CC_Base_Spine02: 'chest',
+  CC_Base_NeckTwist01: 'neck',
+  CC_Base_NeckTwist02: 'neck',
+  CC_Base_Head: 'head',
+  CC_Base_L_Eye: 'leftEye',
+  CC_Base_R_Eye: 'rightEye',
+  CC_Base_L_Clavicle: 'leftShoulder',
+  CC_Base_R_Clavicle: 'rightShoulder',
+  CC_Base_L_Upperarm: 'leftUpperArm',
+  CC_Base_R_Upperarm: 'rightUpperArm',
+  CC_Base_L_Forearm: 'leftLowerArm',
+  CC_Base_R_Forearm: 'rightLowerArm',
+  CC_Base_L_Hand: 'leftHand',
+  CC_Base_R_Hand: 'rightHand',
+};
+
 function findBone(root, name) {
+  const vrm = root?.userData?.vrm;
+  const vrmName = CC_TO_VRM_BONE[name];
+  if (vrm && vrmName) return vrm.humanoid.getNormalizedBoneNode(vrmName);
   let out = null;
   root.traverse(o => { if (!out && o.isBone && o.name === name) out = o; });
   return out;
@@ -177,6 +202,9 @@ function findBone(root, name) {
 // CC rigs keep Upperarm/Forearm as plain nodes; only Clavicle/Twist/Hand are skin
 // joints, so arm posing has to look them up without the isBone filter.
 function findNode(root, name) {
+  const vrm = root?.userData?.vrm;
+  const vrmName = CC_TO_VRM_BONE[name];
+  if (vrm && vrmName) return vrm.humanoid.getNormalizedBoneNode(vrmName);
   let out = null;
   root.traverse(o => { if (!out && o.name === name) out = o; });
   return out;
@@ -205,6 +233,8 @@ export async function createPet(canvas, opts = {}) {
   await MeshoptDecoder.ready;
   const loader = new GLTFLoader();
   loader.setMeshoptDecoder(MeshoptDecoder);
+  // VRM 是带人形/表情扩展的 glTF；普通 GLB 仍走原加载流程。
+  loader.register(parser => new VRMLoaderPlugin(parser));
 
   let gltf;
   const src = await resolveModel();
@@ -212,12 +242,33 @@ export async function createPet(canvas, opts = {}) {
     gltf = src.buf
       ? await new Promise((res, rej) => loader.parse(src.buf, '', res, rej))
       : await loader.loadAsync(src.url);
-  } catch { gltf = null; }
+  } catch (err) {
+    console.error('[model] load failed', src.url || src.id, err);
+    gltf = null;
+  }
   // 选中的模型打不开时退回第一个内置模型，保证人物一定能出来
   if (!gltf && src.id !== BUILTIN_MODELS[0].id) gltf = await loader.loadAsync(BUILTIN_MODELS[0].url);
   const model = gltf.scene;
+  const vrm = gltf.userData?.vrm || null;
+  if (vrm) {
+    // VRM 0.x 与 1.0 的正面约定相差 180°；VRMUtils 只处理 0.x。
+    VRMUtils.rotateVRM0(vrm);
+    model.userData.vrm = vrm;
+    // 每帧在标准化骨架上重置并叠加动作，再由 humanoid 同步到真实骨骼。
+    vrm.humanoid.autoUpdateHumanBones = true;
+    if (vrm.lookAt) vrm.lookAt.autoUpdate = false; // 沿用本项目的鼠标/触摸视线
+  }
   scene.add(model);
   model.updateMatrixWorld(true);
+  let vrmSideSign = 1;
+  if (vrm) {
+    const lp = vrm.humanoid.getRawBoneNode('leftUpperArm')?.getWorldPosition(new THREE.Vector3());
+    const rp = vrm.humanoid.getRawBoneNode('rightUpperArm')?.getWorldPosition(new THREE.Vector3());
+    if (lp && rp) {
+      model.worldToLocal(lp); model.worldToLocal(rp);
+      vrmSideSign = lp.x >= rp.x ? 1 : -1;
+    }
+  }
 
   let topMat = null;
   model.traverse(o => {
@@ -280,10 +331,52 @@ export async function createPet(canvas, opts = {}) {
     morphMeshes.push({ dict: o.morphTargetDictionary, inf: o.morphTargetInfluences });
   });
   const setMorph = (name, v) => {
+    if (vrm) return; // VRM 的表情由 expressionManager 统一写入，避免双重叠加
     for (const { dict, inf } of morphMeshes) {
       const idx = dict[name];
       if (idx !== undefined) inf[idx] = v;
     }
+  };
+  const expressionManager = vrm?.expressionManager || null;
+  const vrmFaceCur = {};
+  const VRM_FACE_TARGETS = {
+    neutral: {},
+    happy: { happy: 0.72 },
+    shy: { happy: 0.34, lookDown: 0.16 },
+    sleepy: { relaxed: 0.22 },
+    surprised: { surprised: 0.82 },
+    think: { lookUp: 0.28 },
+    sad: { sad: 0.68 },
+    pout: { angry: 0.16, MouthPucker: 0.34 },
+    angry: { angry: 0.82 },
+    joy: { happy: 1 },
+    laugh: { happy: 1 },
+    dejected: { sad: 0.58, lookDown: 0.34 },
+    lost: { sad: 0.28, lookDown: 0.24 },
+    sing: { happy: 0.18 },
+  };
+  const vrmExpression = (...names) => {
+    if (!expressionManager) return null;
+    for (const name of names) {
+      const exp = expressionManager.getExpression(name);
+      if (exp) return exp.expressionName;
+    }
+    return null;
+  };
+  const vrmFaceAliases = new Map();
+  for (const map of Object.values(VRM_FACE_TARGETS)) {
+    for (const name of Object.keys(map)) {
+      const resolved = vrmExpression(name, name === 'happy' ? 'Joy' : name);
+      if (resolved) vrmFaceAliases.set(name, resolved);
+    }
+  }
+  const vrmBlinkName = vrmExpression('blink', 'Blink', 'EyeBlinkLeft');
+  const vrmJawName = vrmExpression('aa', 'JawOpen', 'A');
+  const vrmLookNames = {
+    up: vrmExpression('lookUp', 'LookUp', 'EyeLookUpLeft'),
+    down: vrmExpression('lookDown', 'LookDown', 'EyeLookDownLeft'),
+    left: vrmExpression('lookLeft', 'LookLeft', 'EyeLookOutLeft'),
+    right: vrmExpression('lookRight', 'LookRight', 'EyeLookInLeft'),
   };
 
   // ---- expression state ----
@@ -451,10 +544,16 @@ export async function createPet(canvas, opts = {}) {
   const box = new THREE.Box3().setFromObject(model);
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
-  const FRAMES = { normal: [0.74, 0.66, 1], close: [0.92, 0.32, 1], mini: [0.80, 0.74, 1.16], full: [0.5, 1, 1.08] };
-  let frameTy = 0.72, frameVh = 0.62, framePad = 1;
-  let frameTyT = 0.72, frameVhT = 0.62, framePadT = 1;
+  const initialHeadY = head ? head.getWorldPosition(new THREE.Vector3()).y : box.max.y;
+  const headTopOffset = Math.max(size.y * 0.1, box.max.y - initialHeadY);
+  // 主界面使用全身舞台构图；close/mini 仍是聊天 peek 与悬浮小窗的近景。
+  const FRAMES = { normal: [0.515, 0.91, 1], close: [0.92, 0.32, 1], mini: [0.80, 0.74, 1.16], full: [0.5, 1, 1.08] };
+  let frameTy = 0.515, frameVh = 0.91, framePad = 1;
+  let frameTyT = 0.515, frameVhT = 0.91, framePadT = 1;
   let viewZoom = 1, viewZoomT = 1, viewYaw = 0, viewYawT = 0;
+  // 主页不允许无限放大：双指/滚轮最多到 1.08 倍，避免头部直接冲出舞台。
+  const MAX_VIEW_ZOOM = 1.08;
+  const headAnchorWorld = new THREE.Vector3();
   const fov = camera.fov * Math.PI / 180;
 
   const resize = () => {
@@ -496,6 +595,19 @@ export async function createPet(canvas, opts = {}) {
       if (PET_OVERLAY && mixer.timeScale !== 0 && t > idleWakeUntil) mixer.timeScale = 0;
       mixer.update(dt);
     }
+    if (vrm) {
+      // 从 T-pose 的相对旋转重新叠加本帧动作，避免挥手/视线逐帧累积。
+      vrm.humanoid.resetNormalizedPose();
+      const upperL = vrm.humanoid.getNormalizedBoneNode('leftUpperArm');
+      const upperR = vrm.humanoid.getNormalizedBoneNode('rightUpperArm');
+      const lowerL = vrm.humanoid.getNormalizedBoneNode('leftLowerArm');
+      const lowerR = vrm.humanoid.getNormalizedBoneNode('rightLowerArm');
+      const breathe = PET_OVERLAY ? 0 : Math.sin(t * 1.7) * 0.018;
+      if (upperL) { upperL.rotation.z -= (0.92 + breathe) * vrmSideSign; upperL.rotation.x -= 0.035; }
+      if (upperR) { upperR.rotation.z += (0.92 + breathe) * vrmSideSign; upperR.rotation.x -= 0.035; }
+      if (lowerL) lowerL.rotation.x -= 0.09;
+      if (lowerR) lowerR.rotation.x -= 0.09;
+    }
 
     // blink scheduler
     nextBlink -= dt;
@@ -532,6 +644,27 @@ export async function createPet(canvas, opts = {}) {
     const b = Math.max(blink, tgt.blink || 0);
     for (const n of MORPH_MAP.blink) setMorph(n, b);
     for (const n of MORPH_MAP.lashDown) setMorph(n, b * 0.55);
+    if (vrm && expressionManager) {
+      // 只清实际使用的表情，避免每帧触碰不存在的 ARKit 自定义项。
+      for (const name of vrmFaceAliases.values()) expressionManager.setValue(name, 0);
+      for (const [key, value] of Object.entries(VRM_FACE_TARGETS[exprName] || {})) {
+        const name = vrmFaceAliases.get(key);
+        if (!name) continue;
+        vrmFaceCur[name] = (vrmFaceCur[name] || 0) + (value - (vrmFaceCur[name] || 0)) * Math.min(1, dt * 8);
+        expressionManager.setValue(name, vrmFaceCur[name]);
+      }
+      if (vrmBlinkName) expressionManager.setValue(vrmBlinkName, b);
+      if (vrmJawName && exprName === 'sing') {
+        const open = 0.08 + 0.3 * Math.abs(Math.sin(t * 5.2));
+        expressionManager.setValue(vrmJawName, open);
+      }
+      for (const [dir, name] of Object.entries(vrmLookNames)) {
+        if (!name) continue;
+        const value = dir === 'up' ? Math.max(0, lookY) : dir === 'down' ? Math.max(0, -lookY)
+          : dir === 'left' ? Math.max(0, -lookX) : Math.max(0, lookX);
+        expressionManager.setValue(name, value * 0.55);
+      }
+    }
     if (exprName === 'sing') {
       // singing keeps the mouth moving instead of holding one open shape
       const open = 0.08 + 0.34 * Math.abs(Math.sin(t * 5.2)) * (0.6 + 0.4 * Math.sin(t * 1.3));
@@ -586,31 +719,23 @@ export async function createPet(canvas, opts = {}) {
     camera.position.set(center.x + Math.sin(yawCam) * dist, targetY + 0.02 + Math.sin(t * 0.4) * 0.003, center.z + Math.cos(yawCam) * dist);
     camera.lookAt(center.x, targetY + 0.02, center.z);
 
+    if (vrm) vrm.update(dt);
+
+    // 头顶锚点：头骨世界坐标再向上约 11% 身高，交给前端定位对话气泡。
+    if (opts.onHeadAnchor && head) {
+      head.getWorldPosition(headAnchorWorld);
+      headAnchorWorld.y += headTopOffset + size.y * 0.012;
+      const projected = headAnchorWorld.clone().project(camera);
+      opts.onHeadAnchor({
+        x: (projected.x * 0.5 + 0.5) * canvas.clientWidth,
+        y: (-projected.y * 0.5 + 0.5) * canvas.clientHeight,
+        visible: projected.z > -1 && projected.z < 1,
+      });
+    }
+
     renderer.render(scene, camera);
     requestAnimationFrame(frame);
   }
-
-  window.__probe = () => {
-    const v = new THREE.Vector3();
-    const arm = {};
-    for (const [k, b] of Object.entries({ upper: armR.upper, fore: armR.fore, hand: armR.hand, spine })) {
-      arm[k] = b ? { name: b.name, pos: b.getWorldPosition(v).toArray().map(x => +x.toFixed(3)) } : null;
-    }
-    const morph = n => {
-      const i = morphMeshes[0]?.dict[n];
-      return i === undefined ? null : +morphMeshes[0].inf[i].toFixed(3);
-    };
-    return {
-      head: head ? head.getWorldPosition(v).toArray().map(x => +x.toFixed(4)) : null,
-      cam: camera.position.toArray().map(x => +x.toFixed(3)),
-      box: { min: box.min.toArray().map(x => +x.toFixed(3)), max: box.max.toArray().map(x => +x.toFixed(3)) },
-      morphs: morphMeshes.map(m => Object.keys(m.dict).length),
-      expr: { jaw: morph('Jaw_Open'), smile: morph('Mouth_Smile_L'), brow: morph('Brow_Drop_L'), blink: morph('Eye_Blink_L') },
-      arm,
-    };
-  };
-  window.__setMorph = (name, v) => { setMorph(name, v); return name; };
-  window.__seek = (s) => { if (mixer) { mixer.setTime(s); } };
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { running = false; }
@@ -648,14 +773,16 @@ export async function createPet(canvas, opts = {}) {
       const f = FRAMES[mode] || FRAMES.normal;
       frameTyT = f[0]; frameVhT = f[1]; framePadT = f[2] || 1;
     },
-    zoomBy(f) { viewZoomT = Math.max(0.6, Math.min(2.2, viewZoomT * f)); },
+    zoomBy(f, maxZoom = MAX_VIEW_ZOOM) { viewZoomT = Math.max(0.6, Math.min(maxZoom, viewZoomT * f)); },
+    getZoom() { return viewZoomT; },
     yawBy(d) { viewYawT = Math.max(-0.9, Math.min(0.9, viewYawT + d)); },
     resetView() { viewZoomT = 1; viewYawT = 0; },
+    supportsOutfitTint: !!topMat,
     setOutfit(id) {
-      if (topMat) {
-        topMat.color = new THREE.Color(TOP_TINTS[id] || TOP_TINTS.cream);
-        topMat.needsUpdate = true;
-      }
+      if (!topMat) return false;
+      topMat.color = new THREE.Color(TOP_TINTS[id] || TOP_TINTS.cream);
+      topMat.needsUpdate = true;
+      return true;
     },
     start() { frame(); },
     // 3D 自拍：强制渲染一帧后导出 JPEG dataURL（renderer 开了 preserveDrawingBuffer）
@@ -678,8 +805,6 @@ export async function createPet(canvas, opts = {}) {
       renderer.dispose();
     },
   };
-  window.__pet = api;
-  window.__frame = (ty, vh, pad = 1) => { frameTyT = ty; frameVhT = vh; framePadT = pad; };
   return api;
 }
 

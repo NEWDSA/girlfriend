@@ -10,6 +10,10 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-t: env(safe-area-inset-top, 0px);
   --vv-h: 100dvh; /* 由 JS 监听 visualViewport 动态更新，软键盘弹出时自动收缩 */
+  /* 主页人物舞台：由 JS 按真实顶栏 / dock 测量后写入，避免固定公式侵入天气栏 */
+  --home-top: calc(var(--safe-t) + 116px);
+  --home-bottom: calc(var(--safe-b) + 68px);
+  --home-height: calc(100dvh - var(--home-top) - var(--home-bottom));
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -111,8 +115,10 @@ svg { display: block; }
 #stage { position: absolute; inset: 0; }
 .pet {
   position: absolute; z-index: 10;
-  left: 50%; bottom: calc(var(--safe-b) + 56px);
-  width: calc(min(88vw, 430px) * var(--pet-ws, 1)); height: calc(min(72vh, 560px, calc(100vh - 176px - var(--safe-t, 0px))) * var(--pet-sh, 1)); height: calc(min(72vh, 560px, calc(100dvh - 176px - var(--safe-t, 0px))) * var(--pet-sh, 1));
+  left: 50%; top: auto; bottom: var(--home-bottom);
+  width: calc(min(88vw, 430px) * var(--pet-ws, 1)); height: calc(var(--home-height) * var(--pet-sh, 1));
+  max-width: calc(100vw - 16px);
+  max-height: var(--home-height);
   transform: translate(calc(-50% + var(--dx, 0px)), var(--dy, 0px));
   transition: width .35s ease, height .35s ease, transform .2s ease;
   touch-action: none;
@@ -164,9 +170,31 @@ svg { display: block; }
   background: inherit; border-right: 1px solid rgba(255, 255, 255, .8); border-bottom: 1px solid rgba(255, 255, 255, .8);
   transform: rotate(45deg); border-radius: 0 0 3px 0;
 }
+/* 主页：气泡由 JS 锚定到头顶；top/left 是相对人物容器的坐标。
+   只用透明度和缩放做动画，避免关键帧覆盖 JS 定位。 */
+body:not(.pet-only):not(.sheet-open) .pet:not(.mini):not(.peek) .bubble {
+  left: var(--head-x, 50%); top: var(--head-y, 6%); bottom: auto;
+  transform: translate(var(--bubble-shift-x, -50%), calc(-100% - 4px)) scale(.96);
+  transform-origin: 50% 100%;
+  max-width: min(74vw, 280px);
+}
+body:not(.pet-only):not(.sheet-open) .pet:not(.mini):not(.peek) .bubble.on {
+  transform: translate(var(--bubble-shift-x, -50%), calc(-100% - 10px)) scale(1);
+}
+body:not(.pet-only):not(.sheet-open) .pet:not(.mini):not(.peek) .bubble.pop {
+  animation: bpop-home .35s cubic-bezier(.2, 1.4, .4, 1);
+}
+@keyframes bpop-home {
+  0% { transform: translate(var(--bubble-shift-x, -50%), calc(-100% - 10px)) scale(.9); }
+  55% { transform: translate(var(--bubble-shift-x, -50%), calc(-100% - 10px)) scale(1.03); }
+  100% { transform: translate(var(--bubble-shift-x, -50%), calc(-100% - 10px)) scale(1); }
+}
+body:not(.pet-only):not(.sheet-open) .pet:not(.mini):not(.peek) .bubble::after {
+  left: var(--tail-x, 50%); margin-left: -5px;
+}
 .pet.peek {
   width: 152px; height: min(214px, calc(34dvh - 74px));
-  left: 16px; bottom: calc(66dvh + 10px);
+  left: 16px; top: auto; bottom: calc(66dvh + 10px);
   transform: none; z-index: 45;
 }
 .pet.peek .bubble {
@@ -180,7 +208,7 @@ svg { display: block; }
   55% { transform: translate(0, 0) scale(1.03); }
   100% { transform: translate(0, 0) scale(1); }
 }
-.pet.mini { width: 132px; height: 182px; left: auto; right: 14px; bottom: calc(var(--safe-b) + 84px); transform: none; z-index: 12; }
+.pet.mini { width: 132px; height: 182px; left: auto; right: 14px; top: auto; bottom: calc(var(--safe-b) + 84px); transform: none; z-index: 12; }
 .pet.mini .nameplate { display: none; }
 .pet.mini .bubble {
   left: auto; right: 0; max-width: 60vw;
@@ -341,6 +369,7 @@ body.tab-mini .pet.mini {
   height: calc(min(68vh, 560px, calc(100dvh - 185px)) * var(--pet-sh, 1));
   left: 50%;
   right: auto;
+  top: auto;
   bottom: calc(var(--safe-b) + 118px); /* 稍上移避开 dock */
   transform: translate(calc(-50% + var(--dx, 0px)), var(--dy, 0px));
   z-index: 10;
@@ -825,7 +854,6 @@ body:not(.desktop-app) .sheet.outfit-sheet.on #sheetBody { overflow: hidden; pad
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-height: 720px) {
-  .pet { height: calc(min(68vh, 470px, calc(100vh - 160px - var(--safe-t, 0px))) * var(--pet-sh, 1)); height: calc(min(68vh, 470px, calc(100dvh - 160px - var(--safe-t, 0px))) * var(--pet-sh, 1)); bottom: calc(var(--safe-b) + 56px); }
   .clock strong { font-size: 26px; }
 }
 
@@ -835,14 +863,24 @@ body:not(.desktop-app) .sheet.outfit-sheet.on #sheetBody { overflow: hidden; pad
   background: #f3e7d7; box-shadow: var(--shadow);
   user-select: none; -webkit-user-select: none;
 }
-/* 2D 立绘：放大到接近真人比例，去掉卡片感，让她"站"在房间里 */
+/* 2D 立绘：容器始终跟随当前图片比例，不再用窄高框 cover 裁掉肩膀和手臂。
+   --a2d-ratio 由 avatar2d.js 在图片加载后写入（高 / 宽）。
+   pet-ws / pet-sh 在 2D 下共同控制等比缩放，不单独拉伸人物。 */
 body.avatar-2d:not(.pet-only) .pet:not(.mini):not(.peek) {
-  width: calc(min(80vw, 400px) * var(--pet-ws, 1));
-  /* 立绘紧贴 dock 顶部，吃满可用垂直空间给上方气泡留足余地；
-     立绘图为 900x1286（宽高比 0.7），cover 模式 + object-position: 50% 26% 保证头肩完整 */
-  height: calc(min(72vh, 560px) * var(--pet-sh, 1));
-  max-height: calc(100dvh - 80px - var(--safe-t, 0px) - var(--safe-b) - 56px);
-  bottom: calc(var(--safe-b) + 56px);
+  width: min(calc(min(80vw, 400px) * var(--pet-ws, 1) * var(--pet-sh, 1)), var(--home-2d-max-w, 9999px));
+  height: auto;
+  aspect-ratio: 1 / var(--a2d-ratio, 1.42889);
+  max-height: var(--home-height);
+  top: auto;
+  bottom: var(--home-bottom);
+}
+body.avatar-2d:not(.pet-only).tab-mini .pet.mini {
+  width: calc(min(88vw, 430px) * var(--pet-ws, 1) * var(--pet-sh, 1));
+  height: auto;
+  aspect-ratio: 1 / var(--a2d-ratio, 1.42889);
+  max-height: var(--home-height);
+  top: auto;
+  bottom: var(--home-bottom);
 }
 body.avatar-2d .a2d { border-radius: 0; background: transparent; box-shadow: none; }
 body.avatar-2d .a2d-breathe {
@@ -863,6 +901,21 @@ body.avatar-2d .a2d.cut .a2d-breathe {
 }
 body.avatar-2d .a2d.cut .a2d-breathe::after { display: none; }
 body.avatar-2d .a2d-portrait { filter: sepia(.06) saturate(1.04) brightness(1.01); }
+/* 主舞台完整展示：图片按原比例缩入安全框，底部对齐；顶部/左右留出呼吸与轻摇余量。
+   只覆盖普通主舞台，mini / peek / pet-only 继续使用原来的取景方式。 */
+body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d,
+body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d { overflow: visible; }
+body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d-breathe,
+body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d-breathe { inset: 14px 10px 2px; }
+body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d-portrait,
+body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d-portrait {
+  object-fit: contain;
+  object-position: 50% 100%;
+  transform: scale(1.025);
+  transform-origin: 50% 100%;
+}
+body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d.swapping .a2d-portrait,
+body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d.swapping .a2d-portrait { transform: scale(1.025); }
 body.avatar-2d .pet.peek .a2d-portrait { object-position: 50% 10%; }
 body.avatar-2d .pet.peek .bubble { left: calc(100% + 10px); bottom: 32%; max-width: min(62vw, 232px); }
 body.avatar-2d .pet.peek .bubble::after { display: none; }
@@ -937,6 +990,9 @@ body.avatar-2d .nameplate { bottom: 6px; }
 .field span { display: block; font-size: 11.5px; color: #8f7666; margin-bottom: 5px; }
 .field input { width: 100%; border: 1px solid var(--line); background: rgba(255, 253, 248, .8); border-radius: 12px; padding: 9px 12px; font-size: 13px; color: var(--ink); outline: none; }
 .field input:focus { border-color: var(--accent); }
+.model-local-row { margin: 10px 0; padding: 11px 13px; }
+.model-local-row .switch { width: 40px; height: 24px; }
+.field input:disabled, .field select:disabled { opacity: .5; }
 .field select {
   width: 100%; border: 1px solid var(--line); border-radius: 12px;
   padding: 9px 34px 9px 12px; font-size: 13px; color: var(--ink); outline: none; cursor: pointer;
@@ -1168,11 +1224,19 @@ body.desktop-app .room::before {
   content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 32%;
   background: linear-gradient(180deg, rgba(214, 180, 152, 0) 0, rgba(208, 170, 140, .3) 40%, rgba(176, 134, 106, .46) 100%);
 }
-body.desktop-app .pet,
-body.desktop-app.avatar-2d:not(.pet-only) .pet:not(.mini):not(.peek) {
-  bottom: 104px;
+body.desktop-app:not(.pet-only) .pet {
+  top: auto; bottom: var(--home-bottom);
   width: calc(min(34vw, 540px) * var(--pet-ws, 1));
-  height: calc(min(76dvh, 820px, calc(100dvh - 176px)) * var(--pet-sh, 1));
+  height: calc(var(--home-height) * var(--pet-sh, 1));
+  max-height: var(--home-height);
+  transition: width .35s ease, height .35s ease, transform .45s cubic-bezier(.22, .9, .3, 1);
+}
+body.desktop-app:not(.pet-only).avatar-2d .pet:not(.mini):not(.peek) {
+  top: auto; bottom: var(--home-bottom);
+  width: min(calc(min(34vw, 540px) * var(--pet-ws, 1) * var(--pet-sh, 1)), var(--home-2d-max-w, 9999px));
+  height: auto;
+  aspect-ratio: 1 / var(--a2d-ratio, 1.42889);
+  max-height: var(--home-height);
   transition: width .35s ease, height .35s ease, transform .45s cubic-bezier(.22, .9, .3, 1);
 }
 /* 该规则特异性高于 .pet.dragging，必须在这里再压一次：拖拽中禁用 transform 过渡，
@@ -1199,8 +1263,9 @@ body.desktop-app .dock {
   border: 1px solid rgba(255, 255, 255, .6);
 }
 body.desktop-app .dock button {
-  width: auto; flex-direction: row; align-items: center; gap: 8px;
+  width: auto; max-width: none; flex: none; flex-direction: row; align-items: center; gap: 8px;
   padding: 10px 20px; border-radius: 999px;
+  white-space: nowrap;
 }
 body.desktop-app .dock button:hover { background: rgba(201, 138, 114, .12); }
 body.desktop-app .dock svg { width: 20px; height: 20px; }
@@ -1283,6 +1348,12 @@ body.desktop-app .toast { bottom: 108px; }
 .msg.me .loc-card .loc-title, .msg.her .loc-card .loc-title { color: #1a1a1a; }
 .msg.me .loc-card .loc-addr, .msg.her .loc-card .loc-addr { color: #8a8a8a; }
 .msg.her .att-photo { max-width: 220px; max-height: 300px; border-radius: 12px; display: block; margin-bottom: 4px; object-fit: cover; }
+
+/* 普通聊天正文里的网址：保持气泡配色，仅链接可点 */
+.chat-text-link { color: #a45f45; text-decoration: underline; text-underline-offset: 2px; }
+.msg.me .chat-text-link { color: #fffdf8; }
+.msg .bubble-msg.link-bubble { padding: 5px; }
+.link-bubble .link-card { width: min(260px, 68vw); max-width: none; margin: 0; }
 
 /* —— 链接卡片气泡（AI 主动 share_link 发出的） —— */
 .link-card {
@@ -1609,14 +1680,46 @@ body.desktop-app .sheet.full-sheet {
   padding: calc(env(safe-area-inset-top, 0px) + 8px) 12px 8px 14px;
 }
 .game-preview-bar .gp-title {
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: #fff; font-size: 14px; opacity: .85;
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: #fff; font-size: 14px; opacity: .85; cursor: pointer; touch-action: manipulation;
+}
+.game-preview-bar .gp-actions {
+  flex: none; display: flex; align-items: center; gap: 8px;
+}
+.game-preview-bar .gp-exit,
+.game-preview-bar .gp-fullscreen {
+  flex: none; min-height: 44px; border: 0; border-radius: 22px;
+  font-size: 14px; font-weight: 600; cursor: pointer; touch-action: manipulation;
 }
 .game-preview-bar .gp-exit {
-  flex: none; min-height: 44px; padding: 0 20px;
+  padding: 0 20px;
   background: rgba(255, 255, 255, .92); color: #5a3d2a;
-  border: 0; border-radius: 22px; font-size: 14px; font-weight: 600; cursor: pointer;
 }
+.game-preview-bar .gp-fullscreen {
+  padding: 0 14px;
+  background: rgba(40, 26, 18, .58); color: #fff;
+  border: 1px solid rgba(255, 255, 255, .42);
+}
+/* App 内全屏：iframe 铺满，控制条悬浮在上层；退出入口始终保留，不进入会盖住它的系统全屏 */
+.game-preview-mask.is-fullscreen { overflow: hidden; }
+.game-preview-mask.is-fullscreen iframe {
+  position: absolute; inset: 0; z-index: 0;
+  width: 100%; height: 100%; flex: none;
+}
+.game-preview-mask.is-fullscreen .game-preview-bar {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 2;
+  background: linear-gradient(to bottom, rgba(20, 12, 8, .82), rgba(20, 12, 8, 0));
+  pointer-events: none;
+}
+.game-preview-mask.is-fullscreen .gp-title,
+.game-preview-mask.is-fullscreen .gp-actions { pointer-events: auto; }
+.game-preview-mask.is-fullscreen .gp-title {
+  padding: 10px 4px; border-radius: 12px;
+  background: rgba(20, 12, 8, .32);
+}
+.game-preview-bar .gp-exit:active,
+.game-preview-bar .gp-fullscreen:active,
+.game-preview-bar .gp-title:active { filter: brightness(.9); }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 
 /* ---- 设置页 · 3D 模型列表 ---- */
@@ -1630,3 +1733,17 @@ body.desktop-app .sheet.full-sheet {
 .model3d-tag { flex: none; font-size: 11.5px; font-weight: 600; color: var(--accent-deep); }
 .model3d-del { flex: none; min-height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(201, 106, 106, .35); background: rgba(201, 106, 106, .08); color: #c66; font-size: 13px; cursor: pointer; touch-action: manipulation; }
 .model3d-del:active { background: rgba(201, 106, 106, .22); }
+
+/* ---- Telegram Bot 同步（仅作用于设置页该区块） ---- */
+#telegramSettings [hidden] { display: none !important; }
+#telegramSettings .tg-actions { flex-wrap: wrap; margin-top: 10px; }
+#telegramSettings .tg-actions button { min-height: 40px; }
+#telegramSettings .tg-enable-row { margin: 12px 0 4px; }
+#telegramSettings .tg-pair-code {
+  margin: 10px 0 4px; padding: 11px 14px; border: 1px dashed rgba(201, 138, 114, .55);
+  border-radius: 12px; background: rgba(255, 253, 248, .72);
+  color: var(--accent-deep); font-size: 15px; font-weight: 650;
+  letter-spacing: .4px; user-select: text; -webkit-user-select: text;
+}
+#telegramSettings .tg-status { color: var(--ink-2); line-height: 1.55; user-select: text; -webkit-user-select: text; }
+#telegramSettings button:disabled, #telegramSettings input:disabled { opacity: .48; }

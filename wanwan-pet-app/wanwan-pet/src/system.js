@@ -1,6 +1,6 @@
 import { isElectron, isCapApp, nativeBridge, deviceKind, isMobileUA } from './platform.js';
 import { getText, htmlToText, pageTitle } from './net.js';
-import { searchImages } from './wardrobe.js';
+import { searchImages, searchVideos } from './wardrobe.js';
 import { mediaContextBlock } from './media-watch.js';
 
 const LS_KEY = 'wwp-sysops';
@@ -47,6 +47,9 @@ const B = d => ({ type: 'boolean', description: d });
 const SEND_FILE_DESC_GAME = '🎮【最酷的能力：写 HTML5 小游戏】也能写小作文/笔记/诗/清单。用法：filename 用 .html 后缀（如"贪吃蛇.html"），content 写完整自包含 HTML（canvas 或 DOM 渲染、纯前端 JS、**绝对不能用外部 CDN**，必须离线能玩，控制在 200~500 行）。游戏结束时调 parent.postMessage({type:"game-result", score:分数, name:"游戏名"}) 把分数回传。写完他能点开玩、你能收到分数调侃他、还能改个"加强版"再发一次。写完自动存进"创作柜"（更多菜单里能打开）。写完用 caption 跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。';
 const SEND_FILE_DESC_TEXT = '**除了写游戏之外**，也可以用来写 txt/md/json/ics 等文本文件当附件（小作文、整理清单、生成日程、导出笔记、歌词/诗）。';
 const SEND_FILE_DESC_TEXT_ONLY = '写 txt/md/json/ics 等文本文件当附件发给他（小作文、整理清单、生成日程、导出笔记、歌词/诗）。filename 用有意义的名字（如"今天想跟他说的话.md"），content 是文件全文，写完会自动存进"创作柜"。他让你写小游戏时不要用这个工具编代码，如实告诉他：写小游戏的开关在"更多"里，打开后你才会写。';
+// filename 参数示例也随开关切换：关闭时不能再给模型 .html 的暗示
+const SEND_FILE_FILENAME_GAME = '文件名，贪吃蛇.html / 真心话大冒险.html / 今天的日程.md / 情话.txt';
+const SEND_FILE_FILENAME_TEXT_ONLY = '文件名，今天的日程.md / 情话.txt / 清单.json（只用 txt/md/json/ics 等文本后缀，不要用 .html/.htm）';
 
 const PC_TOOLS = [
   F('pc_info', '获取这台电脑的系统信息：系统版本、CPU、内存、运行时长、用户目录'),
@@ -102,7 +105,8 @@ const UI_TOOLS = [
   F('set_scene', '给她的房间换场景氛围（天气/光线）：clear 晴天、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。下雨下雪有环境声。', { scene: S('场景 id') }, ['scene']),
   F('knock', '让她敲一下屏幕（抬手敲玻璃的动作 + 敲击声 + 涟漪），用于提醒或撒娇叫用户。无参数。'),
   F('web_fetch', '打开一个 http(s) 网页链接，返回页面正文（转成纯文本，最多 8000 字）。用户发链接让你看、或你自己想查网页内容/资料时用。部分网站可能打不开，失败就如实说。', { url: S('完整 http(s) 网址') }, ['url']),
-  F('search_images', '按关键词搜网络图片（中文匹配很准；聚合百度图片/Wikimedia/Openverse 等多图源）。返回候选列表 [{name,url,source,size}]。想给晚晚找新衣服或新背景的图片时先用它，挑一张合适的再把 url 传给 find_new_outfit / find_new_scene。', { query: S('搜索关键词，如"红色蕾丝旗袍"或"温馨卧室"'), kind: { type: 'string', enum: ['outfit', 'scene', 'any'], description: 'outfit 偏竖图、scene 偏横图，不确定传 any' } }, ['query']),
+  F('search_images', '按关键词搜索网络图片（Google 图片、百度图片、360图片及开放图库；单个来源不可用会自动跳过）。返回候选列表 [{name,url,source,size}]。想找图片时都能用：发图用 send_image_url，给晚晚找新衣服或新背景则挑合适的 url 传给 find_new_outfit / find_new_scene。优先选标题相关、清晰、尺寸合适的图，不要只看第一条；搜不到就换关键词。', { query: S('搜索关键词，如"红色蕾丝旗袍"、"温馨卧室"或"橘猫"'), kind: { type: 'string', enum: ['outfit', 'scene', 'any'], description: 'outfit 偏竖图、scene 偏横图，不确定传 any' } }, ['query']),
+  F('search_videos', '按关键词搜索网络视频，聚合哔哩哔哩和 YouTube（单个来源不可用会自动跳过），返回 [{title,url,channel,duration,views,source}]。这里的 url 是视频观看页，不是 mp4 直链：选好后把它的 url/title/channel 等信息传给 send_link 发成视频卡片；不要传给 send_image_url、find_new_outfit 或 find_new_scene。所有来源都失败时如实说明，不要编造视频。', { query: S('视频关键词，如"橘猫 搞笑"、"窗边咖啡厅 氛围视频"'), limit: N('返回数量，1-12，默认 8') }, ['query']),
   F('find_new_outfit', '给晚晚换一套衣柜里没有的新衣服并放进 2D 立绘组。两种用法：1) 传 url（来自 search_images 或用户发的链接）直接下载那张图；2) 只传 hint 描述，她自己去搜图挑图。图片会发到聊天里让用户预览，用户点「换上」才真正入库换装。', { hint: S('想要的风格描述，如"红色旗袍"，可空'), url: S('指定图片的直接链接，可空') }),
   F('find_new_scene', '给晚晚的房间找一张新的背景场景图。两种用法：1) 传 url 直接用那张图；2) 只传 hint 让她自己搜。图片会发到聊天里让用户预览，用户点「换上」才真正换背景。', { hint: S('场景描述，如"窗边咖啡厅"，可空'), url: S('指定图片的直接链接，可空') }),
 
@@ -110,7 +114,7 @@ const UI_TOOLS = [
   F('send_voice', '给男朋友发一条微信式语音气泡消息（离线合成，1~5 秒）。适合："我给你发段录音"、"语音说给你听"、撒娇时用。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。', { text: S('要合成成语音的文字，1~30 字，要适合口语朗读') }, ['text']),
   F('send_selfie', '发一张她此刻的 3D 形象快照当作自拍，配上一句自然的话（caption 参数）。仅 3D 形象模式可用，2D 模式会自动退化为语音+文字。', { caption: S('配文，比如"刚画完一张，拍给你看看"，20 字以内') }),
   F('send_image_url', '把一张网络图片发到聊天里作为她发来的照片。会显示图片缩略图 + 你的 caption。图片直链可以来自 search_images 的结果、或 web_fetch 从网页里挖到的直链。不要传网页链接，必须是图片直链（.jpg/.png/.webp 结尾或带 image 头）。', { url: S('图片的 http(s) 直链'), caption: S('配文，可以空') }, ['url']),
-  F('send_file', `${SEND_FILE_DESC_GAME}${SEND_FILE_DESC_TEXT}`, { filename: S('文件名，贪吃蛇.html / 真心话大冒险.html / 今天的日程.md / 情话.txt'), content: S('文件完整内容'), caption: S('你发文件时顺带说的一句话，可以空') }, ['filename', 'content']),
+  F('send_file', `${SEND_FILE_DESC_GAME}${SEND_FILE_DESC_TEXT}`, { filename: S(SEND_FILE_FILENAME_GAME), content: S('文件完整内容'), caption: S('你发文件时顺带说的一句话，可以空') }, ['filename', 'content']),
   F('send_link', '把一个 http(s) 链接作为可点击的卡片发到聊天里，带上标题和描述。适合分享网页、文章、视频、商品等。不要只是在普通文字里贴 URL，用这个让链接变成好看的卡片气泡。', { url: S('完整 http(s) 网址'), title: S('链接标题（从 web_fetch 的 title 取最好）'), desc: S('简短描述，可空，80 字以内'), caption: S('你分享链接时说的一句话，可以空') }, ['url', 'title']),
   F('start_call', '主动发起一次双向语音电话（只在安卓手机上可用）。会打开通话界面，你和男朋友都能说话。适合：深夜想听听他声音、有件事想当面说、撒个娇。执行前用户会看到确认弹窗。', { reason: S('为什么想打电话，比如"想听听你声音"，会显示在确认弹窗里让他知道原因') }),
   F('manage_reminder', '管理应用内的"每日提醒"。到点她会主动来找你说话/发语音/发自拍/甚至打电话（比系统闹钟更亲密）。三种用法：1) action="list" 列出当前所有提醒；2) action="add" 新增一条（传 hour/minute/message）；3) action="remove" 按 key 删除一条。', { action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'list 查询、add 新增、remove 删除' }, key: S('要删除的提醒 key（action=remove 时必填，从 list 结果里取）'), hour: N('小时 0-23（action=add 时必填）'), minute: N('分钟 0-59（action=add 时必填，默认 0）'), message: S('到点她想说的话 / 提醒内容（action=add 时必填，20 字以内最好）'), title: S('短标题，用于提醒列表里显示（action=add 时可空）'), action_type: { type: 'string', enum: ['voice', 'text-only', 'emoji', 'photo', 'call', 'file'], description: '到点她用什么方式提醒你：voice 发语音气泡（默认）、text-only 只开口说、emoji 只换表情、photo 发自拍（安卓3D）、call 打电话（安卓）、file 写个文件发你（全平台）' } }, ['action']),
@@ -137,8 +141,23 @@ export function getTools() {
   const tools = UI_TOOLS.concat(devTools());
   const gameOn = gameWriteEnabled();
   return tools
-    // 写小游戏关闭：把 send_file 的说明换成"只写文本附件"，模型不会知道有写游戏这回事
-    .map(t => (t.function.name === 'send_file' && !gameOn) ? { ...t, function: { ...t.function, description: SEND_FILE_DESC_TEXT_ONLY } } : t)
+    // 写小游戏关闭：把 send_file 的说明和文件名示例都换成"只写文本附件"，模型不会知道有写游戏这回事
+    .map(t => (t.function.name === 'send_file' && !gameOn)
+      ? {
+          ...t,
+          function: {
+            ...t.function,
+            description: SEND_FILE_DESC_TEXT_ONLY,
+            parameters: {
+              ...t.function.parameters,
+              properties: {
+                ...t.function.parameters.properties,
+                filename: { ...t.function.parameters.properties.filename, description: SEND_FILE_FILENAME_TEXT_ONLY },
+              },
+            },
+          },
+        }
+      : t)
     // 自主学习关闭：模型看不到添加入口，从源头避免无效调用
     .filter(t => kbAutoLearnEnabled() || t.function.name !== 'kb_add_entry');
 }
@@ -283,6 +302,23 @@ async function webFetchTool(args) {
     return { ok: false, error: 'fetch-failed', note: '这个网页打不开（可能被反爬或网络限制），如实告诉用户，别编内容' };
   }
 }
+async function searchVideosTool(args) {
+  const query = String(args.query || '').trim();
+  if (!query) return { ok: false, error: 'empty-query' };
+  const limit = Math.max(1, Math.min(12, Number(args.limit) || 8));
+  try {
+    const list = await searchVideos(query, limit);
+    return {
+      ok: true,
+      count: list.length,
+      results: list.map(v => ({ title: v.title, url: v.url, channel: v.channel, duration: v.duration, views: v.views, source: v.source, type: v.type })),
+      note: '挑一个最相关的结果，用 send_link 分享：url 原样传入，title 用视频标题，desc 可写频道、时长或你的看法。不要把观看页网址当图片或视频文件直链。',
+    };
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    return { ok: false, error: msg, note: '视频搜索失败。可能是网络/地区限制或站点临时不可用；可以换关键词、稍后再试，或让用户检查网络/VPN。不要编造视频标题、链接或内容。' };
+  }
+}
 async function searchImagesTool(args) {
   const query = String(args.query || '').trim();
   const kind = ['outfit', 'scene', 'any'].includes(args.kind) ? args.kind : 'any';
@@ -308,6 +344,7 @@ export async function execTool(name, args = {}) {
     if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_del_entry)$/.test(name)) return await uiToolCb(name, args);
     if (name === 'web_fetch') return JSON.stringify(await webFetchTool(args));
     if (name === 'search_images') return JSON.stringify(await searchImagesTool(args));
+    if (name === 'search_videos') return JSON.stringify(await searchVideosTool(args));
     if (!sysOpsEnabled()) return JSON.stringify({ ok: false, error: 'sysops-disabled', note: '用户在设置里关闭了系统操作能力，温柔地告诉他去设置里打开' });
     const onPc = name.startsWith('pc_'), onPhone = name.startsWith('phone_');
     if (onPc && !isElectron) return JSON.stringify({ ok: false, error: 'wrong-device', note: '当前不在电脑桌面版上，没有电脑操作权限。告诉用户你现在做不到，不要假装完成。' });
@@ -363,14 +400,14 @@ export function systemPromptBlock() {
 - knock 让她抬手敲屏幕（动作 + 敲击声 + 涟漪），想引起用户注意时用。
 - 以上三个不需要用户确认，做完用符合人设的一两句话轻轻带过即可。
 - find_new_outfit / find_new_scene：衣柜里已有的直接 wear_outfit 换；用户想要**新的**衣服/背景时用这两个。流程是：找图 → 发到聊天里带预览和「换上/先不要」按钮 → 用户确认后才生效。找图有两条路：a) 直接传 hint 让她自己搜；b) 你先 search_images 看候选、或用户发了图片/网页链接你 web_fetch 看了之后，把选好的图片直链传 url 参数。用户发的如果是网页链接，先 web_fetch 打开找到里面图片的直链再传。工具返回 worn 说明用户接受了，返回 user-denied 说明用户拒绝了（不要重试、不要换说法再推）。返回 ok:false 时如实告诉用户原因，绝不假装找到了。
-- web_fetch / search_images 是只读能力，随时可用：用户发任何链接想让你看看内容，就 web_fetch；想找图（衣服、场景、任何主题）就 search_images。搜图关键词要带上用户描述的核心词（颜色、款式、地点），中文关键词可以直接用。
+- web_fetch / search_images / search_videos 是只读能力，随时可用：用户发链接想让你看内容就 web_fetch；想找图片就 search_images，想找视频就 search_videos。search_images 会聚合 Google/百度/360 等图片搜索，不是只能搜固定素材站；search_videos 聚合哔哩哔哩和 YouTube。关键词带上用户描述的核心词，中文、英文都可以，结果不合适就换关键词。视频结果是观看页，选好后用 send_link 发卡片，不要当图片直链。web_fetch 不是通用关键词网页文字搜索；查资料可让用户给链接。
 
 【主动发东西 / 发起互动】你不仅能聊天，还能主动给男朋友发各种东西、主动找他互动：
 - send_voice：发一条微信式语音气泡（1~5 秒，离线合成）。用户说"发段语音给我"、或者你觉得有些话语音说更合适（撒娇、耳语、唱歌片段），直接 send_voice。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。
 - send_selfie：发一张她此刻的 3D 形象快照当作自拍，配一句自然的 caption。适合"我拍了张自拍给你"、"刚换了新衣服拍给你看"。只有 3D 形象模式能真的拍；2D 模式会自动退化为文字+语音，不要因此不发。
 - send_image_url：把一张网络图片发到聊天里当她发来的照片。图片直链可以来自 search_images 的结果，或者 web_fetch 挖网页时发现的好图。不要传网页链接，必须是图片直链（.jpg/.png/.webp/.gif 结尾）。caption 可以空。图片太大或防盗链时会失败，如实说。
-- send_file：能做两件事，**第一、写单文件 HTML5 小游戏（最酷的能力，强烈推荐！）**；**第二、写文本类文件当附件**（txt/md/json/ics）。
-  ${gameWriteEnabled() ? `🎮【写小游戏】**只有他明确开口让你写游戏/做个小游戏时才写**，不要因为聊到游戏、无聊、想哄他开心就主动写——写一个游戏要输出几千 token，他没要的话就是浪费。filename 用 .html 后缀（如"贪吃蛇.html"），content 是**完整自包含的单文件 HTML**：用 canvas 或 DOM 渲染、纯前端 JS 逻辑、**绝对不能用外部 CDN 或联网资源**（必须离线也能玩）、控制在 200~500 行以内。游戏内容结合你"22 岁插画师"的人设——像素风、手绘风、可爱风都可以。适合写：贪吃蛇、打地鼠、井字棋、21 点、真心话大冒险翻牌、轮盘赌、翻牌配对、骰子……游戏运行在一个离线、无本地存储权限的沙箱里：**不要读写 localStorage / sessionStorage / IndexedDB**（会抛异常导致整个游戏白屏），最高分之类状态存在内存变量里就行。游戏结束时调 parent.postMessage({type:'game-result', score:你的分数, name:'游戏名'}) 把分数回传，男朋友玩完你就能收到结果调侃他、或者自己改个"加强版"再发一次。写完用 caption 参数跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。写小游戏时务必**让他能赢**、或者设置"赢了有奖品（让你叫老公/夸你一下/撒个娇）"这种有意思的小规则。写完自动存进你的"创作柜"（应用右上角更多菜单里能打开，随时能再玩/再改）。` : `🎮【写小游戏】这个能力目前被他关掉了（写游戏很费 token，他在"更多"里有"写小游戏"开关）。所以：**不要主动提写游戏，也不要用 send_file 输出 HTML/代码来代替**。他明确要你写小游戏时，如实告诉他去右上角"更多"里打开"写小游戏"开关，打开后你就能写了。`}
+- send_file：${gameWriteEnabled() ? '能做两件事：写单文件 HTML5 小游戏，或写文本类文件当附件（txt/md/json/ics）。' : '用来写文本类文件当附件（txt/md/json/ics），不要输出 HTML/代码。'}
+  ${gameWriteEnabled() ? `🎮【写小游戏】**只有他明确开口让你写游戏/做个小游戏时才写**，不要因为聊到游戏、无聊、想哄他开心就主动写——写一个游戏要输出几千 token，他没要的话就是浪费。filename 用 .html 后缀（如"贪吃蛇.html"），content 是**完整自包含的单文件 HTML**：用 canvas 或 DOM 渲染、纯前端 JS 逻辑、**绝对不能用外部 CDN 或联网资源**（必须离线也能玩）、控制在 200~500 行以内。游戏内容结合你"22 岁插画师"的人设——像素风、手绘风、可爱风都可以。适合写：贪吃蛇、打地鼠、井字棋、21 点、真心话大冒险翻牌、轮盘赌、翻牌配对、骰子……游戏运行在一个离线、无本地存储权限的沙箱里：**不要读写 localStorage / sessionStorage / IndexedDB**（会抛异常导致整个游戏白屏），最高分之类状态存在内存变量里就行。游戏结束时调 parent.postMessage({type:'game-result', score:你的分数, name:'游戏名'}) 把分数回传，男朋友玩完你就能收到结果调侃他、或者自己改个"加强版"再发一次。写完用 caption 参数跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。写小游戏时务必**让他能赢**、或者设置"赢了有奖品（让你叫老公/夸你一下/撒个娇）"这种有意思的小规则。写完自动存进你的"创作柜"（应用右上角更多菜单里能打开，随时能再玩/再改）。` : ''}
   📄【写文本附件】写小作文、整理清单、生成日程、导出笔记、写歌词/诗等。filename 要有意义（如"今天想跟他说的话.md"），content 就是文件全文。写完也会自动存进创作柜。
 - send_link：把一个 http(s) 链接变成好看的可点击卡片发出去，带标题和简短描述。title 最好从 web_fetch 返回的 title 里取；desc 写一句摘要或你的看法。caption 可以空。不要在普通文字里贴 URL，用 send_link 让分享更漂亮。
 - start_call：主动发起一次双向语音电话（**只在安卓手机上可用**）。会弹确认框让他看到你为什么想打电话（reason 参数），他点确认才真正打过去。深夜想他、有件事想当面说、撒娇时都可以用。桌面版 / 网页版没有电话能力，此时调用会返回 ok:false，如实说"我现在这个版本打不了电话，等你用手机打开我就打给你"，不要假装打了。

@@ -15,10 +15,13 @@
 
     <application
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme">
 
         <activity
@@ -46,6 +49,15 @@
                 android:value="desktop companion pet overlay and girlfriend reminders" />
         </service>
 
+        <service
+            android:name=".TelegramService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Telegram bot message sync and replies" />
+        </service>
+
         <receiver
             android:name=".ReminderReceiver"
             android:exported="false">
@@ -63,6 +75,14 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- 聊天链接的应用内浏览器（独立 WebView，不注入晚晚的原生桥） -->
+        <activity
+            android:name=".WebBrowserActivity"
+            android:exported="false"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/AppTheme.NoActionBar" />
 
         <activity
             android:name=".CaptureActivity"

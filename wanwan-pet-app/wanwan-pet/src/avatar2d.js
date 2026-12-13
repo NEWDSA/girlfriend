@@ -38,6 +38,14 @@ export function createAvatar2D(mount) {
   const img = wrap.querySelector('.a2d-portrait');
   const blinkImg = wrap.querySelector('.a2d-blink');
 
+  // 容器高度跟随当前立绘比例，避免窄高容器用 cover 裁掉肩膀和手臂；
+  // 自定义立绘比例可能不同，所以必须在图片加载后更新，而不是写死 900/1286。
+  img.addEventListener('load', () => {
+    if (disposed || !img.naturalWidth || !img.naturalHeight) return;
+    mount.style.setProperty('--a2d-ratio', String(img.naturalHeight / img.naturalWidth));
+    mount.dispatchEvent(new CustomEvent('a2d-layout', { bubbles: true }));
+  }, { passive: true });
+
   let outfit = 'casual';
   let swapToken = 0;
   let blinkTimer = 0, blinkHideTimer = 0, blushTimer = 0;

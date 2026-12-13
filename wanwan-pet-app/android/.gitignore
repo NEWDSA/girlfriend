@@ -3,6 +3,8 @@
 # Built application files
 *.apk
 *.aar
+# 本地语音识别依赖，app/build.gradle 直接引用，需随源码提交
+!app/libs/sherpa-onnx-2.0.3.aar
 *.ap_
 *.aab
 

@@ -26,6 +26,33 @@ export function wakePet() {
   if (isElectron) window.wanwanDesktop.wake();
 }
 
+/** 在应用内打开 http(s) 网页；旧版原生桥/普通浏览器再退到外部打开。 */
+export function openWebPage(url, title = '') {
+  let href = '';
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    href = u.href;
+  } catch { return false; }
+  if (nativeBridge && nativeBridge.openWebPage) {
+    try {
+      const r = JSON.parse(nativeBridge.openWebPage(href, String(title || '')) || '{}');
+      if (r.ok) return true;
+    } catch {}
+  }
+  if (isElectron && window.wanwanDesktop && window.wanwanDesktop.openWebPage) {
+    try {
+      Promise.resolve(window.wanwanDesktop.openWebPage(href, String(title || ''))).catch(() => {});
+      return true;
+    } catch {}
+  }
+  if (nativeBridge && nativeBridge.openUrl && (isCapApp || isOverlayWeb)) {
+    try { nativeBridge.openUrl(href); return true; } catch {}
+  }
+  try { window.open(href, '_blank', 'noopener,noreferrer'); } catch {}
+  return true;
+}
+
 export function setOverlayFocus(on) {
   if (nativeBridge && nativeBridge.setFocusable) nativeBridge.setFocusable(!!on);
 }
@@ -69,7 +96,7 @@ export async function androidOverlay(on) {
       const again = await plugin.hasPermission();
       if (!again.granted) return { ok: false, reason: 'denied' };
     }
-    await plugin.start();
+    await plugin.start({ enabled: true });
     return { ok: true };
   }
   await plugin.stop();
@@ -78,9 +105,24 @@ export async function androidOverlay(on) {
 
 export async function androidOverlayState() {
   const plugin = cap && cap.Plugins && cap.Plugins.WanwanOverlay;
-  if (!plugin) return { available: false, running: false };
+  if (!plugin) return { available: false, running: false, enabled: false, visible: false, migrated: true };
   const s = await plugin.state();
-  return { available: true, running: !!s.running, granted: !!s.granted };
+  return {
+    available: true,
+    // running 仅表示后台 Service；按钮和恢复逻辑必须看 enabled / visible。
+    running: !!s.running,
+    enabled: s.enabled == null ? !!s.running : !!s.enabled,
+    visible: !!s.visible,
+    migrated: s.migrated !== false,
+    granted: !!s.granted,
+  };
+}
+
+// 旧版本把开关存在主 WebView 的 localStorage，升级后一次性交给原生保存。
+export async function migrateAndroidOverlayState(enabled) {
+  const plugin = cap && cap.Plugins && cap.Plugins.WanwanOverlay;
+  if (!plugin || !plugin.migrateState) return;
+  try { await plugin.migrateState({ enabled: !!enabled }); } catch {}
 }
 
 export async function androidServiceStart() {

@@ -9,7 +9,7 @@
     "dist:win": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win",
     "android:sync": "powershell -ExecutionPolicy Bypass -File build.ps1 android-sync",
     "android:apk": "powershell -ExecutionPolicy Bypass -File build.ps1 android-apk",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js"
   },
   "keywords": [],
   "author": "",
@@ -29,7 +29,6 @@
       "wanwan-pet/assets/**/*",
       "wanwan-pet/assets2d/**/*",
       "wanwan-pet/assets3d/alina.glb",
-      "wanwan-pet/assets3d/wanwan.glb",
       "wanwan-pet/assets3d/pet.js",
       "package.json"
     ],
@@ -48,6 +47,7 @@
     "@capacitor/android": "^6.2.4",
     "@capacitor/core": "^6.2.4",
     "@capacitor/geolocation": "^6.1.1",
+    "@pixiv/three-vrm": "^3.6.1",
     "esbuild": "^0.28.2",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^6.5.438",

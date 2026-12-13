@@ -4,11 +4,14 @@ import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 
 import androidx.core.content.ContextCompat;
 
@@ -40,6 +43,41 @@ public class MainActivity extends BridgeActivity {
             }
         }
         decor.setSystemUiVisibility(ui);
+    }
+
+    /** 状态栏（含刘海）实际高度，单位 px。
+     *  应用是 edge-to-edge，状态栏悬浮在 WebView 之上并独占顶部触摸区域，
+     *  前端需要这个高度把顶部按钮（如小游戏的「退出游戏」）垫到状态栏下方。 */
+    public static int statusBarInsetPx() {
+        MainActivity a = current;
+        if (a == null) return 0;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsets wi = a.getWindow().getDecorView().getRootWindowInsets();
+                if (wi != null) {
+                    Insets in = wi.getInsets(WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
+                    if (in.top > 0) return in.top;
+                }
+            }
+            int id = a.getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (id > 0) return a.getResources().getDimensionPixelSize(id);
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    /** 游戏 WebView/iframe 销毁后重置输入法连接；不强制弹出键盘，避免一退出游戏就遮挡聊天。 */
+    public static void restoreWebInputConnection() {
+        final MainActivity a = current;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            try {
+                android.webkit.WebView wv = a.getBridge() != null ? a.getBridge().getWebView() : mainWebView;
+                if (wv == null) return;
+                wv.clearFocus();
+                InputMethodManager imm = (InputMethodManager) a.getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.restartInput(wv);
+            } catch (Throwable ignored) {}
+        });
     }
 
     static void installVoiceEvents() {
@@ -74,7 +112,8 @@ public class MainActivity extends BridgeActivity {
         // 初始图标：浅色背景默认配深色图标（会被 JS 在天气/昼夜切换时动态覆盖）
         setSystemBarAppearance(true);
 
-        android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            android.webkit.WebView.setWebContentsDebuggingEnabled(true);
         android.webkit.WebView wv = getBridge().getWebView();
         // 必须显式开启 Geolocation —— Android 12+ WebView 默认关闭
         wv.getSettings().setGeolocationEnabled(true);
@@ -109,90 +148,6 @@ public class MainActivity extends BridgeActivity {
         // 主界面在前景时服务只跑守护，不弹浮窗盖住主界面；退到后台再放出来
         FloatingPetService.appForeground = true;
         ContextCompat.startForegroundService(this, new Intent(this, FloatingPetService.class));
-        handleDebugCmd(getIntent());
-    }
-
-    @Override
-    protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        handleDebugCmd(intent);
-    }
-
-    private String lastDebugCmd = "";
-    private long lastDebugCmdAt = 0;
-
-    // 仅 debug 包生效的测试钩子：adb shell am start -n com.wanwan.pet/.MainActivity --es cmd download_models
-    private void handleDebugCmd(Intent i) {
-        if (i == null) return;
-        String cmd = i.getStringExtra("cmd");
-        if (cmd == null || cmd.isEmpty()) return;
-        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
-        if (cmd.equals(lastDebugCmd) && System.currentTimeMillis() - lastDebugCmdAt < 3000) return; // 冷启动双回调去重
-        lastDebugCmd = cmd;
-        lastDebugCmdAt = System.currentTimeMillis();
-        if ("download_models".equals(cmd)) {
-            ModelManager.init(getApplicationContext());
-            ModelManager.startDownload("", "");
-        } else if ("test_tts".equals(cmd)) {
-            SherpaTts.init(getApplicationContext());
-            android.util.Log.i("WanwanDebug", "ready=" + SherpaTts.ready());
-            SherpaTts.synthesize("dbg", "你好呀，我是晚晚。今天也要开开心心的。", o -> {
-                android.util.Log.i("WanwanDebug", "tts result: " + o);
-                try {
-                    if (o.optBoolean("ok")) VoicePlayer.play(getApplicationContext(), "dbg", o.getString("path"),
-                            (id, fin) -> android.util.Log.i("WanwanDebug", "play done finished=" + fin));
-                } catch (Exception ignored) {}
-            });
-        } else if ("test_asr".equals(cmd)) {
-            new Thread(() -> {
-                try {
-                    SherpaAsr asr = new SherpaAsr();
-                    final String[] finalText = new String[1];
-                    SherpaAsr.initOnce(getApplicationContext());
-                    asr.startSession(new SherpaAsr.Listener() {
-                        @Override public void onPartial(String t) { android.util.Log.i("WanwanDebug", "asr partial: " + t); }
-                        @Override public void onFinal(String t) { finalText[0] = t; android.util.Log.i("WanwanDebug", "asr final: " + t); }
-                    }, false);
-                    // 读 v_dbg.wav（TTS 合成的"你好呀我是晚晚"）跳过 44 字节头，回灌 ASR
-                    java.io.File f = new java.io.File(getCacheDir(), "voice/v_dbg.wav");
-                    java.io.FileInputStream in = new java.io.FileInputStream(f);
-                    byte[] all = new byte[(int) f.length()];
-                    in.read(all); in.close();
-                    int rate = (all[24] & 0xff) | ((all[25] & 0xff) << 8) | ((all[26] & 0xff) << 16) | ((all[27] & 0xff) << 24);
-                    float[] win = new float[SherpaAsr.WINDOW];
-                    int pos = 44, idx = 0;
-                    while (pos + 1 < all.length) {
-                        int s16 = (short) ((all[pos] & 0xff) | (all[pos + 1] << 8));
-                        pos += 2;
-                        win[idx++] = s16 / 32768f;
-                        if (rate == 16000) {
-                            if (idx == win.length) { asr.feed(win); idx = 0; }
-                        } else {
-                            // 24k→16k 简单整数抽样重采样
-                            if (idx == win.length) {
-                                float[] r16 = new float[win.length * 2 / 3];
-                                for (int k = 0; k < r16.length; k++) r16[k] = win[k * 3 / 2];
-                                asr.feed(r16); idx = 0;
-                            }
-                        }
-                    }
-                    if (rate == 16000 && idx > 0) asr.feed(win, idx);
-                    Thread.sleep(300);
-                    float[] tailSilence = new float[SherpaAsr.WINDOW];
-                    for (int z = 0; z < 5; z++) asr.feed(tailSilence, tailSilence.length);
-                    String tail = asr.flush();
-                    if (!tail.isEmpty()) finalText[0] = tail;
-                    asr.stop();
-                    android.util.Log.i("WanwanDebug", "asr loopback done, final=" + finalText[0]);
-                } catch (Throwable e) {
-                    android.util.Log.w("WanwanDebug", "asr loopback failed", e);
-                }
-            }, "wwp-asr-test").start();
-        } else if ("fire_tick".equals(cmd)) {
-            WanwanNative.pushToJs("window.__wanwanTick && window.__wanwanTick()");
-        } else if ("model_status".equals(cmd)) {
-            android.util.Log.i("WanwanDebug", ModelManager.statusJson());
-        }
     }
 
     @Override
@@ -236,8 +191,12 @@ public class MainActivity extends BridgeActivity {
         super.onPause();
         if (current == this) current = null;
         FloatingPetService.appForeground = false;
-        // 离开主 App 回桌面/切后台，把浮窗放回去；通话界面在前台时不放，避免盖住通话
+        // 离开主 App 回桌面/切后台，仅在用户仍开启悬浮桌宠时恢复；
+        // 通话界面在前台时不放，避免盖住通话。
         FloatingPetService s = FloatingPetService.self();
-        if (s != null && android.provider.Settings.canDrawOverlays(this) && !CallActivity.active()) s.setOverlayVisible(true);
+        if (s != null && FloatingPetService.overlayEnabled(this)
+                && android.provider.Settings.canDrawOverlays(this) && !CallActivity.active()) {
+            s.setOverlayVisible(true);
+        }
     }
 }

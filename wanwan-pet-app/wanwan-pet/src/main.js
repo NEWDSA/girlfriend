@@ -5,7 +5,7 @@ import * as brain from './brain.js';
 import * as life from './life.js';
 import { getTtsConfig, setTtsConfig, testTts, speakText, initTts, neuralAvailable, neuralVoices, nativeEngineReady, speakNative } from './tts.js';
 import * as nvoice from './native-voice.js';
-import { notify, wakePet, isElectron, isCapApp, isPhoneApp, isOverlayWeb, nativeBridge, enterDesktopPet, setDesktopMode, showMainWindow, getDesktopMode, onPetState, androidOverlay, androidOverlayState, androidServiceStart, setOverlayFocus } from './platform.js';
+import { notify, wakePet, openWebPage, isElectron, isCapApp, isPhoneApp, isOverlayWeb, nativeBridge, enterDesktopPet, setDesktopMode, showMainWindow, getDesktopMode, onPetState, androidOverlay, androidOverlayState, migrateAndroidOverlayState, androidServiceStart, setOverlayFocus } from './platform.js';
 import { sysOpsEnabled, setSysOpsEnabled, setSystemUi, deviceLabel, setUiToolHandler, setPcAlarmCb, kbAutoLearnEnabled, gameWriteEnabled } from './system.js';
 import { pickFiles, imageAttachment, videoAttachment, fileAttachment, readFileText, FILE_ACCEPT } from './attach.js';
 import * as kb from './kb.js';
@@ -14,6 +14,7 @@ import * as wxApi from './weather-api.js';
 import * as wardrobe from './wardrobe.js';
 import * as mediaWatch from './media-watch.js';
 import * as creations from './creations.js';
+import * as telegram from './telegram.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -24,17 +25,24 @@ const store = {
 
 /** 把聊天同款人设、当天状态和记忆同步给原生后台 Service（后台无法执行 WebView JS） */
 function syncNativePersona() {
+  // 桌面没有 WanwanNative，但仍需把当前 AI/人设同步给 Electron 主进程的 Telegram 服务。
+  if (!isOverlayWeb) scheduleTelegramContext();
   // 悬浮窗可能是独立 WebView，不能用它自己的 localStorage 覆盖主界面的记忆快照
   if (isOverlayWeb || !nativeBridge) return;
   try {
     const cfg = brain.getApi();
-    if (cfg?.base && cfg?.key && cfg?.model) {
+    if (nativeBridge.setAiConfigJson) {
+      // 新接口一次同步主备两份配置；无可用配置时传 null，原生层必须清掉旧地址。
+      const json = brain.getNativeAiConfig() || JSON.stringify({ primary: null, fallback: null });
+      nativeBridge.setAiConfigJson(json);
+    } else if (brain.profileReady(cfg) && cfg?.base && cfg?.key && cfg?.model) {
       nativeBridge.setAiConfig(cfg.base, cfg.model, cfg.key);
     }
     if (nativeBridge.setNativePersona) {
       nativeBridge.setNativePersona(brain.getNativePersonaSync());
     }
   } catch {}
+  scheduleTelegramContext();
 }
 
 const PET_ONLY = new URLSearchParams(location.search).get('mode') === 'pet';
@@ -199,10 +207,11 @@ const pet = {
   setLook(x, y) { pet3d?.setLook(x, y); },
   resetLook() { pet3d?.resetLook(); },
   setFraming(f) { pet3d?.setFraming(f); },
-  zoomBy(f) { viewTouched = true; pet3d?.zoomBy(f); },
+  zoomBy(f) { viewTouched = true; pet3d?.zoomBy(f, isHomeStage() ? 1.08 : 2.2); },
   yawBy(d) { viewTouched = true; pet3d?.yawBy(d); },
   resetView() { viewTouched = false; pet3d?.resetView(); },
-  setOutfit(id) { if (avatarMode === '2d') pet2d?.setOutfit(id); else pet3d?.setOutfit(id); },
+  setOutfit(id) { if (avatarMode === '2d') { pet2d?.setOutfit(id); return true; } return pet3d?.setOutfit(id); },
+  supportsOutfitTint() { return avatarMode === '2d' || !!pet3d?.supportsOutfitTint; },
   knock() { return avatarMode === '2d' ? null : pet3d?.knock?.() || null; },
   knockPoint() { return avatarMode === '2d' ? null : pet3d?.knockPoint?.() || null; },
   playGesture(name) { return avatarMode === '2d' ? false : !!pet3d?.playGesture?.(name); },
@@ -211,7 +220,152 @@ const pet = {
 // 人物拖拽位置：提到模块级共享，让「放回原位」能同步重置，避免下次拖拽叠加旧偏移
 let petPos = { dx: 0, dy: 0 };
 
-// 按当前视口与容器尺寸把存档偏移钳制回可见范围，修掉跨视口/跨模式残留把人推出屏幕的问题
+// 主页安全区：人物容器顶边不得越过“天气/顶栏下方 50px”，底边停在 dock 上方。
+// 数值全部来自实际 DOM，而不是把状态栏、标题栏和 dock 写死成某个高度。
+let homeLayout = { top: 0, bottom: 0, height: 0, ceiling: 0, floor: 0, stageTop: 0 };
+let homeLayoutQueued = false;
+
+function isHomeStage() {
+  return !PET_ONLY
+    && !document.body.classList.contains('sheet-open')
+    && !document.body.classList.contains('mini-mode')
+    && !$('#pet')?.classList.contains('mini')
+    && !$('#pet')?.classList.contains('peek');
+}
+
+function measureHomeStage(reclamp = false) {
+  homeLayoutQueued = false;
+  const root = document.documentElement;
+  const stageEl = $('#stage');
+  const topbar = $('.topbar');
+  const dock = $('.dock');
+  const petEl = $('#pet');
+  if (!stageEl || !topbar || !dock || !petEl || PET_ONLY) return;
+
+  const sr = stageEl.getBoundingClientRect();
+  const tr = topbar.getBoundingClientRect();
+  const dr = dock.getBoundingClientRect();
+  const top = Math.max(0, tr.bottom - sr.top + 50);
+  const dockTop = dr.height ? dr.top - sr.top : sr.height;
+  const bottom = Math.max(0, sr.height - dockTop + 6);
+  const height = Math.max(0, dockTop - 6 - top);
+  homeLayout = {
+    top, bottom, height,
+    // 气泡可以进入天气栏与人物容器之间的 50px 空隙，但不能盖住天气文字/按钮。
+    ceiling: Math.max(0, tr.bottom - sr.top + 6),
+    floor: Math.max(0, dockTop - 6),
+    stageTop: sr.top,
+  };
+  root.style.setProperty('--home-top', top.toFixed(2) + 'px');
+  root.style.setProperty('--home-bottom', bottom.toFixed(2) + 'px');
+  root.style.setProperty('--home-height', height.toFixed(2) + 'px');
+
+  // 2D 用 aspect-ratio 由宽度推高度；仅写 max-height 会让图片溢出容器。
+  // 这里按当前图片比例反推最大宽度，保证换装/外观缩放也不会突破舞台。
+  if (avatarMode === '2d') {
+    const ratio = parseFloat(petEl.style.getPropertyValue('--a2d-ratio'))
+      || parseFloat(getComputedStyle(petEl).getPropertyValue('--a2d-ratio')) || 1.43;
+    const widthByHeight = height / Math.max(0.1, ratio);
+    const baseWidth = Math.min(window.innerWidth * (DESKTOP_APP ? 0.34 : 0.8), DESKTOP_APP ? 540 : 400);
+    const ws = Math.min(1.5, Math.max(0.7, Number(store.get('look', {}).petW ?? 100) / 100));
+    const hs = Math.min(1.7, Math.max(0.7, Number(store.get('look', {}).petH ?? 100) / 100));
+    const maxWidth = Math.min(baseWidth * ws * hs, widthByHeight, window.innerWidth - 24);
+    root.style.setProperty('--home-2d-max-w', Math.max(80, maxWidth).toFixed(2) + 'px');
+  }
+
+  if (reclamp) {
+    requestAnimationFrame(() => {
+      if (!isHomeStage()) return;
+      petPos = clampPetPos(petPos);
+      petEl.style.setProperty('--dx', petPos.dx + 'px');
+      petEl.style.setProperty('--dy', petPos.dy + 'px');
+      positionHomeBubble();
+    });
+  }
+}
+
+function scheduleHomeMeasure(reclamp = true) {
+  if (homeLayoutQueued) return;
+  homeLayoutQueued = true;
+  requestAnimationFrame(() => measureHomeStage(reclamp));
+}
+
+// 头像锚点由 3D 投影 / 2D 图片测量写入；没有有效数据时回退到容器顶部附近。
+let homeHead = { x: 0, y: 0, valid: false };
+let homeBubbleFrame = 0;
+function positionHomeBubble() {
+  homeBubbleFrame = 0;
+  const petEl = $('#pet');
+  if (!petEl || !isHomeStage()) return;
+  const pr = petEl.getBoundingClientRect();
+  if (!pr.width || !pr.height) return;
+
+  // homeHead 来自 3D canvas 投影的绝对视口坐标，需要转换成 pet 内部相对坐标
+  // （canvas 可能全屏或偏移，用 canvas getBoundingClientRect 做通用变换）
+  let x, y;
+  if (homeHead.valid) {
+    const canvasEl = document.querySelector('canvas');
+    const cRect = canvasEl ? canvasEl.getBoundingClientRect() : null;
+    if (cRect && cRect.width && cRect.height) {
+      x = homeHead.x - (pr.left - cRect.left);
+      y = homeHead.y - (pr.top - cRect.top);
+    } else {
+      x = homeHead.x;
+      y = homeHead.y;
+    }
+  } else {
+    x = pr.width / 2;
+    y = pr.height * 0.055;
+  }
+  if (avatarMode === '2d') {
+    const img = petEl.querySelector('.a2d-portrait');
+    if (img && img.complete && img.naturalWidth) {
+      const ir = img.getBoundingClientRect();
+      // object-fit: contain：先求实际图片内容矩形，避免把透明留白误当头顶。
+      const scale = Math.min(ir.width / img.naturalWidth, ir.height / img.naturalHeight);
+      const dw = img.naturalWidth * scale, dh = img.naturalHeight * scale;
+      const left = ir.left + (ir.width - dw) / 2;
+      const top = ir.top + (ir.height - dh) / 2;
+      x = left + dw / 2 - pr.left;
+      y = top + dh * 0.035 - pr.top;
+    }
+  }
+
+  x = Math.max(24, Math.min(pr.width - 24, x));
+  // 气泡通过 transform: translateY(calc(-100% - 10px)) 整体向上抬，
+  // 顶部防越界逻辑（下方 if）会把气泡 top 限制在 minTop 以上，
+  // 对应的 headY 可能让气泡尾巴进入 pet 顶部 0~8px — 这是正常设计。
+  y = Math.max(-34, y);
+  petEl.style.setProperty('--head-x', x.toFixed(1) + 'px');
+  petEl.style.setProperty('--head-y', y.toFixed(1) + 'px');
+
+  // hidden / 空文本时 getBoundingClientRect 为 0；用 span 的实际内容宽度兜底。
+  const br = bubble.getBoundingClientRect();
+  const maxBw = Math.min(280, window.innerWidth * 0.74);
+  const textW = bubbleText.scrollWidth || 0;
+  const bw = br.width || Math.min(maxBw, textW + 30) || maxBw;
+  const margin = 10;
+  const preferredLeft = pr.left + x - bw / 2;
+  const clampedLeft = Math.max(margin, Math.min(window.innerWidth - bw - margin, preferredLeft));
+  const shift = clampedLeft - preferredLeft;
+  petEl.style.setProperty('--bubble-shift-x', `calc(-50% + ${shift.toFixed(1)}px)`);
+  petEl.style.setProperty('--tail-x', Math.max(22, Math.min(bw - 22, pr.left + x - clampedLeft)).toFixed(1) + 'px');
+
+  // 顶部最多进入天气栏下方的安全空隙，绝不覆盖天气主信息和操作按钮。
+  const minTop = homeLayout.ceiling + 4;
+  const bubbleH = br.height || 44;
+  const currentTop = pr.top + y - bubbleH - 10;
+  if (currentTop < minTop) {
+    petEl.style.setProperty('--head-y', (y + minTop - currentTop).toFixed(1) + 'px');
+  }
+}
+
+function scheduleHomeBubble() {
+  if (homeBubbleFrame) return;
+  homeBubbleFrame = requestAnimationFrame(positionHomeBubble);
+}
+
+// 按当前视口与容器尺寸把存档偏移钳制回主页安全区，兼顾跨视口残留与拖拽。
 function clampPetPos(raw) {
   const el = $('#pet');
   const stageEl = $('#stage');
@@ -222,12 +376,18 @@ function clampPetPos(raw) {
   const sr = stageEl.getBoundingClientRect();
   if (!r.width || !r.height || !sr.width || !sr.height) return { dx: 0, dy: 0 };
   const baseTop = r.top - sr.top - dy; // 未施加偏移时的 top
+  const baseBottom = r.bottom - sr.top - dy;
   const maxX = Math.max(0, (sr.width - r.width) / 2 - 8);
-  const minY = 70 - baseTop; // 顶部至少留 70px 给顶栏
-  const maxY = Math.max(minY, sr.height - r.height - 118); // 底部至少留 118px 给按钮
+  if (!isHomeStage()) {
+    const minY = 70 - baseTop;
+    const maxY = Math.max(minY, sr.height - r.height - 118);
+    return { dx: Math.max(-maxX, Math.min(maxX, dx)), dy: Math.max(minY, Math.min(maxY, dy)) };
+  }
+  const minY = homeLayout.ceiling + 44 - baseTop;
+  const maxY = homeLayout.floor - baseBottom;
   return {
     dx: Math.max(-maxX, Math.min(maxX, dx)),
-    dy: Math.max(minY, Math.min(maxY, dy)),
+    dy: Math.min(maxY, Math.max(minY, dy)),
   };
 }
 let talking = false;
@@ -308,7 +468,6 @@ function syncOverlayClip(forceFull) {
 }
 // 浮窗缩放必须同时作用于窗口尺寸和页面内容：原生只负责把窗口缩到 clip×ovScale，
 // 内容这边靠 viewport 的 initial-scale 跟 ovScale 对齐，否则窗口缩了模型没缩，就会溢出窗口
-window.__WW_BUILD = '2026-12-06-2030';
 let ovzApplied = 0;
 function applyOvZoom() {
   if (!nativeBridge || !nativeBridge.getOverlayScale) return;
@@ -450,6 +609,7 @@ function say(text, expr = 'neutral', hold = 6000, opts = {}) {
   syncNativePersona();
   bubble.hidden = false;
   bubble.classList.add('on');
+  requestAnimationFrame(positionHomeBubble);
   if (expr) pet?.setExpression(expr, Math.max(1800, hold));
   clearInterval(typeTimer);
   clearTimeout(bubbleTimer);
@@ -462,7 +622,8 @@ function say(text, expr = 'neutral', hold = 6000, opts = {}) {
   typeTimer = setInterval(() => {
     bubbleText.textContent += chars[i] || '';
     i++;
-    if (i >= chars.length) clearInterval(typeTimer);
+    if (i % 3 === 0) requestAnimationFrame(positionHomeBubble);
+    if (i >= chars.length) { clearInterval(typeTimer); requestAnimationFrame(positionHomeBubble); }
   }, 34);
   bubbleTimer = setTimeout(() => {
     bubble.classList.remove('on');
@@ -511,6 +672,7 @@ function applyLook() {
   const hs = Math.min(170, Math.max(70, look.petH ?? 100)) / 100;
   document.documentElement.style.setProperty('--pet-ws', String(ws));
   document.documentElement.style.setProperty('--pet-sh', String(hs));
+  scheduleHomeMeasure(true);
 }
 
 function applyAvatarMode() {
@@ -529,6 +691,8 @@ function applyAvatarMode() {
     pet3d?.setActive(true);
   }
   store.set('avatar', avatarMode);
+  homeHead.valid = false;
+  setTimeout(() => { scheduleHomeMeasure(true); requestAnimationFrame(positionHomeBubble); }, 80);
 }
 
 function hideLoader() {
@@ -543,7 +707,12 @@ async function ensurePet3D() {
   if (pet3d) return pet3d;
   if (loading3d) return loading3d;
   loading3d = (async () => {
-    const p = await createPet($('#c'));
+    const p = await createPet($('#c'), {
+      onHeadAnchor: a => {
+        homeHead = { ...a, valid: !!a.visible };
+        if (a.visible && bubble.classList.contains('on')) scheduleHomeBubble();
+      },
+    });
     p.setOutfit(store.get('outfit', 'cream'));
     p.start();
     pet3d = p;
@@ -730,17 +899,319 @@ function persistPortraits2D() {
     : { id: c.id, name: c.name, src: c.src })));
 }
 function persistChat() {
+  let trimmed = 0;
   if (chatLog.length > 200) {
-    const old = chatLog.splice(0, chatLog.length - 160);
+    trimmed = chatLog.length - 160;
+    const old = chatLog.splice(0, trimmed);
     // 自主学习关闭后，旧聊天记录不再自动归档进知识库（直接随裁剪丢弃，与入库失败时的行为一致）
     if (kbAutoLearnEnabled()) {
-      const cfg = brain.getApi();
+      const cfg = brain.getBigApi() || brain.getApi();
       kb.addDoc(`聊天记录-${new Date().getMonth() + 1}月${new Date().getDate()}日`,
         old.map(m => (m.who === 'me' ? '他：' : '晚晚：') + m.text).join('\n'),
         cfg.embedModel ? cfg : null).catch(() => {});
     }
   }
   try { store.set('chat', chatLog.slice(-160)); } catch {}
+  if (trimmed > 0) reindexChatMessages(trimmed);
+  scheduleTelegramContext();
+}
+
+// persistChat() 可能在 addMsg() 取得旧索引后裁剪数组；统一按来源/当前顺序重排，避免长按操作越界。
+function reindexChatMessages(trimmed = 0) {
+  $$('#chatScroll').forEach(sc => {
+    if (trimmed > 0) {
+      const nodes = [...sc.querySelectorAll('.msg')];
+      nodes.slice(0, trimmed).forEach(el => el.remove());
+    }
+    [...sc.querySelectorAll('.msg')].forEach((el, i) => { el.dataset.idx = String(i); });
+  });
+}
+
+// ---------- Telegram：后台日记 → 同一份 chatLog ----------
+// 已见键独立持久化：即使删除某条聊天或清空记录，也不会被后台日记重新灌回来。
+const tgSeen = new Set(store.get('tgSeen', []));
+let tgSnapshot = null;
+let tgPolling = false;
+let tgStarted = false;
+/** @type {any} */ let tgContextTimer = 0;
+let tgLastVisible = null;
+let localChatBusy = false;
+let tgSettingsBusy = false;
+let tgNotice = '';
+let tgNoticeAt = 0;
+for (const m of chatLog) if (m && m.tg) tgSeen.add(m.tg);
+
+function tgRememberSeen(key) {
+  if (!key || tgSeen.has(key)) return false;
+  tgSeen.add(key);
+  while (tgSeen.size > 600) tgSeen.delete(tgSeen.values().next().value);
+  try { store.set('tgSeen', Array.from(tgSeen)); } catch {}
+  return true;
+}
+
+function visibleChatScroll() {
+  const all = $$('#chatScroll');
+  return all.find(el => el.isConnected && el.getClientRects().length
+    && !el.closest('[hidden]') && getComputedStyle(el).visibility !== 'hidden') || null;
+}
+
+function telegramChatVisible() {
+  if (PET_ONLY || document.hidden) return false;
+  const sheet = $('#sheet');
+  if (sheet && !sheet.hidden && sheet.classList.contains('chat-sheet')
+    && document.body.classList.contains('sheet-open')
+    && (DESKTOP_APP || document.body.classList.contains('chat-open'))) return true;
+  const page = $('#pageChat');
+  return !!(page && !page.hidden && document.body.classList.contains('tab-chat'));
+}
+
+function syncTelegramChatVisible(force = false) {
+  const visible = telegramChatVisible();
+  if (!force && visible === tgLastVisible) return;
+  tgLastVisible = visible;
+  if (telegramSupportedSafe()) telegram.telegramOp('setChatVisible', { visible }).catch(() => {});
+  if (!visible && !localChatBusy) typing(false);
+}
+
+function telegramSupportedSafe() {
+  try { return telegram.telegramSupported(); } catch { return false; }
+}
+
+function syncChatTyping() {
+  typing(localChatBusy || !!(tgSnapshot && tgSnapshot.busy && telegramChatVisible()));
+}
+
+function setLocalChatBusy(on) {
+  localChatBusy = !!on;
+  syncChatTyping();
+}
+
+// 只把 App 内普通文字作为后台回复的近期上下文；TG 自身消息由原生/桌面单独保存，避免重复。
+function scheduleTelegramContext() {
+  if (PET_ONLY || !tgStarted || !telegramSupportedSafe()) return;
+  clearTimeout(tgContextTimer);
+  tgContextTimer = setTimeout(() => {
+    const cfg = brain.getNativePrimaryApi();
+    const history = chatLog
+      .filter(m => m && !m.tg && !m.kind && m.text)
+      .slice(-20)
+      .map(m => ({ who: m.who === 'me' ? 'me' : 'her', text: String(m.text).slice(0, 4000) }));
+    telegram.telegramOp('syncContext', {
+      history,
+      chatOpen: telegramChatVisible(),
+      ai: cfg && cfg.base && cfg.model
+        ? { base: cfg.base, model: cfg.model, key: cfg.key || '', local: !!cfg.local }
+        : null,
+      persona: brain.getNativePersonaSync(),
+    }).catch(() => {});
+  }, 800);
+}
+
+function applyTelegramSnapshot(s) {
+  if (!s || s.ok === false) {
+    if (s) tgSnapshot = s;
+    renderTelegramSettings(s);
+    return;
+  }
+  tgSnapshot = s;
+  if (!PET_ONLY && Array.isArray(s.entries)) {
+    let changed = 0;
+    for (const e of s.entries) {
+      if (!e || (e.who !== 'me' && e.who !== 'her') || !e.text) continue;
+      const key = String(e.key || `c${e.chatId}m${e.messageId}`);
+      if (!key) continue;
+      const existingIndex = chatLog.findIndex(m => m && m.tg === key);
+      if (existingIndex >= 0) {
+        const old = chatLog[existingIndex];
+        const nextText = String(e.text);
+        if (old.text !== nextText) {
+          old.text = nextText;
+          const sc = visibleChatScroll();
+          const msgEl = sc && $$('.msg[data-tg]').find(el => el.dataset.tg === key
+            && sc.contains(el) && el.getClientRects().length);
+          const wrap = msgEl && msgEl.querySelector('.bubble-msg');
+          if (wrap) { wrap.textContent = ''; appendMessageText(wrap, nextText); }
+          changed++;
+        }
+        continue;
+      }
+      if (tgSeen.has(key)) continue;
+      if (!tgRememberSeen(key)) continue;
+      const text = String(e.text);
+      chatLog.push({ text, who: e.who, tg: key });
+      changed++;
+      const sc = visibleChatScroll();
+      if (sc) {
+        addMsg(text, e.who, false, null, { tg: key, _restoreIdx: chatLog.length - 1, scroll: sc });
+        if (e.who === 'her' && !document.hidden && !CallActivityActive()) say(text, 'happy', 5200, { noVoice: true });
+      }
+    }
+    if (changed) {
+      persistChat();
+      syncChatTyping();
+    }
+  }
+  syncChatTyping();
+  renderTelegramSettings(s);
+}
+
+// 通话期间不额外念 Telegram 回复；只更新文字记录。
+function CallActivityActive() {
+  return !!(/** @type {any} */ (window).__wanwanCallActive || document.body.classList.contains('in-call'));
+}
+
+async function pollTelegram() {
+  if (tgPolling || !tgStarted || PET_ONLY || !telegramSupportedSafe()) return;
+  tgPolling = true;
+  try {
+    const s = await telegram.telegramOp('snapshot');
+    applyTelegramSnapshot(s);
+    syncTelegramChatVisible();
+  } catch {} finally { tgPolling = false; }
+}
+
+function renderTelegramSettings(s) {
+  const status = $('#tgStatus');
+  if (!status) return;
+  status.textContent = tgNotice && Date.now() - tgNoticeAt < 12000
+    ? tgNotice
+    : telegram.telegramStatusText(s || tgSnapshot);
+  const pair = $('#tgPairCode');
+  if (pair) {
+    const code = s && !s.paired ? s.pairCode : '';
+    pair.hidden = !code;
+    if (code) pair.textContent = '/start ' + code;
+  }
+  const copyPair = $('#tgCopyPair');
+  if (copyPair) copyPair.hidden = !(s && !s.paired && s.pairCode);
+  const sw = $('#tgEnabled');
+  if (sw && document.activeElement !== sw) sw.checked = !!(s && s.enabled);
+  const bot = $('#tgBotName');
+  if (bot) bot.textContent = s && s.botUsername ? '@' + s.botUsername : '';
+}
+
+function bindTelegramSettings() {
+  const root = $('#telegramSettings');
+  if (!root) return;
+  const supported = telegramSupportedSafe();
+  if (!supported) {
+    root.querySelectorAll('input,button').forEach(el => { el.disabled = true; });
+    const st = $('#tgStatus');
+    if (st) st.textContent = '当前环境不支持 Telegram 后台桥；请使用安卓 App 或 Windows 桌面版。';
+    return;
+  }
+  const note = (text, hold = 8000) => {
+    tgNotice = text;
+    tgNoticeAt = Date.now();
+    const st = $('#tgStatus');
+    if (st) st.textContent = text;
+    if (hold > 0) setTimeout(() => {
+      if (tgNotice === text && Date.now() - tgNoticeAt >= hold) {
+        tgNotice = '';
+        renderTelegramSettings(tgSnapshot);
+      }
+    }, hold + 50);
+  };
+  telegram.telegramOp('snapshot').then(s => {
+    applyTelegramSnapshot(s);
+    const token = $('#tgToken');
+    if (token) token.placeholder = s && s.configured ? '已保存；输入新 Token 可替换' : '123456789:AA…';
+  }).catch(e => note('读取状态失败：' + telegram.redactTelegramError(e && e.message)));
+
+  $('#tgSave').onclick = async () => {
+    if (tgSettingsBusy) return;
+    const input = $('#tgToken');
+    const token = (input && input.value || '').trim();
+    if (!token) return note('先粘贴 BotFather 给的 Token');
+    tgSettingsBusy = true;
+    try {
+      const r = await telegram.telegramOp('saveToken', { token });
+      if (!r || r.ok === false) throw new Error((r && r.error) || '保存失败');
+      input.value = '';
+      input.placeholder = '已保存；输入新 Token 可替换';
+      applyTelegramSnapshot(r);
+      note('Token 已保存；更换 Token 后需要重新配对');
+      scheduleTelegramContext();
+    } catch (e) {
+      note('保存失败：' + telegram.redactTelegramError(e.message));
+    } finally { tgSettingsBusy = false; }
+  };
+
+  $('#tgTest').onclick = async () => {
+    if (tgSettingsBusy) return;
+    const token = ($('#tgToken') && $('#tgToken').value || '').trim();
+    tgSettingsBusy = true;
+    note('正在连接 Telegram…', 0);
+    try {
+      const r = await telegram.telegramOp('test', token ? { token } : {});
+      if (!r || r.ok === false) throw new Error((r && r.error) || '连接失败');
+      const name = r.bot && (r.bot.username || r.bot.first_name);
+      note('连接成功：' + (name ? '@' + name : 'Bot 可用'));
+      pollTelegram();
+    } catch (e) {
+      note('连接失败：' + telegram.redactTelegramError(e.message), 12000);
+    } finally { tgSettingsBusy = false; }
+  };
+
+  $('#tgEnabled').onchange = async e => {
+    const enabled = !!e.target.checked;
+    e.target.disabled = true;
+    try {
+      const r = await telegram.telegramOp('setEnabled', { enabled });
+      if (!r || r.ok === false) {
+        e.target.checked = !enabled;
+        throw new Error((r && r.error) || '设置失败');
+      }
+      applyTelegramSnapshot(r);
+      note(enabled ? '本机 Telegram 同步已开启' : '本机轮询已停用，聊天记录和绑定仍保留');
+    } catch (err) {
+      note((enabled ? '开启失败：' : '停用失败：') + telegram.redactTelegramError(err.message));
+    } finally { e.target.disabled = false; }
+  };
+
+  $('#tgPair').onclick = async () => {
+    try {
+      const r = await telegram.telegramOp('startPair', {});
+      if (!r || r.ok === false) throw new Error((r && r.error) || '请先保存 Token');
+      applyTelegramSnapshot(r);
+      note(r.pairCode ? '配对码已生成，10 分钟内私聊 Bot 发送 /start ' + r.pairCode : '已绑定，无需再次配对');
+    } catch (e) { note('生成失败：' + telegram.redactTelegramError(e.message)); }
+  };
+
+  $('#tgCopyPair').onclick = async () => {
+    const code = tgSnapshot && tgSnapshot.pairCode;
+    if (!code) return;
+    const text = '/start ' + code;
+    try {
+      await navigator.clipboard.writeText(text);
+      note('已复制，去 Telegram 私聊发给 Bot');
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        note('已复制，去 Telegram 私聊发给 Bot');
+      } catch { note('请手动发送：' + text); }
+    }
+  };
+}
+
+function startTelegramSync() {
+  if (tgStarted || PET_ONLY || !telegramSupportedSafe()) return;
+  tgStarted = true;
+  telegram.onTelegramUpdate(s => applyTelegramSnapshot(s));
+  pollTelegram();
+  setInterval(pollTelegram, 6000);
+  document.addEventListener('visibilitychange', () => {
+    syncTelegramChatVisible(true);
+    if (!document.hidden) pollTelegram();
+  });
+  scheduleTelegramContext();
 }
 
 // 一次性提醒：不再丢给系统时钟 App，统一走晚晚自己的提醒通道
@@ -843,6 +1314,7 @@ function openSheet(title, html, cls = '') {
   document.body.classList.add('sheet-open');
   document.body.classList.remove('full-open');
   if (cls.includes('chat-sheet') && !DESKTOP_APP) document.body.classList.add('chat-open');
+  syncTelegramChatVisible(true);
   if (cls.includes('full-sheet')) {
     document.body.classList.add('full-open');
     // 全屏页接管安卓返回键：压入一条历史，返回手势/按键先关页面而不是退出 App
@@ -871,6 +1343,7 @@ function closeSheet() {
   document.body.classList.remove('more-open');
   document.body.classList.remove('full-open');
   document.body.classList.remove('ow-open');
+  syncTelegramChatVisible(true);
   // 有压栈历史时先摘监听再后退，popstate 触发时监听已不存在，不会递归关页
   if (sheetHistoryPushed) {
     sheetHistoryPushed = false;
@@ -893,6 +1366,8 @@ function closeSheet() {
     if (PET_ONLY) setOverlayFocus(false);
     if (PET_ONLY) syncOverlayClip();
     applyFraming();
+    scheduleHomeMeasure(true);
+    requestAnimationFrame(positionHomeBubble);
   }, 280);
 }
 
@@ -932,6 +1407,7 @@ function enterTab(name) {
     applyFraming();
     host.hidden = true;
     _currentTab = null;
+    syncTelegramChatVisible(true);
     return;
   }
 
@@ -957,6 +1433,7 @@ function enterTab(name) {
 
   if (name === 'chat') initChatPage();
   else if (name === 'feed') initFeedPage();
+  syncTelegramChatVisible(true);
 }
 
 // ---------- 聊天 page ----------
@@ -979,7 +1456,7 @@ function initChatPage() {
   const scroll = $('#chatScroll');
   scroll.innerHTML = '';
   if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-  chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, quote: m.quote, _restoreIdx: i }));
+  chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
   syncAttBar();
   plusLabels();
   renderAttPreview();
@@ -1058,16 +1535,19 @@ function _wireChatCommon() {
   const renderPicker = () => {
     const list = brain.getProfiles();
     picker.innerHTML = (list.length
-      ? list.map(p => `<button data-pick="${p.id}" class="${p.id === brain.getActiveId() ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
+      ? list.map(p => `<button data-pick="${p.id}" class="${p.id === (brain.getRouting().mode === 'auto' && p.local ? brain.getRouting().smallId : brain.getActiveId()) ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
       : '<p class="picker-empty">还没配模型，现在用的是本地规则回复。</p>')
       + '<button data-pick-manage>管理模型…</button>';
     $$('#modelPicker [data-pick]').forEach(b => {
       b.onclick = () => {
-        brain.setActiveId(b.dataset.pick);
+        const picked = brain.getProfiles().find(p => p.id === b.dataset.pick);
+        if (brain.getRouting().mode === 'auto' && picked && picked.local) brain.setRouting({ smallId: picked.id });
+        else brain.setActiveId(b.dataset.pick);
         syncNativePersona();
-        $('#chatNet').textContent = brain.apiReady() ? 'AI 在线' : '本地';
+        $('#chatNet').textContent = brain.anyModelReady() ? 'AI 在线' : '本地';
         plusLabels();
         syncAttBar();
+        refreshFallbackSelect();
         picker.hidden = true;
         toast('换成 ' + activeModelName() + ' 了');
       };
@@ -1097,9 +1577,9 @@ function _wireChatCommon() {
         return;
       }
       $('#plusPanel').hidden = true;
-      const caps = brain.getApi().caps || {};
+      const caps = brain.capabilitiesApi().caps || {};
       const need = k === 'camera' || k === 'album' ? 'image' : k === 'video' ? 'video' : k === 'file' ? 'file' : '';
-      if (need && (!brain.apiReady() || !caps[need])) {
+      if (need && (!brain.profileReady(brain.capabilitiesApi()) || !caps[need])) {
         toast(need === 'image' ? '当前模型不支持图片' : need === 'video' ? '当前模型不支持视频' : '当前模型不支持文件');
         return;
       }
@@ -1171,7 +1651,7 @@ function _wireChatCommon() {
 
   // 状态条
   const net = $('#chatNet');
-  net.textContent = brain.apiReady() ? 'AI 在线' : '本地';
+  net.textContent = brain.anyModelReady() ? 'AI 在线' : '本地';
 }
 
 // ---------- 投喂互动 page（轮播式） ----------
@@ -1495,10 +1975,51 @@ async function saveTextToLocal(filename, text) {
 }
 
 let _msgIdxSeq = 0;
+
+/** 把正文里的 http(s) 网址渲染成可点击链接，其余文字保持纯文本，避免 HTML 注入。 */
+function appendMessageText(container, text) {
+  const raw = String(text || '');
+  const re = /https?:\/\/[^\s<>'"]+/gi;
+  let last = 0, match;
+  const pushText = value => { if (value) container.appendChild(document.createTextNode(value)); };
+  while ((match = re.exec(raw))) {
+    let url = match[0];
+    let end = url.length;
+    // 句末标点不属于网址；右括号只有在 URL 内没有对应左括号时才剥离。
+    while (end > 0 && /[，。！？；：、】」』》.,!?;:]$/.test(url[end - 1])) end--;
+    if (end > 0 && /[)）\]]$/.test(url[end - 1])) {
+      const open = url.slice(0, end).match(/[(（\[]/g) || [];
+      const close = url.slice(0, end).match(/[)）\]]/g) || [];
+      if (close.length > open.length) end--;
+    }
+    const leading = match.index;
+    pushText(raw.slice(last, leading));
+    url = url.slice(0, end);
+    if (url) {
+      const a = document.createElement('a');
+      a.className = 'chat-text-link';
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = url;
+      a.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openWebPage(url);
+      });
+      container.appendChild(a);
+    }
+    last = leading + end;
+    re.lastIndex = leading + match[0].length;
+  }
+  pushText(raw.slice(last));
+}
+
 function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
   const voice = opts.voice || null;
   const kind = opts.kind || null;
   const quote = opts.quote || null;
+  const link = opts.link || null;
   let _idx = -1;
   if (record) {
     _idx = chatLog.length;
@@ -1506,18 +2027,24 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     if (voice) entry.voice = voice;
     if (kind) entry.kind = kind;
     if (opts.location) entry.location = opts.location;
+    if (link) entry.link = link;
     if (quote) entry.quote = quote;
-    chatLog.push(entry); persistChat();
+    if (opts.tg) entry.tg = opts.tg;
+    chatLog.push(entry);
+    persistChat();
+    // persistChat 可能已裁剪数组；新节点尚未创建，不能沿用 push 前的旧 length。
+    _idx = chatLog.length - 1;
   } else if (opts._restoreIdx != null) {
     _idx = opts._restoreIdx;
   } else {
     _idx = chatLog.length - 1;
   }
-  const scroll = $('#chatScroll');
+  const scroll = opts.scroll || $('#chatScroll');
   if (!scroll) return;
   const wrap = document.createElement('div');
   wrap.className = 'msg ' + who;
-  wrap.dataset.idx = _idx;
+  wrap.dataset.idx = String(_idx);
+  if (opts.tg) wrap.dataset.tg = String(opts.tg);
   // 长按/右键弹出消息操作菜单（引用、删除等）
   bindMsgLongPress(wrap);
   // 通话记录：居中一行，不进她的对话语气
@@ -1604,6 +2131,11 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     img.onclick = ev => { ev.stopPropagation(); openImageLightbox([{ src: opts.photo, name: '照片' }], 0); };
     b.appendChild(img);
   }
+  // 她分享的网页卡片（随聊天记录恢复）
+  if (link && link.url) {
+    const card = buildLinkCard(link.url, link.title || link.url, link.desc || '');
+    if (card) { b.classList.add('link-bubble'); b.appendChild(card); }
+  }
   // 引用气泡：前置在消息顶部
   if (quote && quote.text) {
     const qb = document.createElement('div');
@@ -1665,7 +2197,7 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     }
     b.appendChild(aw);
   }
-  if (text) b.appendChild(document.createTextNode(text));
+  if (text) appendMessageText(b, text);
   if (proposeAtt && pendingProposal && pendingProposal.id === proposeAtt.proposeId && pendingProposal.kind === proposeAtt.proposeKind) {
     const row = document.createElement('div');
     row.className = 'propose-actions';
@@ -1779,6 +2311,7 @@ function deleteMsgAt(idx) {
     if (m.kind) opts.kind = m.kind;
     if (m.location) opts.location = m.location;
     if (m.quote) opts.quote = m.quote;
+    if (m.tg) opts.tg = m.tg;
     // photo 不持久化，恢复时跳过
     addMsg(m.text, m.who, false, m.atts || null, opts);
   });
@@ -1789,6 +2322,8 @@ function clearAllChat() {
   if (!confirm('确定清空全部聊天记录？这个不能撤销。')) return;
   chatLog.length = 0;
   persistChat();
+  // 注意：保留 tgSeen。清空的是聊天记录和 AI 上下文，不是后台已处理消息的去重状态。
+  if (telegramSupportedSafe()) telegram.telegramOp('clearContext', {}).catch(() => {});
   const scroll = $('#chatScroll');
   if (scroll) scroll.innerHTML = '';
   toast('聊天记录已清空');
@@ -1987,40 +2522,43 @@ async function sendVoiceMsg(text, notify = false) {
   return r;
 }
 
-/** 把 http(s) 链接渲染成好看的卡片气泡（who='her'）。caption 会单独走 addMsg 持久化。 */
-function renderLinkCard(url, title, desc, caption) {
-  const scroll = $('#chatScroll');
-  if (!scroll) return;
-  // 1) caption 文字气泡（持久化进 chatLog）
-  if (caption) { addMsg(caption, 'her', true); }
-  // 2) 链接卡片气泡（不单独持久化 —— 链接本身不稳定；点了才跳转）
-  const wrap = document.createElement('div');
-  wrap.className = 'msg her';
-  const b = document.createElement('div');
-  b.className = 'bubble-msg';
+/** 创建链接卡片；点击后在应用内打开，而不是直接把主 WebView 导航走。 */
+function buildLinkCard(url, title, desc) {
+  let u;
+  try {
+    u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  } catch { return null; }
+  const esc = value => String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
   const card = document.createElement('a');
   card.className = 'link-card';
-  card.href = url;
+  card.href = u.href;
   card.target = '_blank';
   card.rel = 'noopener noreferrer';
-  try {
-    const u = new URL(url);
-    const favicon = `https://www.google.com/s2/favicons?domain=${u.hostname}&sz=32`;
-    card.innerHTML = `
-      <div class="lc-head">
-        <img class="lc-fav" src="${favicon}" alt="" onerror="this.style.display='none'">
-        <div class="lc-title">${title.replace(/</g, '&lt;')}</div>
-      </div>
-      ${desc ? `<div class="lc-desc">${desc.replace(/</g, '&lt;')}</div>` : ''}
-      <div class="lc-url">${u.hostname}${u.pathname.length > 1 ? u.pathname.slice(0, 60) : ''}</div>
-    `;
-  } catch {
-    card.innerHTML = `<div class="lc-title">${title.replace(/</g, '&lt;')}</div><div class="lc-url">${url}</div>`;
-  }
-  b.appendChild(card);
-  wrap.appendChild(b);
-  scroll.appendChild(wrap);
-  scroll.scrollTop = scroll.scrollHeight;
+  const favicon = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(u.hostname)}&sz=32`;
+  const shownPath = u.pathname.length > 1 ? u.pathname.slice(0, 60) : '';
+  card.innerHTML = `
+    <div class="lc-head">
+      <img class="lc-fav" src="${esc(favicon)}" alt="" onerror="this.style.display='none'">
+      <div class="lc-title">${esc(title || u.href)}</div>
+    </div>
+    ${desc ? `<div class="lc-desc">${esc(desc)}</div>` : ''}
+    <div class="lc-url">${esc(u.hostname + shownPath)}</div>
+  `;
+  card.addEventListener('click', ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    openWebPage(u.href, title || u.hostname);
+  });
+  return card;
+}
+
+/** 她发来一条链接：配文和卡片分别持久化，重开聊天后仍可点击。 */
+function renderLinkCard(url, title, desc, caption) {
+  if (caption) addMsg(caption, 'her', true);
+  addMsg('', 'her', true, null, { link: { url, title, desc } });
 }
 
 async function shareLocation() {
@@ -2163,14 +2701,17 @@ let pendingAtts = [];
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 function activeModelName() {
-  const p = brain.getProfiles().find(x => x.id === brain.getActiveId());
+  const r = brain.getRouting();
+  const id = r.mode === 'auto' ? r.smallId : brain.getActiveId();
+  const p = brain.getProfiles().find(x => x.id === id || x.id === brain.getActiveId());
   return p ? (p.name || p.model) : '本地';
 }
 
 // 附件能力变化时同步「＋」面板里 拍照/相册/视频/文件 的可用状态
 function syncAttBar() {
-  const caps = brain.getApi().caps || {};
-  const ready = brain.apiReady();
+  const capCfg = brain.capabilitiesApi();
+  const caps = capCfg.caps || {};
+  const ready = brain.profileReady(capCfg);
   const show = { image: ready && !!caps.image, video: ready && !!caps.video, file: ready && !!caps.file };
   $$('#plusPanel [data-plus]').forEach(b => {
     const k = b.dataset.plus;
@@ -2238,11 +2779,10 @@ async function addPhoto() {
 }
 
 function openChat() {
-  console.error('[openChat] ENTER');
   openSheet('林晚', `
     <div class="chat">
       <div class="chat-bar">
-        <span class="chat-net" id="chatNet">${brain.apiReady() ? 'AI 在线' : '本地'}</span>
+        <span class="chat-net" id="chatNet">${brain.anyModelReady() ? 'AI 在线' : '本地'}</span>
       </div>
       <div class="model-picker" id="modelPicker" hidden></div>
       <div class="chat-scroll" id="chatScroll"></div>
@@ -2271,7 +2811,7 @@ function openChat() {
     </div>`, 'chat-sheet');
   setTimeout(() => {
     if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-    chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, quote: m.quote, _restoreIdx: i }));
+    chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
     syncAttBar();
     plusLabels();
     renderAttPreview();
@@ -2350,14 +2890,16 @@ function openChat() {
     var renderPicker = () => {
       var list = brain.getProfiles();
       picker.innerHTML = (list.length
-        ? list.map(p => `<button data-pick="${p.id}" class="${p.id === brain.getActiveId() ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
+        ? list.map(p => `<button data-pick="${p.id}" class="${p.id === (brain.getRouting().mode === 'auto' && p.local ? brain.getRouting().smallId : brain.getActiveId()) ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
         : '<p class="picker-empty">还没配模型，现在用的是本地规则回复。</p>')
         + '<button data-pick-manage>管理模型…</button>';
       $$('#modelPicker [data-pick]').forEach(b => {
         b.onclick = () => {
-          brain.setActiveId(b.dataset.pick);
+          const picked = brain.getProfiles().find(p => p.id === b.dataset.pick);
+        if (brain.getRouting().mode === 'auto' && picked && picked.local) brain.setRouting({ smallId: picked.id });
+        else brain.setActiveId(b.dataset.pick);
         syncNativePersona();
-          $('#chatNet').textContent = brain.apiReady() ? 'AI 在线' : '本地';
+          $('#chatNet').textContent = brain.anyModelReady() ? 'AI 在线' : '本地';
           plusLabels();
           syncAttBar();
           picker.hidden = true;
@@ -2377,9 +2919,10 @@ function openChat() {
           return;
         }
         $('#plusPanel').hidden = true;
-        var caps = brain.getApi().caps || {};
+        var capCfg = brain.capabilitiesApi();
+        var caps = capCfg.caps || {};
         var need = k === 'camera' || k === 'album' ? 'image' : k === 'video' ? 'video' : k === 'file' ? 'file' : '';
-        if (need && (!brain.apiReady() || !caps[need])) {
+        if (need && (!brain.profileReady(capCfg) || !caps[need])) {
           toast(need === 'image' ? '当前模型不支持图片' : need === 'video' ? '当前模型不支持视频' : '当前模型不支持文件');
           return;
         }
@@ -2566,7 +3109,6 @@ window.__wanwanTick = async () => {
     const isCap = isCapApp && nativeBridge && nvoice && nvoice.nativeVoiceAvailable() && nativeEngineReady();
     const st = isCap ? nvoice.voiceStatus() : null;
     const r = Math.random();
-    console.log('[tick] roll=' + r.toFixed(2) + ' isCap=' + !!isCap + ' ttsReady=' + (st ? st.ttsReady : 'n/a') + ' asrReady=' + (st ? st.asrReady : 'n/a'));
     // 条件不满足就降级到纯文字通知，不再静默跳过
     if (r < 0.45) {
       // 语音（需要 TTS ready）
@@ -2629,8 +3171,8 @@ async function sendToHer(text, atts = []) {
   const quote = _pendingQuote ? { ..._pendingQuote } : null;
   _pendingQuote = null; renderQuoteBar();
   addMsg(text, 'me', true, meta, quote ? { quote } : {});
-  if (atts.length && !brain.apiReady()) toast('本地模式看不了附件，去设置里配一个 AI 模型吧');
-  typing(true);
+  if (atts.length && !brain.profileReady(brain.capabilitiesApi())) toast('本地模式看不了附件，去设置里配一个支持附件的大模型吧');
+  setLocalChatBusy(true);
   const learned = brain.learnFromUser(text);
   const lr = localCommand(text, {
     hasAtts: atts.length > 0,
@@ -2653,7 +3195,7 @@ async function sendToHer(text, atts = []) {
     knock: () => knockOnGlass(),
   });
   if (lr) {
-    typing(false);
+    setLocalChatBusy(false);
     addMsg(lr.t);
     say(lr.t, lr.e, 5200);
     pop();
@@ -2664,7 +3206,7 @@ async function sendToHer(text, atts = []) {
     await new Promise(res => setTimeout(res, 400 + Math.random() * 700));
     r = replyFor(text);
   }
-  typing(false);
+  setLocalChatBusy(false);
   const voiceMsgOn = store.get('voiceMsg', false) && nvoice.nativeVoiceAvailable() && nativeEngineReady();
   if (voiceMsgOn) {
     // 回复变成微信式语音气泡，点击才播；合成失败退回普通文字气泡
@@ -2743,7 +3285,7 @@ function openOutfits() {
         <span class="ow-badge">穿着中</span>
       </button>`,
     onPick: o => {
-      setOutfit(o.id);
+      if (!setOutfit(o.id)) return;
       const lines = {
         cream: '这件软软的，像刚晒过太阳。',
         sakura: '粉色…会不会太甜了？',
@@ -2781,9 +3323,14 @@ function openOutfits2D() {
 }
 
 function setOutfit(id) {
+  if (avatarMode === '3d' && pet3d && !pet3d.supportsOutfitTint) {
+    toast('这个模型是整套服装，暂不支持换色；可在模型库切回晚晚');
+    return false;
+  }
   store.set('outfit', id);
   pet?.setOutfit(id);
   toast(`换好了 · ${OUT_TINTS[id].name}`);
+  return true;
 }
 
 // ---------- schedule ----------
@@ -3120,7 +3667,7 @@ async function fireReminder(r, test = false) {
   // --- file: 写一段文字保存成 txt 发给他（全平台支持） ---
   if (action === 'file') {
     let msg = null;
-    if (brain.apiReady()) {
+    if (brain.anyModelReady()) {
       try { msg = await brain.proactiveChat(r.line ? r.line : '写一段想要保存成 txt 发给他的文字，可以是情书、清单、日记或者随便一段心里话，控制在 150 字以内'); } catch {}
     }
     const content = (msg && msg.t) || line;
@@ -3138,7 +3685,7 @@ async function fireReminder(r, test = false) {
   // --- voice: 发语音条（仅安卓有离线 TTS） ---
   if (action === 'voice' && isCapApp && nvoice.nativeVoiceAvailable() && nativeEngineReady()) {
     let msg = null;
-    if (brain.apiReady()) {
+    if (brain.anyModelReady()) {
       try { msg = await brain.proactiveChat(r.line ? r.line : '想他了，发条语音'); } catch {}
     }
     const finalLine = (msg && msg.t) || line;
@@ -3240,6 +3787,7 @@ function setMini(on) {
     setTimeout(() => say('我回来啦。', 'happy', 3200), 260);
   }
   applyFraming();
+  scheduleHomeMeasure(true);
 }
 
 function renderToday() {
@@ -3397,13 +3945,21 @@ function initPetInteractions() {
     const sr = stage.getBoundingClientRect();
     let nx = drag.dx + dx, ny = drag.dy + dy;
     const maxX = Math.max(0, (sr.width - r.width) / 2 - 8);
-    const maxY = Math.max(0, sr.height - r.height - 118);
     nx = Math.max(-maxX, Math.min(maxX, nx));
-    const rest = r.top - sr.top - petPos.dy;
-    ny = Math.max(70 - rest, Math.min(maxY, ny));
+    const restTop = r.top - sr.top - petPos.dy;
+    const restBottom = r.bottom - sr.top - petPos.dy;
+    if (isHomeStage()) {
+      const minY = homeLayout.ceiling + 44 - restTop;
+      const maxY = homeLayout.floor - restBottom;
+      ny = Math.max(minY, Math.min(maxY, ny));
+    } else {
+      const maxY = Math.max(0, sr.height - r.height - 118);
+      ny = Math.max(70 - restTop, Math.min(maxY, ny));
+    }
     petPos.dx = nx; petPos.dy = ny;
     petEl.style.setProperty('--dx', nx + 'px');
     petEl.style.setProperty('--dy', ny + 'px');
+    scheduleHomeBubble();
   });
 
   const up = e => {
@@ -3564,7 +4120,7 @@ async function fireProactive(forceReason) {
     reason = 'return';
   }
   let r = null;
-  if (brain.apiReady()) r = await brain.proactiveChat(reason);
+  if (brain.anyModelReady()) r = await brain.proactiveChat(reason);
   if (!r) r = life.composeProactive(reason);
   if (!r) { proactiveNextAt = now + 12 * P_MIN; return; }
   if (reason === 'followUp') { const f = life.pendingTopic(); if (f) life.markAsked(f.id); }
@@ -3598,9 +4154,6 @@ async function fireNewLook() {
     return true;
   } catch { return false; }
 }
-// 测试/调试入口（与 scene.js 的 window.__pet / __probe 同一约定）
-window.__wardrobe = { find: findLookItem, propose: proposeLook, resolve: resolveProposal, fire: () => fireNewLook(), pack: () => wardrobe.getPack() };
-
 function proactiveLoop() {
   setInterval(() => {
     if (Date.now() < proactiveNextAt) return;
@@ -3760,7 +4313,7 @@ function bindGlobalControls() {
   bind('#bellBtn', () => openSchedule());
   bind('#moreBtn', () => openMore());
   // dock 按钮：回到弹窗式
-  bind('#chatBtn', () => { console.error('[chatBtn] clicked'); openChat(); });
+  bind('#chatBtn', () => openChat());
   bind('#fitBtn', () => openOutfits());
   bind('#feedBtn', () => feed());
   bind('#miniBtn', () => setMini(true));
@@ -3775,6 +4328,7 @@ async function boot() {
       const vv = window.visualViewport;
       const h = vv ? vv.height : window.innerHeight;
       document.documentElement.style.setProperty('--vv-h', h + 'px');
+      scheduleHomeMeasure(true);
     };
     setVv();
     if (window.visualViewport) {
@@ -3799,6 +4353,15 @@ async function boot() {
   setInterval(tickTopBar, 10000);
   mediaWatch.onUpdate(() => tickTopBar());
   initPetInteractions();
+  scheduleHomeMeasure(true);
+  setTimeout(() => scheduleHomeMeasure(true), 350);
+  setTimeout(() => scheduleHomeMeasure(true), 1200);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => scheduleHomeMeasure(true));
+  const homeResizeObserver = new ResizeObserver(() => scheduleHomeMeasure(true));
+  homeResizeObserver.observe($('.topbar'));
+  homeResizeObserver.observe($('.dock'));
+  $('#pet').addEventListener('a2d-layout', () => scheduleHomeMeasure(true));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleHomeMeasure(true); });
   initTts();
   setSystemUi({ confirm: confirmAction });
 
@@ -3808,6 +4371,7 @@ async function boot() {
   }
   // 把当前 LLM 配置和聊天同款人设/记忆同步到原生层，供后台 Service 直调
   syncNativePersona();
+  startTelegramSync();
   // 从系统设置授权回来 / App 回前台：主动拉一次快照校正授权与播放状态
   document.addEventListener('visibilitychange', () => {
     syncNativePersona();
@@ -3895,15 +4459,19 @@ async function boot() {
     androidServiceStart();
     // 启动时把心跳开关同步给原生，确保 AlarmManager 排好定时器
     try { nvoice.setHeartbeat(store.get('heartbeat', true)); } catch {}
-    // 恢复浮窗：用户上次如果是开着的，这次也自动拉起来
-    if (store.get('overlayOn', false)) {
-      setTimeout(async () => {
-        try {
-          const s = await androidOverlayState();
-          if (!s.running) await androidOverlay(true);
-        } catch {}
-      }, 1500); // 等原生服务 fully ready
-    }
+    // 浮窗开关以原生 SharedPreferences 为准（主 WebView 清缓存也不会改变它）。
+    // 旧版 localStorage 的 wwp-overlayOn 只在首次升级时迁移一次。
+    setTimeout(async () => {
+      try {
+        let s = await androidOverlayState();
+        if (!s.migrated) {
+          await migrateAndroidOverlayState(store.get('overlayOn', false));
+          s = await androidOverlayState();
+        }
+        store.set('overlayOn', !!s.enabled);
+        // 主界面此时在前台，只需保证 Service 存活；真正显示由 onPause 按 enabled 决定。
+      } catch {}
+    }, 500);
   }
   if (isElectron) window.wanwanDesktop.onReminder(r => {
     if (r && String(r.key).startsWith('one-')) {
@@ -3944,9 +4512,7 @@ async function boot() {
     if (r.expr === 'happy') hearts(4);
   };
 
-  console.error('[boot] before bindGlobalControls');
   bindGlobalControls();
-  console.error('[boot] after bindGlobalControls');
   // pc_set_alarm 到点时让她开口说话（而不是只弹个冷通知）
   setPcAlarmCb(msg => {
     try {
@@ -4033,7 +4599,7 @@ async function boot() {
       if (!st.ttsReady || !st.asrReady) {
         return JSON.stringify({ ok: false, error: 'voice-not-ready', note: '离线语音模型还没下载好，让用户去设置里先下载' });
       }
-      if (!brain.apiReady()) {
+      if (!brain.anyModelReady()) {
         return JSON.stringify({ ok: false, error: 'no-brain', note: '还没配 AI 模型，通话需要她有脑子' });
       }
       startCallFlow();
@@ -4110,8 +4676,8 @@ async function boot() {
       const content = String(args.content || '').trim().slice(0, 8000);
       const note = String(args.note || '').trim().slice(0, 120);
       if (!title || !content) return JSON.stringify({ ok: false, error: 'missing-param', note: 'title 和 content 都不能为空' });
-      const cfg = brain.getApi();
-      const r = await kb.addDoc(note ? `${title}（${note}）` : title, content, brain.apiReady() ? cfg : null);
+      const cfg = brain.getBigApi() || brain.getApi();
+      const r = await kb.addDoc(note ? `${title}（${note}）` : title, content, brain.profileReady(cfg) ? cfg : null);
       if (!r.ok) return JSON.stringify({ ok: false, error: 'kb-add-failed', note: r.msg || '存进知识库失败了' });
       const parts = [`已存进知识库「${title}」`];
       if (r.chunks) parts.push(`分 ${r.chunks} 段`);
@@ -4378,11 +4944,11 @@ function openSettings() {
       <b class="set-subtitle">3D 模型</b>
       <div class="field">
         <div class="model3d-list" id="model3dList"></div>
-        <p class="sheet-sub">可以导入多个 GLB 模型，点一个作为默认模型；导入的模型可以删除，内置模型不能删。</p>
+        <p class="sheet-sub">支持 GLB 与 VRM。VRM 可保留眨眼和表情；点一个作为默认模型，导入的模型可以删除，内置模型不能删。</p>
         <div class="sheet-actions">
-          <button class="ghost" id="model3dPick">导入 GLB…</button>
+          <button class="ghost" id="model3dPick">导入 GLB / VRM…</button>
         </div>
-        <input type="file" id="model3dFile" accept=".glb,model/gltf-binary" multiple hidden>
+        <input type="file" id="model3dFile" accept=".glb,.vrm,model/gltf-binary" multiple hidden>
       </div>
       <b class="set-subtitle">服装包</b>
       <div class="field">
@@ -4444,14 +5010,29 @@ function openSettings() {
     </div>
     <div class="set-block">
       <b>AI 模型</b>
-      <p class="sheet-sub">可添加多个 OpenAI 兼容接口（DeepSeek、Moonshot、智谱、本地 Ollama 都行），聊天里随时切换。勾选每个模型支持的能力，输入框会按能力显示附件按钮。都不配就用本地规则回复，不联网。</p>
+      <p class="sheet-sub">可添加多个 OpenAI 兼容接口（DeepSeek、Moonshot、智谱、PocketPal、MNN、Ollama 都行），聊天里随时切换。本地小模型允许空 Key，只做短文字聊天与故障兜底，不接收图片、文件、知识库向量或工具任务。都不配就用本地规则回复，不联网。</p>
       <div id="modelList">${modelListHtml()}</div>
+      <b class="set-subtitle">自动分工与费用</b>
+      <label class="field"><span>聊天模式</span><select id="mRouteMode">
+        <option value="manual" ${brain.getRouting().mode !== 'auto' ? 'selected' : ''}>手动使用当前模型 / 原故障备用</option>
+        <option value="auto" ${brain.getRouting().mode === 'auto' ? 'selected' : ''}>自动：小模型日常聊天，大模型处理复杂任务</option>
+      </select></label>
+      <label class="field"><span>日常小模型（本地）</span><select id="mSmallModel">${smallModelOptionsHtml()}</select></label>
+      <label class="field"><span>每月付费对话请求上限（0 = 不限）</span><input id="mPaidLimit" type="number" min="0" step="10" inputmode="numeric" value="${brain.getRouting().paidLimit}" placeholder="如 300"></label>
+      <p class="sheet-sub" id="mUsage">${paidUsageText()}</p>
+      <p class="sheet-sub">短聊、问候和媒体陪伴优先本地；图片/文件、搜索/网页、设备操作、知识库、写游戏、长文及复杂分析走当前云端大模型。这里的“次数”是请求轮次，不是 Token 或金额；同一轮工具续答、连接重试不重复计数，但首次失败的请求也可能已被计入；向量和生图不计入。实际账单以模型服务商为准，国外 API 还需把汇率、网络与代理成本算进去。</p>
+      <label class="field"><span>故障备用模型（手动模式）</span><select id="mFallback">${fallbackOptionsHtml()}</select></label>
+      <p class="sheet-sub">主模型连接失败、超时、429 或服务端错误时，第一轮回复自动尝试备用模型；已执行工具后不切换，避免重复操作。主模型本身选为本地时不再继续转移。</p>
       <div class="sheet-actions"><button class="ghost" id="modelAdd">添加模型</button></div>
       <div id="modelForm" hidden>
         <label class="field"><span>名称</span><input id="mName" placeholder="如：智谱 GLM-4V（可不填，默认用模型名）"></label>
         <label class="field"><span>接口地址</span><input id="mBase" placeholder="https://open.bigmodel.cn/api/paas/v4"></label>
         <label class="field"><span>API Key</span><input id="mKey" type="password" placeholder="sk-…"></label>
         <label class="field"><span>模型</span><input id="mModel" placeholder="glm-4v-plus"></label>
+        <div class="switch-row model-local-row">
+          <div><b>本地小模型</b><span>允许 Key 留空；仅短文字、最近 6 条上下文，禁用工具和附件。</span></div>
+          <label class="switch"><input type="checkbox" id="mLocal"><i></i></label>
+        </div>
         <div class="caps-row">
           <span>支持的能力</span>
           <label><input type="checkbox" id="mCapImage"> 图片</label>
@@ -4472,6 +5053,26 @@ function openSettings() {
         <input id="imgApiModel" placeholder="模型名，如 cogview-3-plus" value="${q(String(imgApiCfg.model || ''))}">
         <p class="sheet-sub">OpenAI 兼容的 /images/generations 接口。服装包没有合适衣服时她用来现画；留空则只能从服装包里挑。</p>
       </div>
+    </div>
+    <div class="set-block" id="telegramSettings">
+      <b>Telegram Bot 同步</b>
+      <p class="sheet-sub">在 Telegram 找 @BotFather 创建 Bot，把 Token 粘贴到这里。只同步你本人私聊发给 Bot 的文字和她由这些消息产生的回复；群聊、图片、语音和文件暂不接入。</p>
+      <label class="field"><span>Bot Token</span><input id="tgToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="123456789:AA…"></label>
+      <div class="sheet-actions tg-actions">
+        <button class="solid" id="tgSave">保存 Token</button>
+        <button class="ghost" id="tgTest">测试连接</button>
+      </div>
+      <div class="switch-row tg-enable-row">
+        <div><b>本机后台轮询</b><span id="tgBotName">安卓和桌面不要同时开启同一个 Bot；窗口隐藏或 App 退到后台后仍可接收。</span></div>
+        <label class="switch"><input type="checkbox" id="tgEnabled"><i></i></label>
+      </div>
+      <div class="sheet-actions tg-actions">
+        <button class="ghost" id="tgPair">生成 / 刷新配对码</button>
+        <button class="ghost" id="tgCopyPair" hidden>复制 /start</button>
+      </div>
+      <div class="tg-pair-code" id="tgPairCode" hidden></div>
+      <p class="sheet-sub tg-status" id="tgStatus">正在读取 Telegram 状态…</p>
+      <p class="sheet-sub">配对码 10 分钟有效。向你的 Bot 私聊发送显示的 <b>/start 配对码</b>，绑定后其他账号的消息会被忽略。Token、绑定和 offset 均保存在本机；更换 Token 后需重新配对。</p>
     </div>
     <div class="set-block">
       <b>主动互动</b>
@@ -4529,8 +5130,46 @@ function openSettings() {
   `, 'settings-sheet full-sheet');
 
   bindModelList();
+  bindTelegramSettings();
+  const saveRouting = () => {
+    brain.setRouting({ mode: $('#mRouteMode').value, smallId: $('#mSmallModel').value, paidLimit: $('#mPaidLimit').value });
+    syncNativePersona();
+    $('#mUsage').textContent = paidUsageText();
+    $('#modelList').innerHTML = modelListHtml();
+    bindModelList();
+    syncAttBar();
+  };
+  $('#mRouteMode').onchange = () => {
+    if ($('#mRouteMode').value === 'auto' && !$('#mSmallModel').value && $('#mSmallModel').options.length > 1) {
+      $('#mSmallModel').selectedIndex = 1;
+    }
+    saveRouting();
+    toast($('#mRouteMode').value === 'auto' ? '已开启大小模型自动分工' : '已切回手动选模');
+  };
+  $('#mSmallModel').onchange = () => { saveRouting(); toast('日常小模型已保存'); };
+  $('#mPaidLimit').onchange = saveRouting;
+  $('#mFallback').onchange = () => {
+    brain.setFallbackId($('#mFallback').value);
+    syncNativePersona();
+    $('#modelList').innerHTML = modelListHtml();
+    bindModelList();
+    toast($('#mFallback').value ? '已设置故障备用模型' : '已关闭故障备用');
+  };
   $('#modelAdd').onclick = () => openModelForm(null);
   $('#mCancel').onclick = () => { $('#modelForm').hidden = true; $('#modelAdd').hidden = false; };
+  $('#mLocal').onchange = () => {
+    const local = $('#mLocal').checked;
+    $('#mKey').placeholder = local ? '本地服务通常留空' : 'sk-…';
+    if (local) {
+      $('#mCapImage').checked = false;
+      $('#mCapVideo').checked = false;
+      $('#mCapFile').checked = false;
+      $('#mEmbed').value = '';
+    }
+    ['#mCapImage', '#mCapVideo', '#mCapFile'].forEach(s => { $(s).disabled = local; });
+    $('#mEmbed').disabled = local;
+    capsTouched = true;
+  };
   ['#mCapImage', '#mCapVideo', '#mCapFile'].forEach(s => { $(s).onchange = () => { capsTouched = true; }; });
   $('#mModel').onchange = () => {
     if (capsTouched) return;
@@ -4546,6 +5185,7 @@ function openSettings() {
       base: $('#mBase').value.trim(),
       key: $('#mKey').value.trim(),
       model: $('#mModel').value.trim(),
+      local: $('#mLocal').checked,
       caps: { image: $('#mCapImage').checked, video: $('#mCapVideo').checked, file: $('#mCapFile').checked },
       embedModel: $('#mEmbed').value.trim(),
     };
@@ -4555,6 +5195,9 @@ function openSettings() {
     $('#modelForm').dataset.editing = saved.id;
     $('#modelList').innerHTML = modelListHtml();
     bindModelList();
+    refreshFallbackSelect();
+    $('#mSmallModel').innerHTML = smallModelOptionsHtml();
+    $('#mSmallModel').value = brain.getRouting().smallId;
     toast('正在连接…');
     const r = await brain.testApi(saved);
     toast(r.msg);
@@ -4568,9 +5211,9 @@ function openSettings() {
       toast('正在读 ' + f.name + '…');
       try {
         const { text } = await readFileText(f, 200000);
-        const cfg = brain.getApi();
-        if (cfg.embedModel && brain.apiReady()) toast('正在向量化 ' + f.name + '…');
-        const r = await kb.addDoc(f.name, text, brain.apiReady() ? cfg : null);
+        const cfg = brain.getBigApi() || brain.getApi();
+        if (cfg.embedModel && brain.profileReady(cfg)) toast('正在向量化 ' + f.name + '…');
+        const r = await kb.addDoc(f.name, text, brain.profileReady(cfg) ? cfg : null);
         if (!r.ok) { toast(r.msg); continue; }
         toast(`《${f.name}》已入库：${r.chunks} 段 · ${r.vectorized ? '向量检索' : '关键词检索'}`);
       } catch (e) { toast(String((e && e.message) || e)); }
@@ -4582,8 +5225,8 @@ function openSettings() {
     const title = $('#kbTitle').value.trim() || '未命名资料';
     const text = $('#kbText').value.trim();
     if (!text) return toast('先粘贴点内容');
-    const cfg = brain.getApi();
-    const r = await kb.addDoc(title, text, brain.apiReady() ? cfg : null);
+    const cfg = brain.getBigApi() || brain.getApi();
+    const r = await kb.addDoc(title, text, brain.profileReady(cfg) ? cfg : null);
     toast(r.ok ? (r.vectorized ? '已入库，语义检索就绪' : '已入库，用关键词检索') : r.msg);
     $('#kbTitle').value = ''; $('#kbText').value = '';
     $('#kbTextForm').hidden = true;
@@ -4917,7 +5560,7 @@ function openSettings() {
     if (!files.length) return;
     try {
       // 多选时全部存入，最后一个设为默认
-      for (const f of files) await saveCustomModel(await f.arrayBuffer(), f.name.replace(/\.glb$/i, ''));
+      for (const f of files) await saveCustomModel(await f.arrayBuffer(), f.name.replace(/\.(glb|vrm)$/i, ''));
       toast(files.length > 1 ? `已导入 ${files.length} 个模型，正在重启…` : '模型已导入并设为默认，正在重启…');
       reloadSoon();
     } catch { toast('这个文件读不了'); }
@@ -4982,17 +5625,19 @@ function openSettings() {
   } else if (isCapApp) {
     hint.textContent = '开启悬浮桌宠：她在其它应用之上陪你，到点会弹通知并开口提醒。需要"显示在其它应用上层"权限。';
     btn.hidden = false;
-    androidOverlayState().then(s => { btn.textContent = s.running ? '关闭悬浮桌宠' : '开启悬浮桌宠'; });
+    androidOverlayState().then(s => { btn.textContent = s.enabled ? '关闭悬浮桌宠' : '开启悬浮桌宠'; });
     btn.onclick = async () => {
       const s = await androidOverlayState();
-      const r = await androidOverlay(!s.running);
+      const next = !s.enabled;
+      const r = await androidOverlay(next);
       if (!r.ok) toast(r.reason === 'denied' ? '没拿到悬浮窗权限' : '这个版本不带悬浮组件');
       else {
-        toast(s.running ? '悬浮桌宠已关' : '她到桌面上陪你了');
-        store.set('overlayOn', !s.running);
+        toast(next ? '她到桌面上陪你了' : '悬浮桌宠已关');
+        store.set('overlayOn', next);
       }
       const s2 = await androidOverlayState();
-      btn.textContent = s2.running ? '关闭悬浮桌宠' : '开启悬浮桌宠';
+      store.set('overlayOn', !!s2.enabled);
+      btn.textContent = s2.enabled ? '关闭悬浮桌宠' : '开启悬浮桌宠';
     };
     // 钉到主屏：快捷方式 + 只在桌面显示
     const pinBtn = $('#pinHomeBtn');
@@ -5019,17 +5664,53 @@ function bindMem() {
   });
 }
 
+function smallModelOptionsHtml() {
+  const selected = brain.getRouting().smallId;
+  const list = brain.getProfiles().filter(p => p.local && brain.profileReady(p));
+  return '<option value="">不指定（自动模式退回当前大模型）</option>' + list.map(p =>
+    `<option value="${esc(p.id)}"${p.id === selected ? ' selected' : ''}>${esc(p.name || p.model)}</option>`
+  ).join('');
+}
+
+function paidUsageText() {
+  const u = brain.getPaidUsage();
+  const limit = brain.getRouting().paidLimit;
+  const month = u.month ? u.month.replace('-', ' 年 ') + ' 月' : '本月';
+  return `${month}付费对话已记录 ${u.count} 次` + (limit ? ` / 上限 ${limit} 次` : '（未设次数上限）') + '。此计数用于控制调用频率，不等于实际扣费。';
+}
+
+function fallbackOptionsHtml() {
+  const active = brain.getActiveId();
+  const selected = brain.getFallbackId();
+  const list = brain.getProfiles().filter(p => p.id !== active && brain.profileReady(p));
+  return '<option value="">不启用备用模型</option>' + list.map(p =>
+    `<option value="${esc(p.id)}"${p.id === selected ? ' selected' : ''}>${esc(p.name || p.model)}${p.local ? '（本地）' : ''}</option>`
+  ).join('');
+}
+
+function refreshFallbackSelect() {
+  const sel = $('#mFallback');
+  if (!sel) return;
+  const value = brain.getFallbackId();
+  sel.innerHTML = fallbackOptionsHtml();
+  sel.value = value;
+}
+
 function modelListHtml() {
   const list = brain.getProfiles();
   if (!list.length) return '<p class="sheet-foot">还没配模型，她现在用本地规则回复。</p>';
   const active = brain.getActiveId();
+  const fallback = brain.getFallbackId();
+  const routing = brain.getRouting();
+  const small = routing.smallId;
+  const auto = routing.mode === 'auto';
   const badge = { image: '图片', video: '视频', file: '文件' };
   return '<ul class="model-list">' + list.map(p => `
     <li class="${p.id === active ? 'active' : ''}">
       <div class="m-info">
         <b>${esc(p.name || p.model)}</b>
         <span>${esc(p.model)}</span>
-        <em class="m-badges">${['image', 'video', 'file'].filter(k => p.caps && p.caps[k]).map(k => `<i>${badge[k]}</i>`).join('')}</em>
+        <em class="m-badges">${auto && p.id === small ? '<i>日常聊天</i>' : ''}${auto && !p.local && p.id === active ? '<i>复杂任务</i>' : ''}${p.local ? '<i>本地短聊</i>' : ''}${p.id === fallback ? '<i>故障备用</i>' : ''}${['image', 'video', 'file'].filter(k => !p.local && p.caps && p.caps[k]).map(k => `<i>${badge[k]}</i>`).join('')}</em>
       </div>
       <div class="m-ops">
         ${p.id === active ? '<span class="m-using">使用中</span>' : `<button data-use="${p.id}">使用</button>`}
@@ -5049,11 +5730,15 @@ function openModelForm(p) {
   $('#mBase').value = p ? (p.base || '') : '';
   $('#mKey').value = p ? (p.key || '') : '';
   $('#mModel').value = p ? (p.model || '') : '';
+  $('#mLocal').checked = !!(p && p.local);
+  $('#mKey').placeholder = p && p.local ? '本地服务通常留空' : 'sk-…';
   const caps = p ? (p.caps || {}) : { image: false, video: false, file: true };
   $('#mCapImage').checked = !!caps.image;
   $('#mCapVideo').checked = !!caps.video;
   $('#mCapFile').checked = !!caps.file;
   $('#mEmbed').value = p ? (p.embedModel || '') : '';
+  ['#mCapImage', '#mCapVideo', '#mCapFile'].forEach(s => { $(s).disabled = !!(p && p.local); });
+  $('#mEmbed').disabled = !!(p && p.local);
   $('#modelForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -5062,6 +5747,8 @@ function bindModelList() {
   $$('#modelList [data-use]').forEach(b => {
     b.onclick = () => {
       brain.setActiveId(b.dataset.use);
+      syncNativePersona();
+      refreshFallbackSelect();
       refresh();
       toast('换成 ' + activeModelName() + ' 了');
     };
@@ -5079,6 +5766,9 @@ function bindModelList() {
       if (!confirm(`删除模型配置「${p.name || p.model}」？`)) return;
       brain.delProfile(p.id);
       syncNativePersona();
+      refreshFallbackSelect();
+      $('#mSmallModel').innerHTML = smallModelOptionsHtml();
+      $('#mSmallModel').value = brain.getRouting().smallId;
       refresh();
       toast('已删除');
     };
@@ -5147,11 +5837,13 @@ function openMore() {
   };
   $('#gameWriteSwitch').onchange = e => {
     store.set('gameWrite', e.target.checked);
-    toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭');
+    // 立即把开关状态同步给安卓后台，后台语音/通知的人设提示词也会随之增减写游戏段落
+    syncNativePersona();
+    toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭，写游戏相关的提示词也已省掉');
   };
   $('#openSettings').onclick = openSettings;
   $('#openMedia').onclick = openMediaSheet;
-  $('#openCreations').onclick = () => creations.openCreationsSheet();
+  $('#openCreations').onclick = () => creations.openCreationsSheet(openSheet);
   $('#resetPos').onclick = () => {
     store.set('pos', { dx: 0, dy: 0 });
     petPos.dx = 0; petPos.dy = 0;
@@ -5161,25 +5853,6 @@ function openMore() {
   };
   $('#clearCache').onclick = () => { store.set('fired', {}); toast('已清空今天的提醒记录'); };
 }
-
-// 调试接口：浏览器控制台 / 自动化测试可查状态、手动切场景（真机排查用）
-window.__wwDebug = {
-  get scene() { return scene; },
-  get autoScene() { return autoScene; },
-  get avatarMode() { return avatarMode; },
-  setScene: (id, save = false) => setScene(id, save),
-  sceneForCode,
-  sceneForHour,
-  applyAutoScene: w => { const r = applyAutoScene(w); markSceneSafe(); return r; },
-  getWeather: () => wxApi.getWeather(),
-  renderPetWeather,
-  closeSheet,
-  openSheet,
-  openChat,
-  openOutfits,
-  getScenes: () => SCENES.map(s => s.id),
-  $,
-};
 
 boot().then(takePendingChat);
 

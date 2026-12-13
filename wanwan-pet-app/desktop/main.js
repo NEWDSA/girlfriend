@@ -1,10 +1,11 @@
-const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, screen, shell, clipboard, desktopCapturer, nativeImage, session } = require('electron');
+const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, ipcMain, screen, shell, clipboard, desktopCapturer, nativeImage, session, net } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
 const https = require('https');
 const http = require('http');
 const { exec } = require('child_process');
+const TelegramBot = require('./telegram');
 
 const PAGE = path.join(__dirname, '..', 'wanwan-pet', 'index.html');
 const ICON = path.join(__dirname, '..', 'wanwan-pet', 'assets', 'icon.png');
@@ -35,6 +36,7 @@ function saveRemindersFile() {
 }
 
 let mainWin = null, petWin = null, tray = null, quitting = false;
+let webWin = null, webView = null, webInitialUrl = '', webInitialTitle = '';
 let petOpacity = 1, petLocked = false;
 
 // 桌面模式是常驻状态：去主窗口配置时只把桌宠藏起来，回来时她还在桌面上
@@ -120,6 +122,187 @@ function showPet() {
   petWin.showInactive();
   pushState();
 }
+
+// ---------- Telegram 后台轮询（窗口隐藏/关闭到托盘时不停止） ----------
+function broadcastTelegram(snapshot) {
+  for (const w of [mainWin, petWin]) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send('ww-telegram-update', snapshot); } catch {}
+    }
+  }
+}
+
+function notifyTelegramReply(text) {
+  const mainUsable = mainWin && !mainWin.isDestroyed();
+  const inVisibleChat = mainUsable && mainWin.isVisible() && mainWin.isFocused() && telegram.chatOpen;
+  if (inVisibleChat || !Notification.isSupported()) return;
+  const notification = new Notification({ title: '晚晚', body: telegram.redact(text).slice(0, 500) });
+  notification.on('click', () => showMain());
+  notification.show();
+}
+
+const telegram = new TelegramBot({
+  app,
+  net,
+  session,
+  onUpdate: broadcastTelegram,
+  notifyReply: notifyTelegramReply,
+});
+
+ipcMain.handle('ww-telegram', async (event, op, args = {}) => {
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  if (!allowed) return { ok: false, error: 'denied' };
+  return await telegram.handle(String(op || 'snapshot'), args || {});
+});
+
+// ---------- 聊天链接：应用内浏览器（独立窗口 + 隔离的网页会话） ----------
+const BROWSER_CHROME_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:#fdf8f1;color:#5a3f32;font-family:"Microsoft YaHei",sans-serif;-webkit-user-select:none}
+.bar{height:52px;display:flex;align-items:center;gap:3px;padding:6px 142px 6px 10px;-webkit-app-region:drag;border-bottom:1px solid rgba(126,94,75,.13)}
+button{-webkit-app-region:no-drag;width:36px;height:36px;border:0;border-radius:10px;background:transparent;color:#7a5240;font-size:20px;line-height:1;cursor:pointer}
+button:hover{background:rgba(201,138,114,.13)}button:disabled{opacity:.32;cursor:default}
+#reload{font-size:17px}#external{font-size:16px}#close{font-size:23px}
+.meta{flex:1;min-width:0;padding:0 8px;display:flex;flex-direction:column;justify-content:center;gap:2px}
+#title{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#url{font-size:10.5px;color:#a58b7b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+</style></head><body><div class="bar">
+<button id="back" title="后退">‹</button><button id="forward" title="前进">›</button><button id="reload" title="刷新">↻</button>
+<div class="meta"><div id="title">网页</div><div id="url"></div></div>
+<button id="external" title="用系统浏览器打开">↗</button><button id="close" title="关闭">×</button>
+</div><script>
+const api=window.wanwanDesktop;
+const $=id=>document.getElementById(id);
+for (const id of ['back','forward','reload','external','close']) $(id).onclick=()=>api.browserNav(id);
+function render(s){if(!s)return;$('back').disabled=!s.canBack;$('forward').disabled=!s.canForward;$('title').textContent=s.title||s.url||'网页';$('url').textContent=s.url||'';document.title=s.title||'网页';}
+api.browserInit().then(render).catch(()=>{});api.onBrowserState(render);
+<\/script></body></html>`;
+
+function browserState() {
+  const wc = webView && !webView.webContents.isDestroyed() ? webView.webContents : null;
+  const url = wc ? wc.getURL() : webInitialUrl;
+  let title = wc ? wc.getTitle() : webInitialTitle;
+  if (!title) title = webInitialTitle || url;
+  return {
+    url, title,
+    canBack: !!wc && wc.navigationHistory.canGoBack(),
+    canForward: !!wc && wc.navigationHistory.canGoForward(),
+    loading: !!wc && wc.isLoading(),
+  };
+}
+
+function pushBrowserState() {
+  if (!webWin || webWin.isDestroyed()) return;
+  try { webWin.webContents.send('ww-browser-state', browserState()); } catch {}
+}
+
+function layoutBrowserView() {
+  if (!webWin || webWin.isDestroyed() || !webView) return;
+  const [w, h] = webWin.getContentSize();
+  webView.setBounds({ x: 0, y: 52, width: Math.max(1, w), height: Math.max(1, h - 52) });
+}
+
+function navigateBrowser(url) {
+  if (!webView || webView.webContents.isDestroyed()) return;
+  if (webView.webContents.getURL() !== url) webView.webContents.loadURL(url).catch(() => {});
+  else pushBrowserState();
+}
+
+function openWebPageWindow(url, title = '') {
+  if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'bad-url' };
+  webInitialUrl = url;
+  webInitialTitle = title || '';
+  if (webWin && !webWin.isDestroyed()) {
+    if (webWin.isMinimized()) webWin.restore();
+    webWin.show();
+    webWin.focus();
+    navigateBrowser(url);
+    return { ok: true };
+  }
+  webWin = new BrowserWindow({
+    width: 1040, height: 760, minWidth: 520, minHeight: 420,
+    title: title || '晚晚 · 网页', icon: ICON, autoHideMenuBar: true,
+    backgroundColor: '#fdf8f1', titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#fdf8f1', symbolColor: '#7a5a48', height: 44 },
+    webPreferences: { preload: PRELOAD, contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  webWin.loadURL('data:text/html;charset=UTF-8,' + encodeURIComponent(BROWSER_CHROME_HTML)).catch(() => {});
+  const webSession = session.fromPartition('persist:wanwan-web');
+  webSession.setPermissionRequestHandler((wc, permission, callback) => callback(false));
+  webSession.setPermissionCheckHandler(() => false);
+  webView = new WebContentsView({
+    webPreferences: {
+      session: webSession, contextIsolation: true, nodeIntegration: false, sandbox: true,
+      webviewTag: false, allowRunningInsecureContent: false,
+    },
+  });
+  webWin.contentView.addChildView(webView);
+  layoutBrowserView();
+  webWin.on('resize', layoutBrowserView);
+  webWin.on('maximize', layoutBrowserView);
+  webWin.on('unmaximize', layoutBrowserView);
+  const wc = webView.webContents;
+  wc.setWindowOpenHandler(({ url: target }) => {
+    if (/^https?:\/\//i.test(target)) navigateBrowser(target);
+    else if (/^(mailto|tel):/i.test(target)) shell.openExternal(target).catch(() => {});
+    return { action: 'deny' };
+  });
+  wc.on('will-navigate', (event, target) => {
+    if (/^https?:\/\//i.test(target) || /^about:/i.test(target)) return;
+    event.preventDefault();
+    if (/^(mailto|tel):/i.test(target)) shell.openExternal(target).catch(() => {});
+  });
+  wc.on('did-start-loading', pushBrowserState);
+  wc.on('did-stop-loading', pushBrowserState);
+  wc.on('did-navigate', pushBrowserState);
+  wc.on('did-navigate-in-page', pushBrowserState);
+  wc.on('page-title-updated', pushBrowserState);
+  wc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    if (input.key === 'F5') { wc.reload(); event.preventDefault(); }
+    else if (input.alt && input.key === 'Left' && wc.navigationHistory.canGoBack()) { wc.navigationHistory.goBack(); event.preventDefault(); }
+    else if (input.alt && input.key === 'Right' && wc.navigationHistory.canGoForward()) { wc.navigationHistory.goForward(); event.preventDefault(); }
+  });
+  webWin.on('close', () => {
+    // WebContentsView 不会总随外壳窗口一起销毁；关闭前显式释放，避免网页声音/后台任务残留。
+    try {
+      if (webView) {
+        const wc = webView.webContents;
+        if (wc && !wc.isDestroyed()) {
+          wc.stop();
+          wc.close({ waitForBeforeUnload: false });
+        }
+        if (!webWin.isDestroyed()) webWin.contentView.removeChildView(webView);
+      }
+    } catch {}
+  });
+  webWin.on('closed', () => {
+    webView = null;
+    webWin = null;
+  });
+  wc.loadURL(url).catch(() => {});
+  return { ok: true };
+}
+
+ipcMain.handle('ww-open-webpage', (event, url, title) => {
+  const w = BrowserWindow.fromWebContents(event.sender);
+  // 只有晚晚主界面/桌宠的预加载脚本可以打开网页，外部网页没有这个 IPC 通道。
+  if (w !== mainWin && w !== petWin) return { ok: false, error: 'denied' };
+  try { return openWebPageWindow(String(url || ''), String(title || '')); }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+});
+ipcMain.handle('ww-browser-init', event => {
+  if (!webWin || event.sender !== webWin.webContents) return null;
+  return browserState();
+});
+ipcMain.on('ww-browser-nav', (event, op) => {
+  if (!webWin || event.sender !== webWin.webContents || !webView) return;
+  const wc = webView.webContents;
+  if (op === 'back' && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+  else if (op === 'forward' && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+  else if (op === 'reload') wc.reload();
+  else if (op === 'external' && /^https?:\/\//i.test(wc.getURL())) shell.openExternal(wc.getURL()).catch(() => {});
+  else if (op === 'close') webWin.close();
+});
 
 function setDesktopMode(on) {
   desktopMode = !!on;
@@ -241,21 +424,83 @@ function parseJsonOut(s) {
   try { const v = JSON.parse((s || '').trim()); return Array.isArray(v) ? v : (v ? [v] : []); } catch { return []; }
 }
 
+// Google/YouTube 在部分网络下只有 Chromium 网络栈会跟随系统/VPN 代理；
+// Node 的 https 直连可能失败。只让这些域名走 net.request，其他下载保持原路径。
+function useChromiumNet(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return /(^|\.)(google\.com|googleusercontent\.com|ggpht\.com|gstatic\.com|youtube\.com|ytimg\.com)$/.test(host);
+  } catch { return false; }
+}
+function netFetchChromium(url, referrer = '') {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
+    try {
+      const req = net.request({ url, session: session.defaultSession, redirect: 'follow' });
+      req.setHeader('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36');
+      req.setHeader('Accept-Language', 'en-US,en;q=0.9,zh-CN;q=0.8');
+      if (referrer) req.setHeader('Referer', referrer);
+      timer = setTimeout(() => {
+        try { req.abort(); } catch {}
+        finish(reject, new Error('timeout'));
+      }, 25000);
+      req.on('response', res => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          return finish(reject, new Error('http-' + res.statusCode));
+        }
+        const chunks = [];
+        let len = 0;
+        res.on('data', c => {
+          len += c.length;
+          if (len > 8 * 1024 * 1024) {
+            try { req.abort(); } catch {}
+            finish(reject, new Error('too-large'));
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on('end', () => finish(resolve, {
+          contentType: String(res.headers['content-type'] || '').split(';')[0],
+          base64: Buffer.concat(chunks).toString('base64'),
+        }));
+        res.on('error', err => finish(reject, err));
+      });
+      req.on('error', err => finish(reject, err));
+      req.end();
+    } catch (err) { finish(reject, err); }
+  });
+}
+
 // 替渲染进程抓任意 URL（绕开 CORS），返回 base64 字节
-function netFetch(url, depth = 0) {
+function netFetch(url, depth = 0, referrer = '') {
+  if (app.isReady() && useChromiumNet(url)) return netFetchChromium(url, referrer);
   return new Promise((resolve, reject) => {
     if (depth > 5) return reject(new Error('too-many-redirects'));
     const mod = url.startsWith('https:') ? https : http;
+    let referer = '';
+    try {
+      if (referrer && /^https?:\/\//i.test(referrer)) referer = new URL(referrer).origin + '/';
+      else if (depth > 0) referer = new URL(url).origin + '/';
+    } catch {}
     const req = mod.get(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
         'Accept': '*/*', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        ...(referer ? { Referer: referer } : {}),
       },
       timeout: 20000,
     }, res => {
       if (res.statusCode >= 301 && res.statusCode <= 308 && res.headers.location) {
         res.resume();
-        return resolve(netFetch(new URL(res.headers.location, url).href, depth + 1));
+        return resolve(netFetch(new URL(res.headers.location, url).href, depth + 1, referrer));
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error('http-' + res.statusCode)); }
       const chunks = [];
@@ -351,7 +596,7 @@ ipcMain.handle('ww-sys', async (e, op, args = {}) => {
       case 'fetch': {
         const url = String(args.url || '').trim();
         if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'bad-url' };
-        try { return { ok: true, ...(await netFetch(url)) }; }
+        try { return { ok: true, ...(await netFetch(url, 0, String(args.referrer || ''))) }; }
         catch (err) { return { ok: false, error: String(err && err.message || err) }; }
       }
       case 'clipboard-read':
@@ -524,6 +769,7 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
     callback(permission === 'media' || permission === 'mediaKeySystem' || permission === 'notifications');
   });
+  telegram.init();
   loadState();
   loadReminders();
   if (process.env.WW_PET === '1') desktopMode = true;

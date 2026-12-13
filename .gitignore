@@ -8,6 +8,7 @@ node_modules/
 *.dmg
 *.AppImage
 release/
+release-*/
 build/
 dist/
 
@@ -24,6 +25,9 @@ toolchain/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Local AI work logs
+.workbuddy/
 
 # TRAE temp files
 .trae/

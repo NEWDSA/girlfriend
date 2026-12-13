@@ -7,6 +7,29 @@ const store = {
   set(k, v) { try { localStorage.setItem('wwp-' + k, JSON.stringify(v)); } catch {} },
 };
 
+// 搜索结果的下载线索：AI 只把原图 url 传回来时，仍能找到缩略图和来源页做防盗链兜底。
+const imageHints = new Map();
+const searchDiagnostics = {};
+export function getSearchDiagnostics() { return { ...searchDiagnostics }; }
+function asHttpUrl(v) {
+  let s = String(v || '').trim().replace(/&amp;/gi, '&');
+  if (s.startsWith('//')) s = 'https:' + s;
+  if (!/^https?:\/\//i.test(s)) return '';
+  try { return new URL(s).href; } catch { return ''; }
+}
+function rememberImage(r) {
+  const url = asHttpUrl(r.url);
+  if (!url) return null;
+  const thumb = asHttpUrl(r.thumb);
+  const page = asHttpUrl(r.page);
+  const item = { ...r, url, ...(thumb ? { thumb } : {}), ...(page ? { page } : {}) };
+  if (r.w) item.w = Number(r.w) || r.w;
+  if (r.h) item.h = Number(r.h) || r.h;
+  imageHints.set(url, { thumb, page, referrer: r.referrer || '' });
+  if (imageHints.size > 600) imageHints.delete(imageHints.keys().next().value);
+  return item;
+}
+
 // ---------- IndexedDB：新图二进制存这里，localStorage 只留元数据 ----------
 const DB = 'wwp-wardrobe';
 function assetDb() {
@@ -45,8 +68,8 @@ export async function delImg(key) {
 }
 
 // ---------- 下载与压缩 ----------
-async function fetchBlob(url, timeoutMs = 20000) {
-  return getBlob(url, timeoutMs);
+async function fetchBlob(url, timeoutMs = 20000, referrer = '') {
+  return getBlob(url, timeoutMs, referrer);
 }
 async function getJson(url, timeoutMs = 15000) {
   return JSON.parse(await (await fetchBlob(url, timeoutMs)).text());
@@ -59,12 +82,47 @@ function loadImgEl(src) {
     img.src = src;
   });
 }
-// 下载并压成 dataURL：png/webp 用 webp 保留透明通道，其余 jpeg
-export async function urlToDataURL(url, max = 768, q = 0.8) {
-  const blob = await fetchBlob(url);
-  const objUrl = URL.createObjectURL(blob);
+// 下载并压成 dataURL：png/webp 用 webp 保留透明通道，其余 jpeg。
+// options.thumb/page 可显式传入；AI 只传回原图 URL 时也会从本次搜索缓存里找兜底线索。
+export async function urlToDataURL(url, max = 768, q = 0.8, options = null) {
+  const original = asHttpUrl(url);
+  if (!original) throw new Error('bad-image-url');
+  const hint = imageHints.get(original) || {};
+  const candidates = [...new Set([
+    original,
+    asHttpUrl(options && options.thumb),
+    asHttpUrl(hint.thumb),
+  ].filter(Boolean))];
+  const sourceRef = hint.referrer || '';
+  const pageRef = asHttpUrl(options && options.page) || hint.page || '';
+  const explicitRef = asHttpUrl(options && options.referrer) || '';
+  let blob = null, img = null, objUrl = '', lastErr = null;
   try {
-    const img = await loadImgEl(objUrl);
+    for (const candidate of candidates) {
+      const refs = candidate === original
+        ? ['', explicitRef, pageRef, sourceRef]
+        : ['', sourceRef || pageRef];
+      for (const referrer of [...new Set(refs.filter(Boolean))]) {
+        try {
+          const got = await fetchBlob(candidate, 20000, referrer);
+          // 有些反爬页会返回 200 + HTML，不能把它当图片交给 canvas。
+          if (got.type && /^(text\/|application\/(json|html|xml))/i.test(got.type)) throw new Error('not-an-image');
+          const trialUrl = URL.createObjectURL(got);
+          try {
+            img = await loadImgEl(trialUrl);
+            blob = got;
+            objUrl = trialUrl;
+            break;
+          } catch (e) {
+            URL.revokeObjectURL(trialUrl);
+            throw e;
+          }
+        } catch (e) { lastErr = e; }
+        if (blob) break;
+      }
+      if (blob) break;
+    }
+    if (!blob || !img) throw lastErr || new Error('image-download-failed');
     const s = Math.min(1, max / Math.max(img.width, img.height));
     const cv = document.createElement('canvas');
     cv.width = Math.max(1, Math.round(img.width * s));
@@ -72,7 +130,7 @@ export async function urlToDataURL(url, max = 768, q = 0.8) {
     cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
     const hasAlpha = /png|webp/.test(blob.type);
     return cv.toDataURL(hasAlpha ? 'image/webp' : 'image/jpeg', q);
-  } finally { URL.revokeObjectURL(objUrl); }
+  } finally { if (objUrl) URL.revokeObjectURL(objUrl); }
 }
 // 聊天预览用的小缩略图（进 chatLog 持久化，体积可控）
 export async function thumbOf(dataURL, max = 320) {
@@ -177,13 +235,13 @@ export async function generateImage(kind, hint) {
   } finally { clearTimeout(t); }
 }
 
-// ---------- 网上搜图（多源并行：百度图片 / Wikimedia / Openverse / 大都会博物馆） ----------
+// ---------- 网上搜图（多源并行：百度图片 / 360图片 / Wikimedia / Openverse / 大都会博物馆） ----------
 const WEB_Q = {
   outfit: ['woman fashion dress', 'woman casual outfit', 'woman sweater street fashion', 'evening gown woman', 'traditional dress woman', 'woman summer outfit',
     'jk uniform pleated skirt', 'black stockings woman heels', 'red high heels woman', 'woman mini skirt street outfit'],
   scene: ['cozy bedroom interior', 'living room interior warm', 'cafe interior window', 'bookshelf study room', 'seaside window view room', 'minimalist room plants'],
 };
-// 常见中文描述 → 英文检索词（Commons/Openverse 是英文索引；中文原文会另发给 Bing）
+// 常见中文描述 → 英文检索词（Commons/Openverse/Met 是英文索引；中文原文会发给百度和 360）
 const CN2EN = {
   '红色': 'red', '蓝色': 'blue', '黑色': 'black', '白色': 'white', '粉色': 'pink', '绿色': 'green', '黄色': 'yellow', '紫色': 'purple', '米色': 'beige', '灰色': 'gray',
   '连衣裙': 'dress', '裙子': 'dress', '半身裙': 'skirt', '百褶裙': 'pleated skirt', '长裙': 'long dress', '短裙': 'short skirt',
@@ -233,22 +291,114 @@ async function srcCommons(q, limit = 30) {
   }
   return out;
 }
-// 百度图片 JSON 接口：中文关键词匹配最准，免 key。接口不允许跨域，走统一网络层（桌面/手机端）
-async function srcBaidu(q, limit = 25) {
+function decodeHtmlText(value) {
+  return String(value || '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&quot;/gi, '"').replace(/&apos;/gi, "'").replace(/&#39;/g, "'")
+    .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&');
+}
+function imageTitle(value, fallback, max = 40) {
+  return decodeHtmlText(value).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+// 百度图片 JSON 搜索：相当于按关键词搜索全网图片，免 key。接口不允许跨域，走统一网络层（桌面/手机端）
+async function srcBaidu(q, limit = 30) {
   const u = 'https://image.baidu.com/search/acjson?tn=resultjson_com&ipn=rj&word=' + encodeURIComponent(q) + '&pn=0&rn=30&ie=utf-8';
   let j;
-  try { j = JSON.parse((await getText(u, 15000)).replace(/\\'/g, "'")); } catch { throw new Error('baidu-fail'); }
+  try { j = JSON.parse((await getText(u, 15000, 'https://image.baidu.com/')).replace(/\\'/g, "'")); } catch { throw new Error('baidu-fail'); }
   const out = [];
   for (const d of j.data || []) {
-    const url = String((d && (d.replaceURL || d.middleURL || d.thumbURL)) || '').replace(/["\\]/g, '');
-    if (!/^https?:\/\//i.test(url)) continue;
-    out.push({
+    if (!d) continue;
+    // middleURL/thumbURL 是百度图片缓存，通常比 replaceURL 指向的源站原图更稳定。
+    const url = asHttpUrl(String(d.middleURL || d.thumbURL || d.replaceURL || '').replace(/["\\]/g, ''));
+    if (!url) continue;
+    const item = rememberImage({
       id: 'bd-' + hid(url),
-      name: String(d.fromPageTitle || d.noun || q).replace(/<[^>]*>/g, '').slice(0, 40),
-      url, w: d.width, h: d.height, source: 'baidu',
+      name: imageTitle(d.fromPageTitleEnc || d.fromPageTitle || d.noun, q),
+      url,
+      thumb: d.thumbURL || d.middleURL,
+      w: Number(d.width) || 0,
+      h: Number(d.height) || 0,
+      source: 'baidu',
+      referrer: 'https://image.baidu.com/',
     });
+    if (item) out.push(item);
     if (out.length >= limit) break;
   }
+  return out;
+}
+// 360 图片搜索（image.so.com）：另一个无需 API key 的全文图片搜索源，补充百度未收录的商品、场景与照片。
+async function src360(q, limit = 30) {
+  const u = 'https://image.so.com/j?q=' + encodeURIComponent(q) + '&src=srp&sn=0&pn=30';
+  let j;
+  try { j = JSON.parse(await getText(u, 15000, 'https://image.so.com/')); } catch { throw new Error('so-fail'); }
+  const out = [];
+  for (const d of j.list || []) {
+    if (!d) continue;
+    const url = asHttpUrl(d.img || d.thumb);
+    if (!url) continue;
+    const item = rememberImage({
+      id: 'so-' + (d.id || hid(url)),
+      name: imageTitle(d.title || d.litetitle, q),
+      url,
+      thumb: d.thumb || d._thumb,
+      page: d.link || d.dspurl,
+      w: Number(d.width) || 0,
+      h: Number(d.height) || 0,
+      source: 'so360',
+      referrer: 'https://image.so.com/',
+    });
+    if (item) out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+// Google 图片：免 Key 网页解析。部分地区/代理只返回启用 JS 的跳转壳或验证页，
+// 此时明确标记不可用并由百度/360 兜底，不把壳页面当成搜索结果。
+function cleanSearchUrl(value) {
+  let s = decodeHtmlText(value).replace(/\\u003d/gi, '=').replace(/\\u0026/gi, '&').replace(/\\\//g, '/').replace(/\\"/g, '"');
+  if (s.startsWith('/url?') || s.startsWith('/url?q=')) {
+    try { s = new URL(s, 'https://www.google.com').searchParams.get('q') || ''; } catch {}
+  }
+  return asHttpUrl(s);
+}
+async function srcGoogle(q, limit = 30) {
+  const u = 'https://www.google.com/search?tbm=isch&hl=en&gl=us&safe=active&q=' + encodeURIComponent(q);
+  const html = await getText(u, 12000, 'https://www.google.com/');
+  if (/unusual traffic|automated queries|please enable javascript|httpservice\/retry\/enablejs/i.test(html) && !/class="iusc"|"murl"/.test(html)) {
+    throw new Error('google-js-or-captcha');
+  }
+  const out = [];
+  const seen = new Set();
+  const add = (raw, title, thumb, page, w, h) => {
+    const url = cleanSearchUrl(raw);
+    if (!url || seen.has(url) || /google\.com\/(images|search|url)|gstatic\.com\/images|googleusercontent\.com\/(?:image|search)/i.test(url)) return;
+    if (/\.(?:svg|gif|ico)(?:[?#]|$)/i.test(url)) return;
+    seen.add(url);
+    const item = rememberImage({
+      id: 'gg-' + hid(url), name: imageTitle(title, q), url,
+      thumb: cleanSearchUrl(thumb) || url, page: cleanSearchUrl(page),
+      w: Number(w) || 0, h: Number(h) || 0, source: 'google', referrer: 'https://www.google.com/',
+    });
+    if (item) out.push(item);
+  };
+  // 经典图片页：<a class="iusc" m="{&quot;murl&quot;:...}">
+  for (const m of html.matchAll(/\bm="((?:&quot;|&#34;|")[^"]*?)"/g)) {
+    try {
+      const j = JSON.parse(decodeHtmlText(m[1]));
+      add(j.murl, j.t || q, j.turl, j.purl, j.mw, j.mh);
+    } catch {}
+    if (out.length >= limit) break;
+  }
+  // 新版/脚本内嵌结果：提取转义后的 ["https://...jpg",宽,高] 或普通图片直链。
+  if (out.length < limit) {
+    for (const m of html.matchAll(/(?:\\?"|=)(https?:[^"'<>]{20,1200}?\.(?:jpe?g|png|webp)(?:[?#][^"'<>]{0,500})?)/gi)) {
+      add(m[1], q, '', '', 0, 0);
+      if (out.length >= limit) break;
+    }
+  }
+  if (!out.length) throw new Error('google-no-parseable-images');
   return out;
 }
 // Openverse：聚合 Flickr 等开放版权图库，免 key 允许跨域（匿名有限流，失败就跳过）
@@ -270,20 +420,28 @@ async function srcMet(q, limit = 6) {
   }));
 }
 
-// 多源并行搜图。关键词绝不静默丢弃：翻译表没命中时，中文原文照样发给百度图片和 Commons。
+// 多源并行搜图。关键词绝不静默丢弃：翻译表没命中时，中文原文照样发给中文搜索引擎和 Commons。
 export async function searchImages(query, kind = 'any') {
   const q = String(query || '').trim();
   if (!q) throw new Error('empty-query');
   const en = enQuery(q);
   const boost = kind === 'outfit' ? ' woman' : kind === 'scene' ? ' interior' : '';
   const enQ = en ? en + (/\b(woman|interior)\b/.test(en) ? '' : boost) : '';
-  const jobs = [];
-  if (isElectron || isPhoneApp) jobs.push(srcBaidu(q).catch(() => []));
-  jobs.push(srcCommons(en || q).catch(() => []));
-  if (en && en !== q) jobs.push(srcCommons(q).catch(() => []));
-  jobs.push(srcOpenverse(en || q).catch(() => []));
-  if (en) jobs.push(srcMet(en).catch(() => []));
-  const lists = await Promise.all(jobs);
+  const webNative = isElectron || isPhoneApp;
+  const [google, baidu, so360, commons, commonsZh, openverse, met] = await Promise.all([
+    srcGoogle(q).then(list => { searchDiagnostics.google = { ok: true, count: list.length }; return list; })
+      .catch(e => { searchDiagnostics.google = { ok: false, error: String(e && e.message || e) }; return []; }),
+    webNative ? srcBaidu(q).then(list => { searchDiagnostics.baidu = { ok: true, count: list.length }; return list; })
+      .catch(e => { searchDiagnostics.baidu = { ok: false, error: String(e && e.message || e) }; return []; }) : Promise.resolve([]),
+    webNative ? src360(q).then(list => { searchDiagnostics.so360 = { ok: true, count: list.length }; return list; })
+      .catch(e => { searchDiagnostics.so360 = { ok: false, error: String(e && e.message || e) }; return []; }) : Promise.resolve([]),
+    srcCommons(enQ || q).catch(() => []),
+    en && en !== q ? srcCommons(q).catch(() => []) : Promise.resolve([]),
+    srcOpenverse(enQ || q).catch(() => []),
+    en ? srcMet(en).catch(() => []) : Promise.resolve([]),
+  ]);
+  // 中文搜图结果相关性通常更高；百度/360/Google 交替合并，别让某一家前几条占满候选。
+  const lists = [interleaveImages(baidu, so360, google), commons, commonsZh, openverse, met];
   const seen = new Set();
   const out = [];
   for (const arr of lists) for (const r of arr) {
@@ -292,7 +450,223 @@ export async function searchImages(query, kind = 'any') {
     out.push(r);
   }
   if (!out.length) throw new Error('web-no-result');
+  if (kind === 'outfit' || kind === 'scene') {
+    const shapeScore = r => {
+      if (!r.w || !r.h) return 0;
+      return kind === 'outfit' ? (r.h > r.w ? 1 : -1) : (r.w > r.h ? 1 : -1);
+    };
+    // 稳定排序：符合竖图/横图的优先；尺寸未知与不合适的仍保留，下载阶段再试。
+    return out.map((r, i) => ({ r, i })).sort((a, b) => shapeScore(b.r) - shapeScore(a.r) || a.i - b.i).map(x => x.r);
+  }
   return out;
+}
+
+function interleaveImages(...lists) {
+  const out = [];
+  const n = Math.max(0, ...lists.map(a => a.length));
+  for (let i = 0; i < n; i++) for (const list of lists) if (list[i]) out.push(list[i]);
+  return out;
+}
+
+// ---------- 视频搜索：返回观看页，不把网页地址当成 mp4 直链 ----------
+function ytText(v) {
+  if (!v) return '';
+  if (typeof v === 'string') return v;
+  if (v.simpleText) return String(v.simpleText);
+  if (Array.isArray(v.runs)) return v.runs.map(r => r && r.text || '').join('');
+  if (v.accessibility && v.accessibility.accessibilityData) return String(v.accessibility.accessibilityData.label || '');
+  return '';
+}
+function findYtVideoRenderers(root, out = [], seen = new Set(), depth = 0) {
+  if (!root || typeof root !== 'object' || depth > 18 || out.length >= 60) return out;
+  if (Array.isArray(root)) {
+    for (const v of root) findYtVideoRenderers(v, out, seen, depth + 1);
+    return out;
+  }
+  const vr = root.videoRenderer;
+  if (vr && vr.videoId && !seen.has(vr.videoId)) {
+    seen.add(vr.videoId);
+    out.push(vr);
+  }
+  for (const [k, v] of Object.entries(root)) {
+    if (k === 'videoRenderer') continue;
+    if (v && typeof v === 'object') findYtVideoRenderers(v, out, seen, depth + 1);
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+function biliDuration(v) {
+  const raw = v.duration;
+  if (typeof raw === 'string' && raw.includes(':')) return raw;
+  const sec = Number(raw) || 0;
+  if (!sec) return '';
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0');
+}
+function biliResults(rows, q, limit) {
+  const results = [];
+  for (const v of rows || []) {
+    if (!v || !v.bvid) continue;
+    const title = imageTitle(v.title, q, 120);
+    if (!title) continue;
+    const play = Number(v.play != null ? v.play : v.stat && (v.stat.view || v.stat.vv)) || 0;
+    const author = v.author || v.uname || (v.owner && v.owner.name);
+    results.push({
+      id: 'bili-' + v.bvid,
+      title,
+      name: title,
+      url: 'https://www.bilibili.com/video/' + v.bvid,
+      page: 'https://www.bilibili.com/video/' + v.bvid,
+      source: 'bilibili',
+      channel: imageTitle(author, '', 80),
+      duration: biliDuration(v),
+      views: play > 0 ? String(play) : '',
+      ...(asHttpUrl(v.pic) ? { thumb: asHttpUrl(v.pic) } : {}),
+      type: 'webpage-video',
+      note: '这是 B 站观看页，不是 mp4 直链；只能用 send_link 分享，不能传给 send_image_url/find_new_outfit/find_new_scene。',
+    });
+    if (results.length >= limit) break;
+  }
+  return results;
+}
+async function srcBilibiliVideos(q, limit = 12) {
+  // 桌面/部分网络可用 JSON 接口；手机原生网络可能 412，失败后改走正常移动搜索页。
+  try {
+    const u = 'https://api.bilibili.com/x/web-interface/search/type?search_type=video&page=1&keyword=' + encodeURIComponent(q);
+    const j = JSON.parse(await getText(u, 8000, 'https://search.bilibili.com/'));
+    if (j && j.code === 0 && j.data && Array.isArray(j.data.result)) {
+      const results = biliResults(j.data.result, q, limit);
+      if (results.length) return results;
+    }
+  } catch {}
+  const html = await getText('https://m.bilibili.com/search?keyword=' + encodeURIComponent(q), 12000, 'https://m.bilibili.com/');
+  const marker = html.match(/window\.__INITIAL_STATE__\s*=\s*\{/);
+  if (!marker || marker.index == null) throw new Error('bilibili-no-initial-state');
+  let text = '', depth = 0, inStr = false, quote = '', escaped = false;
+  for (let i = marker.index + marker[0].length - 1; i < html.length; i++) {
+    const ch = html[i];
+    if (inStr) {
+      text += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) inStr = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = true; quote = ch; text += ch; continue; }
+    if (ch === '{') depth++;
+    if (depth > 0) text += ch;
+    if (ch === '}') { depth--; if (depth === 0) break; }
+  }
+  const state = JSON.parse(text);
+  const rows = [];
+  const seenBvid = new Set();
+  (function collect(node, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 12 || rows.length >= limit) return;
+    if (Array.isArray(node)) {
+      for (const v of node) collect(v, depth + 1);
+      return;
+    }
+    if (node.bvid && node.title && !seenBvid.has(node.bvid)) {
+      seenBvid.add(node.bvid);
+      rows.push(node);
+    }
+    for (const v of Object.values(node)) {
+      if (v && typeof v === 'object') collect(v, depth + 1);
+    }
+  })(state && state.search);
+  const results = biliResults(rows, q, limit);
+  if (!results.length) throw new Error('bilibili-no-video-results');
+  return results;
+}
+
+async function srcYoutubeVideos(q, limit = 12) {
+  const u = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q) + '&hl=en&gl=US';
+  const html = await getText(u, 12000, 'https://www.youtube.com/');
+  try {
+    let data = null;
+    // 新版：<script id="yt-initial-data" type="application/json">{...}</script>
+    const dataEl = html.match(/<script[^>]+id=["']yt-initial-data["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (dataEl && dataEl[1].trim()) data = JSON.parse(dataEl[1].trim());
+    if (!data) {
+      // 旧版：ytInitialData = {...}; 按字符串/括号深度截取，避免标题里的 }; 提前截断。
+      const marker = html.match(/ytInitialData\s*=\s*\{/);
+      if (!marker || marker.index == null) throw new Error('youtube-no-initial-data');
+      let jsonText = '';
+      let depth = 0, inStr = false, quote = '', escaped = false;
+      for (let i = marker.index + marker[0].length - 1; i < html.length; i++) {
+        const ch = html[i];
+        if (inStr) {
+          jsonText += ch;
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === quote) inStr = false;
+          continue;
+        }
+        if (ch === '"' || ch === "'") { inStr = true; quote = ch; jsonText += ch; continue; }
+        if (ch === '{') depth++;
+        if (depth > 0) jsonText += ch;
+        if (ch === '}') {
+          depth--;
+          if (depth === 0) break;
+        }
+      }
+      data = JSON.parse(jsonText.replace(/^'|'$/g, '"'));
+    }
+    const rows = findYtVideoRenderers(data);
+    const results = [];
+    for (const v of rows) {
+      const id = String(v.videoId);
+      const title = imageTitle(ytText(v.title) || ytText(v.headline), q, 120);
+      if (!title) continue;
+      const channel = ytText(v.ownerText || v.longBylineText || v.shortBylineText);
+      const duration = ytText(v.lengthText);
+      const views = ytText(v.viewCountText);
+      const thumb = v.thumbnail && Array.isArray(v.thumbnail.thumbnails) && v.thumbnail.thumbnails.length
+        ? asHttpUrl(v.thumbnail.thumbnails[v.thumbnail.thumbnails.length - 1].url) : '';
+      results.push({
+        id: 'yt-' + id,
+        title,
+        name: title,
+        url: 'https://www.youtube.com/watch?v=' + id,
+        page: 'https://www.youtube.com/watch?v=' + id,
+        source: 'youtube',
+        channel: imageTitle(channel, '', 80),
+        duration,
+        views,
+        ...(thumb ? { thumb } : {}),
+        type: 'webpage-video',
+        note: '这是 YouTube 观看页，不是 mp4 直链；只能用 send_link 分享，不能传给 send_image_url/find_new_outfit/find_new_scene。',
+      });
+      if (results.length >= limit) break;
+    }
+    if (!results.length) throw new Error('youtube-no-video-results');
+    return results;
+  } catch (e) {
+    if (String(e && e.message).startsWith('youtube-')) throw e;
+    throw new Error('youtube-parse-failed');
+  }
+}
+
+export async function searchVideos(query, limit = 12) {
+  const q = String(query || '').trim();
+  if (!q) throw new Error('empty-query');
+  const jobs = [
+    ['bilibili', srcBilibiliVideos(q, limit)],
+    ['youtube', srcYoutubeVideos(q, limit)],
+  ];
+  const lists = await Promise.all(jobs.map(async ([source, job]) => {
+    try {
+      const list = await job;
+      searchDiagnostics[source] = { ok: true, count: list.length };
+      return list;
+    } catch (e) {
+      searchDiagnostics[source] = { ok: false, error: String(e && e.message || e) };
+      return [];
+    }
+  }));
+  const out = interleaveImages(...lists);
+  if (!out.length) throw new Error('video-no-result');
+  return out.slice(0, limit);
 }
 
 // 换装流程用：返回候选 [{id,name,url}]。衣服偏竖图、场景偏横图，尺寸已知的先过滤，全被滤掉就不挑形状。

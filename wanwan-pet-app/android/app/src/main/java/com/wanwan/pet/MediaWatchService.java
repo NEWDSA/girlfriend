@@ -265,7 +265,16 @@ public class MediaWatchService extends NotificationListenerService {
                     Log.w(TAG, "fireBackgroundMediaChat: no AI config, skip");
                     return;
                 }
-                String reply = callLlm(cfg[0], cfg[1], cfg[2], trigger, media);
+                boolean firstLocal = cfg.length > 3 && Boolean.parseBoolean(cfg[3]);
+                LlmResult first = callLlm(cfg[0], cfg[1], cfg[2], firstLocal, trigger, media);
+                String reply = first.text;
+                if ((reply == null || reply.isEmpty()) && (first.retriable || first.budgetBlocked)) {
+                    String[] fb = WanwanNative.fallbackAiConfig(MediaWatchService.this);
+                    if (fb != null) {
+                        boolean fbLocal = fb.length > 3 && Boolean.parseBoolean(fb[3]);
+                        reply = callLlm(fb[0], fb[1], fb[2], fbLocal, trigger, media).text;
+                    }
+                }
                 if (reply == null || reply.isEmpty()) return;
                 lastLlmNotifyAt = System.currentTimeMillis();
                 Notifier.show(MediaWatchService.this, "晚晚", reply);
@@ -275,8 +284,15 @@ public class MediaWatchService extends NotificationListenerService {
         }, "MediaWatch-LLM").start();
     }
 
+    private static final class LlmResult {
+        String text;
+        boolean retriable;
+        boolean budgetBlocked;
+    }
+
     /** 原生层 /chat/completions 调用（minimal：model + messages + temperature + max_tokens） */
-    private String callLlm(String base, String model, String key, String trigger, JSONObject media) {
+    private LlmResult callLlm(String base, String model, String key, boolean local, String trigger, JSONObject media) {
+        LlmResult out = new LlmResult();
         try {
             String title = media.optString("title", "");
             String artist = media.optString("artist", "");
@@ -284,8 +300,11 @@ public class MediaWatchService extends NotificationListenerService {
             String kind = media.optString("kind", "music");
             boolean isVideo = "video".equals(kind);
 
-            // 与聊天页共用完整人设、当天生活和记忆；追加通知场景的短句与能力边界
-            String sys = PersonaPrompt.forNotification(MediaWatchService.this);
+            // 云端沿用完整人设；本地小模型只保留身份与通知场景，避免长上下文拖慢生成。
+            String sys = local
+                ? "你是林晚（晚晚），正在陪男朋友听歌或看视频。只自然地说一句不超过60字的中文口语，"
+                    + "不要列表、markdown、表情或解释，不要假装执行操作。"
+                : PersonaPrompt.forNotification(MediaWatchService.this);
 
             // 精简的 user prompt：带媒体上下文 + 事件类型
             StringBuilder user = new StringBuilder();
@@ -311,20 +330,26 @@ public class MediaWatchService extends NotificationListenerService {
             msgs.put(new JSONObject().put("role", "system").put("content", sys));
             msgs.put(new JSONObject().put("role", "user").put("content", user.toString()));
 
+            if (!local && !WanwanNative.consumePaidRequest(this)) {
+                Log.w(TAG, "paid request budget reached, skip cloud LLM");
+                out.budgetBlocked = true;
+                return out;
+            }
             JSONObject body = new JSONObject();
             body.put("model", model);
             body.put("messages", msgs);
             body.put("temperature", 1.0);
-            body.put("max_tokens", 80);
+            body.put("max_tokens", local ? 140 : 80);
+            if (local) body.put("chat_template_kwargs", new JSONObject().put("enable_thinking", false));
 
             URL url = new URL(base + "/chat/completions");
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(15000);
+            conn.setConnectTimeout(local ? 15000 : 8000);
+            conn.setReadTimeout(local ? 60000 : 15000);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            conn.setRequestProperty("Authorization", "Bearer " + key);
+            if (key != null && !key.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + key);
 
             try (OutputStream os = conn.getOutputStream()) {
                 byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
@@ -334,7 +359,8 @@ public class MediaWatchService extends NotificationListenerService {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 Log.w(TAG, "LLM HTTP " + code);
-                return null;
+                out.retriable = code == 408 || code == 429 || code >= 500;
+                return out;
             }
 
             StringBuilder sb = new StringBuilder();
@@ -354,10 +380,12 @@ public class MediaWatchService extends NotificationListenerService {
             // 清理可能的引号/markdown 包裹
             text = text.replaceAll("^[\"「『]", "").replaceAll("[\"」』\\n\\r]+$", "").trim();
             if (text.length() > 80) text = text.substring(0, 80) + "…";
-            return text.isEmpty() ? null : text;
+            out.text = text.isEmpty() ? null : text;
+            return out;
         } catch (Exception e) {
             Log.w(TAG, "callLlm failed", e);
-            return null;
+            out.retriable = true; // 连接失败/超时允许尝试备用
+            return out;
         }
     }
 

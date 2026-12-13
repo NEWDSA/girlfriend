@@ -1,4 +1,4 @@
-import { getTools, execTool, systemPromptBlock } from './system.js';
+import { getTools, execTool, systemPromptBlock, gameWriteEnabled } from './system.js';
 import * as kb from './kb.js';
 import * as life from './life.js';
 import persona from '../persona.json';
@@ -33,6 +33,10 @@ export function getProfiles() {
 
 export function upsertProfile(p) {
   const list = getProfiles();
+  if (p.local) {
+    // 本地备用只做纯文字短聊；附件、知识库向量和工具都不交给它。
+    p = { ...p, caps: { image: false, video: false, file: false }, embedModel: '' };
+  }
   if (!p.id) { p.id = uid(); list.push(p); }
   else {
     const i = list.findIndex(x => x.id === p.id);
@@ -47,13 +51,285 @@ export function delProfile(id) {
   const list = getProfiles().filter(p => p.id !== id);
   store.set('profiles', list);
   if (store.get('activeProfile', '') === id) store.set('activeProfile', list[0] ? list[0].id : '');
+  if (store.get('fallbackProfile', '') === id || store.get('fallbackProfile', '') === getActiveId()) setFallbackId('');
+  if (getRouting().smallId === id) setRouting({ smallId: '' });
 }
 
 export const getActiveId = () => store.get('activeProfile', '');
-export const setActiveId = id => store.set('activeProfile', id);
-export const getApi = () => getProfiles().find(p => p.id === getActiveId())
-  || { base: '', key: '', model: '', caps: { image: false, video: false, file: false }, embedModel: '' };
-export const apiReady = () => { const c = getApi(); return !!(c.base && c.key && c.model); };
+export const setActiveId = id => {
+  store.set('activeProfile', id);
+  if (store.get('fallbackProfile', '') === id) setFallbackId('');
+};
+const EMPTY_API = { base: '', key: '', model: '', local: false, caps: { image: false, video: false, file: false }, embedModel: '' };
+export const getApi = () => getProfiles().find(p => p.id === getActiveId()) || EMPTY_API;
+// 本机 llama-server / MNN 等服务通常不校验 Key，不能再强制要求 sk-…
+export const profileReady = c => !!(c && c.base && c.model && (c.key || c.local));
+export const apiReady = () => profileReady(getApi());
+export const anyModelReady = () => profileReady(getApi()) || !!getSmallApi();
+
+/** 故障备用模型；只在主模型首轮请求失败时启用，不随每轮对话切换。 */
+export const getFallbackId = () => store.get('fallbackProfile', '');
+export function getFallbackApi() {
+  const id = getFallbackId();
+  // 主动选择本地模型时，它就是最终通道，不再继续链式转移。
+  if (!id || id === getActiveId() || isLocalProfile(getApi())) return null;
+  const p = getProfiles().find(x => x.id === id);
+  return profileReady(p) ? p : null;
+}
+export function setFallbackId(id) { store.set('fallbackProfile', id || ''); }
+
+export function isLocalProfile(cfg) { return !!(cfg && cfg.local); }
+export const LOCAL_MAX_HISTORY = 6;
+export const LOCAL_TIMEOUT_MS = 90000;
+export const LOCAL_MAX_TOKENS = 220;
+
+// ---------- 自动分工与付费请求预算 ----------
+// activeProfile 始终代表“复杂任务/云端大模型”；smallId 是日常短聊用的本地小模型。
+export function getRouting() {
+  const r = store.get('routing', null);
+  let smallId = r && r.smallId ? String(r.smallId) : '';
+  // 兼容上一版：如果“故障备用”本来就是本地模型，首次打开自动沿用为日常小模型。
+  if (!r || r.mode == null) {
+    const fb = store.get('fallbackProfile', '');
+    const p = getProfiles().find(x => x.id === fb);
+    if (!smallId && p && p.local) smallId = fb;
+  }
+  return {
+    mode: r && r.mode === 'auto' ? 'auto' : 'manual',
+    smallId,
+    paidLimit: Math.max(0, parseInt(r && r.paidLimit, 10) || 0),
+  };
+}
+
+export function setRouting(patch) {
+  const next = { ...getRouting(), ...(patch || {}) };
+  next.mode = next.mode === 'auto' ? 'auto' : 'manual';
+  next.smallId = String(next.smallId || '');
+  next.paidLimit = Math.max(0, parseInt(next.paidLimit, 10) || 0);
+  store.set('routing', next);
+  return next;
+}
+
+export function getSmallApi() {
+  const p = getProfiles().find(x => x.id === getRouting().smallId);
+  return profileReady(p) && isLocalProfile(p) ? p : null;
+}
+
+export function autoRoutingActive() {
+  return getRouting().mode === 'auto' && !!getSmallApi();
+}
+
+/** 附件/向量能力看复杂任务使用的大模型；手动选择本地时仍严格禁用。 */
+export function capabilitiesApi() {
+  return autoRoutingActive() ? (getBigApi() || getApi()) : getApi();
+}
+
+function monthKey(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function localPaidUsage() {
+  const u = store.get('paidUsage', null);
+  const month = monthKey();
+  if (!u || u.month !== month) return { month, count: 0 };
+  return { month, count: Math.max(0, Number(u.count) || 0) };
+}
+
+export function getPaidUsage() {
+  try {
+    const nb = globalThis.WanwanNative;
+    if (nb && nb.getAiUsageJson) {
+      const raw = nb.getAiUsageJson();
+      const u = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (u && typeof u.count === 'number') return { month: u.month || monthKey(), count: u.count, limit: u.limit || 0 };
+    }
+  } catch {}
+  return { ...localPaidUsage(), limit: getRouting().paidLimit };
+}
+
+export function paidRequestAllowed() {
+  const limit = getRouting().paidLimit;
+  if (!limit) return true; // 0 = 不设上限；费用仍由用户的云厂商账单控制。
+  return getPaidUsage().count < limit;
+}
+
+function paidBudgetError() {
+  const e = new Error('本月付费对话请求已达上限');
+  e.code = 'paid-budget';
+  return e;
+}
+
+export function consumePaidRequest(cfg) {
+  if (isLocalProfile(cfg)) return;
+  if (!paidRequestAllowed()) throw paidBudgetError();
+  try {
+    const nb = globalThis.WanwanNative;
+    if (nb && nb.consumeAiRequest) {
+      const r = nb.consumeAiRequest(false);
+      if (r === false || r === 'false') throw paidBudgetError();
+      return;
+    }
+  } catch (e) {
+    if (e && e.code === 'paid-budget') throw e;
+  }
+  const u = localPaidUsage();
+  u.count += 1;
+  store.set('paidUsage', u);
+}
+
+const TOOL_INTENT_RE = /(?:搜(?:一下|索)|谷歌|google|youtube|B站|bilibili|查(?:一下|查)?(?:资料|最新|新闻|天气|股价|路线|地址)|网页|链接|位置|地图|导航|打车|闹钟|提醒我|定时|倒计时|打开|关闭|调(?:大|小|亮|暗|音量|亮度)|音量|亮度|手电筒|安装|卸载|发送|发给|打(?:电话|给)|自拍|语音|文件|附件|换装|换衣服|场景|知识库|备忘录|日程|订单|外卖|淘宝|购物)/i;
+const COMPLEX_RE = /(?:分析|总结|规划|比较|论证|推导|代码|程序|脚本|bug|报错|排错|开发|论文|报告|简历|合同|翻译|数学|方程|计算|攻略|教程|方案|写(?:一个|一篇|一首|一段|一封|游戏|小游戏|代码|程序|邮件|故事|小说|诗|歌词|清单|计划))/i;
+
+/** 只按任务能力/复杂度分流，不按内容是否会被审核分流。 */
+export function needsBigModel({ text = '', atts = [], reason = '', withTools = false } = {}) {
+  if (atts.length || withTools || reason === 'kbCheck') return true;
+  const s = String(text || '');
+  if (/用(?:大模型|付费模型|高级模型)|复杂问题|认真分析/.test(s)) return true;
+  if (TOOL_INTENT_RE.test(s)) return true;
+  if (s.length >= 160 || /```/.test(s)) return true;
+  const explicitTask = /帮我|给我|请|麻烦|分析|总结|规划|论证|推导|排错|翻译|计算|写(?:一个|一篇|一首|一段|一封|游戏|小游戏|代码|程序|邮件|故事|小说|诗|歌词|清单|计划)/.test(s);
+  if (COMPLEX_RE.test(s) && (s.length >= 40 || explicitTask)) return true;
+  return false;
+}
+
+export function getBigApi() {
+  const p = getApi();
+  if (!isLocalProfile(p) && profileReady(p)) return p;
+  // 即使你在聊天列表临时选了本地档案，自动模式仍能找到另一个云端大模型。
+  const cloud = getProfiles().find(x => !isLocalProfile(x) && profileReady(x));
+  return cloud || null;
+}
+
+function initialChatApi(complex) {
+  const small = getSmallApi();
+  const big = getBigApi();
+  if (getRouting().mode === 'auto' && small) {
+    if (!complex) return small;
+    if (big) return paidRequestAllowed() ? big : null;
+    return null;
+  }
+  const selected = getApi();
+  return profileReady(selected) ? selected : small;
+}
+
+function callConn(p) {
+  return p ? { base: p.base.replace(/\/+$/, ''), key: p.key || '', model: p.model, local: !!p.local } : null;
+}
+
+export const budgetBlockedNotice = '本月付费对话请求已到上限，这次没有调用大模型。可在设置 → AI 模型里调整上限。';
+
+function authHeaders(cfg) {
+  const h = { 'Content-Type': 'application/json' };
+  if (cfg.key) h.Authorization = 'Bearer ' + cfg.key;
+  return h;
+}
+
+/** 本地小模型只保留最近几轮，避免长人设/记忆/知识库挤爆上下文；云端请求保持原样。 */
+function prepareMessages(messages, cfg) {
+  if (!isLocalProfile(cfg) || !Array.isArray(messages)) return messages;
+  const system = messages.filter(m => m && m.role === 'system')
+    .map(m => typeof m.content === 'string' ? m.content : '').join('\n\n');
+  // 完整生活/记忆块对 2B 模型太长，只保留身份、当前时间和最核心的关系/说话规则。
+  let shortSystem = system.split('\n').filter(line =>
+    /^你是林晚|^现在时间：|^【通话规则|^- 每次回复|^- 你现在是|^- 他说话可能|^- 主动聊|^- 关系亲密|^【后台/.test(line)
+  ).join('\n');
+  if (!shortSystem) shortSystem = '你是林晚（晚晚），是他的女朋友。用温柔、自然、简短的中文口语回复，每次一到两句。';
+  shortSystem += '\n只输出回复本身，不要解释，不要编造已经执行了操作。';
+  const textOf = m => {
+    if (m.localContent) return m.localContent;
+    if (typeof m.content === 'string') return m.content;
+    if (Array.isArray(m.content)) {
+      // 主模型支持图片时，content 可能是多段数组；备用本地模型只取文字并省略图片。
+      return m.content.map(p => p && p.type === 'text' ? p.text : (p && p.type === 'image_url' ? '[图片未发送给本地模型]' : ''))
+        .filter(Boolean).join('\n');
+    }
+    return '';
+  };
+  const rest = messages.filter(m => m && m.role !== 'system' && (m.role === 'user' || m.role === 'assistant'));
+  const recent = rest.slice(-LOCAL_MAX_HISTORY).map(m => ({ role: m.role, content: textOf(m) }))
+    .filter(m => m.content);
+  return [{ role: 'system', content: shortSystem }, ...recent];
+}
+
+function localRequestBody(cfg, body) {
+  if (!isLocalProfile(cfg)) return body;
+  const b = { ...body };
+  delete b.tools;
+  delete b.tool_choice;
+  delete b.presence_penalty;
+  delete b.frequency_penalty;
+  b.max_tokens = Math.min(Number(body.max_tokens) || LOCAL_MAX_TOKENS, LOCAL_MAX_TOKENS);
+  b.messages = prepareMessages(body.messages, cfg);
+  // 兼容 llama.cpp / PocketPal / MNN 的关闭思考开关；不支持的服务通常会忽略额外字段。
+  b.chat_template_kwargs = { enable_thinking: false };
+  return b;
+}
+
+/** 只有连接失败、超时、429、408 和 5xx 才允许换备用；400/404 多为参数或模型名问题，应走原有降档。 */
+function canFailover(error) {
+  if (!error) return false;
+  if (error.name === 'AbortError') return true;
+  const status = Number(error.status || 0);
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function postChat(cfg, body, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(cfg.base.replace(/\/+$/, '') + '/chat/completions', {
+      method: 'POST', headers: authHeaders(cfg),
+      // localContent 只是主备切换用的内部精简副本，不能作为未知字段发给云端。
+      body: JSON.stringify(localRequestBody(cfg, body), (k, v) => k === 'localContent' ? undefined : v), signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const e = new Error('HTTP ' + res.status);
+      e.status = res.status;
+      throw e;
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 自动模式下原生后台的主通道也是小模型；手动模式严格使用当前档案。 */
+export function getNativePrimaryApi() {
+  return getRouting().mode === 'auto' ? (getSmallApi() || getBigApi()) : getApi();
+}
+
+/** 原生后台需要的主备配置（JSON 字符串），无 Key 的本地档案也允许同步。 */
+export function getNativeAiConfig() {
+  const routing = getRouting();
+  const big = getBigApi();
+  const small = getSmallApi();
+  const primary = getNativePrimaryApi();
+  if (!profileReady(primary)) return null;
+  const fallback = routing.mode === 'auto'
+    ? (isLocalProfile(primary) ? (paidRequestAllowed() ? big : null) : small)
+    : (isLocalProfile(getApi()) ? null : getFallbackApi());
+  return JSON.stringify({
+    primary, fallback,
+    routing: routing.mode,
+    small: callConn(small),
+    big: callConn(big),
+    paidLimit: routing.paidLimit,
+  });
+}
+
+/** 通话/后台语音：自动模式优先小模型，失败后在预算内升级大模型。 */
+export function getCallFallbackConfig() {
+  const routing = getRouting();
+  if (routing.mode === 'auto') {
+    const small = getSmallApi();
+    const big = getBigApi();
+    if (small && paidRequestAllowed()) return callConn(big);
+    if (big) return callConn(small);
+    return null;
+  }
+  if (isLocalProfile(getApi())) return null;
+  return callConn(getFallbackApi());
+}
 
 export const getMem = () => store.get('mem', []);
 export function addMem(t) {
@@ -70,6 +346,10 @@ export const delMem = at => store.set('mem', getMem().filter(m => m.at !== at));
 export const clearMem = () => store.set('mem', []);
 
 const PERSONA = persona.core.join('\n');
+// 写游戏爱好单独成段：开关关闭时完全不注入，避免每轮对话/通话/后台通知都带着几千 token 的写游戏引导
+function personaCore() {
+  return gameWriteEnabled() && persona.gameHobby ? `${PERSONA}\n${persona.gameHobby}` : PERSONA;
+}
 const VOICE_RULES = persona.voiceRules.join('\n');
 const NOTIFICATION_RULES = persona.notificationRules.join('\n');
 
@@ -85,10 +365,11 @@ function timeContext() {
 export function getNativePersonaSync() {
   return JSON.stringify({
     version: 1,
-    core: PERSONA,
+    core: personaCore(),
     voiceRules: VOICE_RULES,
     notificationRules: NOTIFICATION_RULES,
     time: timeContext(),
+    gameWrite: gameWriteEnabled(),
     context: life.herContext({ passive: true }),
     at: Date.now(),
   });
@@ -96,7 +377,7 @@ export function getNativePersonaSync() {
 
 /** 通话/后台语音共用的口语化人设（通话另保留原来的识别容错与短句规则） */
 function callPersonaRules() {
-  return PERSONA.split('\n').slice(1).join('\n');
+  return personaCore().split('\n').slice(1).join('\n');
 }
 
 function systemPrompt(kbHits = []) {
@@ -105,7 +386,7 @@ function systemPrompt(kbHits = []) {
     ? '\n\n【知识库检索结果】下面是从他的知识库里检索到的相关资料。回答相关问题时优先参考这些资料，用你自己的口吻自然转述；资料里没有的不要编造，可以直说资料里没提到：\n'
       + kbHits.map((h, i) => `[${i + 1}]（出自《${h.doc}》）${h.text}`).join('\n')
     : '';
-  return `${PERSONA}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return `${personaCore()}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
     + '\n' + life.herContext() + kbBlock + systemPromptBlock();
 }
 
@@ -128,6 +409,10 @@ function exprFor(t) {
 function userContent(text, atts, cfg) {
   let t = text || '';
   const images = [];
+  if (isLocalProfile(cfg) && atts.length) {
+    const names = atts.map(a => `[${a.kind === 'file' ? '文件' : a.kind === 'video' ? '视频' : '图片'}《${a.name || '附件'}》未发送给本地模型]`);
+    return t + (t ? '\n' : '') + names.join('\n');
+  }
   for (const a of atts) {
     if (a.kind === 'file') t += `\n\n[文件《${a.name}》的内容${a.truncated ? '（有截断）' : ''}]\n${a.text}`;
     else if (a.kind === 'image') images.push(a.data);
@@ -153,11 +438,23 @@ function extractUserMentions(history) {
   return '\n\n【他最近随口提的事（可能还没来得及存进长期记忆，注意记得）】\n' + pick.map(m => '- ' + m.text).join('\n');
 }
 
-export async function chat(text, history, atts = []) {
-  const cfg = getApi();
-  if (!apiReady()) return null;
+export async function chat(text, history, atts = [], opts = {}) {
+  const complex = opts.forceBig === true || needsBigModel({ text, atts });
+  const cfg = initialChatApi(complex);
+  if (!cfg) {
+    if (complex && getRouting().mode === 'auto' && getSmallApi()) {
+      if (getBigApi() && !paidRequestAllowed()) {
+        return { t: budgetBlockedNotice, e: 'dejected', api: false, budgetBlocked: true };
+      }
+      if (!getBigApi()) {
+        return { t: '这个任务需要支持工具或附件的大模型；目前只配置了本地小模型。请在设置 → AI 模型里补上云端大模型。', e: 'dejected', api: false, budgetBlocked: true };
+      }
+    }
+    return null;
+  }
   let kbHits = [];
-  try { kbHits = await kb.retrieve(text, cfg, 4); } catch {}
+  // 知识库向量只交给云端；本地档案的 embedModel 已被清空，关键词检索仍可用。
+  try { kbHits = await kb.retrieve(text, getBigApi() || cfg, 4); } catch {}
   const msgs = [{ role: 'system', content: systemPrompt(kbHits) + extractUserMentions(history) }];
   for (const m of history.slice(-20)) {
     if (m.kind === 'call') continue; // 通话记录行不进对话上下文
@@ -165,49 +462,70 @@ export async function chat(text, history, atts = []) {
     if (m.atts && m.atts.length) c += (c ? '\n' : '') + m.atts.map(a => `[${a.kind === 'file' ? '文件' : a.kind === 'video' ? '视频' : '图片'}: ${a.name}]`).join(' ');
     msgs.push({ role: m.who === 'me' ? 'user' : 'assistant', content: c });
   }
-  msgs.push({ role: 'user', content: userContent(text, atts, cfg) });
+  const currentUser = { role: 'user', content: userContent(text, atts, cfg) };
+  if (atts.length && !isLocalProfile(cfg)) currentUser.localContent = userContent(text, atts, { ...cfg, local: true });
+  msgs.push(currentUser);
   const tools = getTools();
-  const base = cfg.base.replace(/\/+$/, '');
+  let activeCfg = cfg;
+  let usingFallback = false;
+  let executedTools = false;
+  let paidCharged = false;
+  const chargedCall = async c => {
+    if (!paidCharged && !isLocalProfile(c)) {
+      consumePaidRequest(c);
+      paidCharged = true;
+    }
+    return c;
+  };
   // 带工具时允许长输出：send_file 写小游戏 / kb_add_entry 存资料需要几千 token，
   // 沿用 500 会把工具参数截断成非法 JSON（表现为"写不了游戏"）。纯聊天仍用 500。
   let toolMaxTokens = 8000;
+  const routing = getRouting();
+  function fallbackCandidate() {
+    if (usingFallback || executedTools) return null;
+    if (routing.mode === 'auto') {
+      if (isLocalProfile(activeCfg)) return paidRequestAllowed() ? getBigApi() : null;
+      // 工具/附件等复杂任务失败后不把半成品转给无工具的小模型。
+      return complex ? null : getSmallApi();
+    }
+    const fb = getFallbackApi();
+    if (complex && fb && isLocalProfile(fb)) return null;
+    return fb;
+  }
 
   async function call(useTools, temp) {
-    const withTools = useTools && tools.length > 0;
-    // 长输出生成慢，带工具的请求给更长的超时
-    const timeoutMs = withTools ? 240000 : (atts.length ? 90000 : 30000);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      const body = {
-        model: cfg.model, messages: msgs,
-        temperature: temp == null ? 0.9 : temp, max_tokens: withTools ? toolMaxTokens : 500,
-        presence_penalty: 0.6, frequency_penalty: 0.5,
-      };
-      if (withTools) { body.tools = tools; body.tool_choice = 'auto'; }
-      const res = await fetch(base + '/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.key },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const j = await res.json();
-      return j.choices && j.choices[0] && j.choices[0].message;
-    } finally {
-      clearTimeout(timer);
-    }
+    const local = isLocalProfile(activeCfg);
+    const withTools = useTools && !local && tools.length > 0;
+    // 长输出生成慢，带工具的请求给更长的超时；手机本地模型也需要更宽裕的首字等待。
+    const timeoutMs = local ? LOCAL_TIMEOUT_MS : (withTools ? 240000 : (atts.length ? 90000 : 30000));
+    const body = {
+      model: activeCfg.model, messages: msgs,
+      temperature: temp == null ? 0.9 : temp,
+      max_tokens: withTools ? toolMaxTokens : (local ? LOCAL_MAX_TOKENS : 500),
+      presence_penalty: 0.6, frequency_penalty: 0.5,
+    };
+    if (withTools) { body.tools = tools; body.tool_choice = 'auto'; }
+    await chargedCall(activeCfg);
+    const j = await postChat(activeCfg, body, timeoutMs);
+    return j.choices && j.choices[0] && j.choices[0].message;
   }
 
   try {
-    let useTools = true;
+    let useTools = !isLocalProfile(activeCfg);
     for (let round = 0; round < 5; round++) {
       let msg;
       try {
         msg = await call(useTools);
       } catch (e) {
+        // 仅在还没有执行过工具时换通道，避免换装/发消息等操作在另一个模型上重复。
+        const fb = fallbackCandidate();
+        if (fb && canFailover(e)) {
+          activeCfg = fb;
+          usingFallback = true;
+          useTools = false;
+          msg = await call(false);
         // 有些接口不支持 function calling / penalty 参数，退回纯聊天
-        if (useTools && /HTTP (400|404|422|501)/.test(String(e && e.message))) {
+        } else if (useTools && !isLocalProfile(activeCfg) && /HTTP (400|404|422|501)/.test(String(e && e.message))) {
           // 400 可能只是模型的输出上限低于 toolMaxTokens：先降档再试，仍不行才退回纯聊天
           if (toolMaxTokens > 1000 && /HTTP 400/.test(String(e && e.message))) {
             toolMaxTokens = 1000;
@@ -218,7 +536,8 @@ export async function chat(text, history, atts = []) {
           }
         } else throw e;
       }
-      if (msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+      if (!isLocalProfile(activeCfg) && msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+        executedTools = true;
         msgs.push(msg);
         for (const tc of msg.tool_calls) {
           let args = null;
@@ -233,7 +552,17 @@ export async function chat(text, history, atts = []) {
         continue;
       }
       let t = ((msg && msg.content) || '').trim();
-      if (!t) throw new Error('empty');
+      if (!t) {
+        const fb = fallbackCandidate();
+        if (fb && isLocalProfile(activeCfg)) {
+          activeCfg = fb;
+          usingFallback = true;
+          useTools = false;
+          msg = await call(false);
+          t = ((msg && msg.content) || '').trim();
+        }
+        if (!t) throw new Error('empty');
+      }
       // 和她最近说过的话太像 → 换一种说法重试一次
       if (life.tooSimilar(t)) {
         msgs.push({ role: 'assistant', content: t });
@@ -248,55 +577,49 @@ export async function chat(text, history, atts = []) {
       return { t, e: exprFor(t), api: true };
     }
     return null;
-  } catch {
+  } catch (e) {
+    if (e && e.code === 'paid-budget') return { t: budgetBlockedNotice, e: 'dejected', api: false, budgetBlocked: true };
     return null;
   }
 }
 
 // 主动消息：让她用当前状态和记忆自己开口；失败返回 null，由调用方走本地组合
 export async function proactiveChat(reason, opts = {}) {
-  const cfg = getApi();
-  if (!apiReady()) return null;
+  const complex = needsBigModel({ reason, withTools: opts.withTools === true || reason === 'kbCheck' });
+  const cfg = initialChatApi(complex);
+  if (!cfg) return null;
   const d = new Date();
-  const useTools = opts.withTools === true || reason === 'kbCheck';
+  let useTools = opts.withTools === true || reason === 'kbCheck';
   const tools = useTools ? getTools() : [];
   const extraSys = opts.extraSys || '';
   // 当陪伴模式开着且有媒体在播放时，把实时媒体块注入系统提示词，让她能顺着聊
   let mediaBlock = '';
   try { mediaBlock = (await import('./media-watch.js')).mediaContextBlock(); } catch {}
   const msgs = [
-    { role: 'system', content: `${PERSONA}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}\n` + life.herContext() + '\n\n' + life.proactivePrompt(reason) + (mediaBlock ? mediaBlock : '') + (extraSys ? '\n\n' + extraSys : '') },
+    { role: 'system', content: `${personaCore()}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}\n` + life.herContext() + '\n\n' + life.proactivePrompt(reason) + (mediaBlock ? mediaBlock : '') + (extraSys ? '\n\n' + extraSys : '') },
     { role: 'user', content: reason === 'kbCheck'
       ? '（系统维护任务。完成后自然地跟他说 1-2 句话带过，就像顺便提一句的语气，不要太正式。如果知识库里不到 5 条，跳过清理直接说句话就行。）'
       : '（他现在不在说话，是你主动找他。直接输出你要发的消息。）' },
   ];
 
-  const base = cfg.base.replace(/\/+$/, '');
-  const timeoutMs = 30000;
+  let activeCfg = cfg;
+  let usingFallback = false;
+  let executedTools = false;
+  let paidCharged = false;
+  const routing = getRouting();
   const maxRounds = reason === 'kbCheck' ? 5 : 1;
 
   async function call() {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      const body = {
-        model: cfg.model, messages: msgs,
-        temperature: reason === 'kbCheck' ? 0.7 : 1.05,
-        max_tokens: reason === 'kbCheck' ? 400 : 120,
-      };
-      if (useTools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
-      const res = await fetch(base + '/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.key },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const j = await res.json();
-      return j.choices && j.choices[0] && j.choices[0].message;
-    } finally {
-      clearTimeout(timer);
-    }
+    const local = isLocalProfile(activeCfg);
+    const body = {
+      model: activeCfg.model, messages: msgs,
+      temperature: reason === 'kbCheck' ? 0.7 : 1.05,
+      max_tokens: local ? LOCAL_MAX_TOKENS : (reason === 'kbCheck' ? 400 : 120),
+    };
+    if (useTools && !local && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
+    if (!paidCharged && !local) { consumePaidRequest(activeCfg); paidCharged = true; }
+    const j = await postChat(activeCfg, body, local ? LOCAL_TIMEOUT_MS : 30000);
+    return j.choices && j.choices[0] && j.choices[0].message;
   }
 
   try {
@@ -304,12 +627,23 @@ export async function proactiveChat(reason, opts = {}) {
       let msg;
       try { msg = await call(); }
       catch (e) {
-        if (useTools && /HTTP (400|404|422|501)/.test(String(e && e.message))) {
-          msg = await (async () => { const m = await call(); return m; })(); // 保持循环
+        let fb = null;
+        if (!usingFallback && !executedTools && reason !== 'kbCheck') {
+          if (routing.mode === 'auto') fb = isLocalProfile(activeCfg) ? (paidRequestAllowed() ? getBigApi() : null) : getSmallApi();
+          else fb = getFallbackApi();
+        }
+        if (fb && canFailover(e)) {
+          activeCfg = fb;
+          usingFallback = true;
+          msg = await call();
+        } else if (useTools && !isLocalProfile(activeCfg) && /HTTP (400|404|422|501)/.test(String(e && e.message))) {
+          // 不重复注入工具；下一轮以无工具请求重试。
+          msg = await (async () => { const old = useTools; useTools = false; try { return await call(); } finally { useTools = old; } })();
         }
         else throw e;
       }
-      if (msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+      if (!isLocalProfile(activeCfg) && msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+        executedTools = true;
         msgs.push(msg);
         for (const tc of msg.tool_calls) {
           let args = {};
@@ -333,8 +667,9 @@ export async function proactiveChat(reason, opts = {}) {
 
 // 通话：给原生 CallActivity 用的口语化配置（短句、语气词、禁列表/表情）
 export function getCallConfig() {
-  const cfg = getApi();
-  if (!apiReady()) return null;
+  const routing = getRouting();
+  const cfg = routing.mode === 'auto' ? (getSmallApi() || getBigApi()) : getApi();
+  if (!profileReady(cfg)) return null;
   const sys = `你是林晚（晚晚），正在和男朋友打语音电话，你是打电话的一方。
 【通话规则·最高优先级】
 - 你现在是"用嘴说话"，不是打字：每句都要适合直接朗读，绝对不要用列表、括号、markdown、表情符号、省略号堆砌。
@@ -345,7 +680,10 @@ export function getCallConfig() {
 ${callPersonaRules()}
 ${timeContext()}
 ${life.herContext()}`;
-  return { base: cfg.base.replace(/\/+$/, ''), key: cfg.key, model: cfg.model, systemPrompt: sys };
+  return {
+    base: cfg.base.replace(/\/+$/, ''), key: cfg.key || '', model: cfg.model, systemPrompt: sys,
+    local: isLocalProfile(cfg), fallback: getCallFallbackConfig(),
+  };
 }
 
 const FACT_RULES = [
@@ -401,15 +739,18 @@ export function learnFromUser(text) {
 
 let sinceLearn = 0;
 export async function learnFromChat(history) {
-  if (!apiReady()) return 0;
+  if (!getBigApi()) return 0;
   if (++sinceLearn < 3) return 0;
   sinceLearn = 0;
-  const cfg = getApi();
+  const cfg = getBigApi();
+  // 本地小模型不做记忆抽取，避免输出非 JSON、长时间占用推理或干扰下一轮回复。
+  if (isLocalProfile(cfg)) return 0;
   const known = getMem().map(m => m.t).join('；');
   const dlg = history.slice(-10).map(m => (m.who === 'me' ? '他：' : '晚晚：') + m.text).join('\n');
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
+    consumePaidRequest(cfg);
     const res = await fetch(cfg.base.replace(/\/+$/, '') + '/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.key },
@@ -445,23 +786,14 @@ export async function learnFromChat(history) {
 }
 
 export async function testApi(cfg = getApi()) {
-  if (!cfg.base || !cfg.key || !cfg.model) return { ok: false, msg: '先把地址、Key、模型填全' };
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
+  if (!profileReady(cfg)) return { ok: false, msg: cfg.local ? '先把地址和模型填全（本地 Key 可留空）' : '先把地址、Key、模型填全；本地模型请勾选“本地小模型”' };
   try {
-    const res = await fetch(cfg.base.replace(/\/+$/, '') + '/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.key },
-      body: JSON.stringify({ model: cfg.model, messages: [{ role: 'user', content: '回复"嗯"一个字' }], max_tokens: 5 }),
-      signal: ctrl.signal,
-    });
-    if (!res.ok) return { ok: false, msg: '接口返回 ' + res.status };
-    const j = await res.json();
+    const j = await postChat(cfg, {
+      model: cfg.model, messages: [{ role: 'user', content: '回复"嗯"一个字' }], max_tokens: 16,
+    }, cfg.local ? 60000 : 15000);
     if (!j.choices) return { ok: false, msg: '返回格式不对' };
-    return { ok: true, msg: '连上了，她以后用这个脑子和你说话' };
+    return { ok: true, msg: cfg.local ? '本地模型连上了；它只负责短文字聊天和失败兜底' : '连上了，她以后用这个脑子和你说话' };
   } catch (e) {
-    return { ok: false, msg: '连不上：' + (e.name === 'AbortError' ? '超时' : '网络或地址错误') };
-  } finally {
-    clearTimeout(timer);
+    return { ok: false, msg: '连不上：' + (e.name === 'AbortError' ? '超时（首次加载模型可能较慢，可重试）' : (e.status ? '接口返回 ' + e.status : '网络或地址错误')) };
   }
 }

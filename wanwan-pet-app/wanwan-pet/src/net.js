@@ -13,25 +13,28 @@ function b64ToBlob(b64, mime) {
 }
 
 // 拿任意 URL 的原始字节（Blob）。桌面走桥，其余走（可能已被原生化的）fetch。
-export async function getBlob(url, timeoutMs = 20000) {
+export async function getBlob(url, timeoutMs = 20000, referrer = '') {
   if (isElectron) {
-    const r = await window.wanwanDesktop.sys('fetch', { url });
+    const r = await window.wanwanDesktop.sys('fetch', { url, ...(referrer ? { referrer } : {}) });
     if (!r || !r.ok) throw new Error('net-' + ((r && r.error) || 'bridge-failed'));
     return b64ToBlob(r.base64 || '', r.contentType || '');
   }
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': UA } });
+    // Referer 在普通浏览器里属于受限请求头，会被忽略；安卓原生网络层会保留它，用于绕过部分防盗链。
+    const headers = { 'User-Agent': UA };
+    if (referrer && (isElectron || isPhoneApp)) headers.Referer = referrer;
+    const res = await fetch(url, { signal: ctrl.signal, headers });
     if (!res.ok) throw new Error('http-' + res.status);
     return await res.blob();
   } finally { clearTimeout(t); }
 }
 
 // 拿网页原始文本（HTML/JSON）。web 端直连失败时退到 r.jina.ai（返回 markdown 正文）。
-export async function getText(url, timeoutMs = 20000) {
+export async function getText(url, timeoutMs = 20000, referrer = '') {
   try {
-    const b = await getBlob(url, timeoutMs);
+    const b = await getBlob(url, timeoutMs, referrer);
     const t = await b.text();
     if (t && t.trim()) return t;
     throw new Error('empty-body');

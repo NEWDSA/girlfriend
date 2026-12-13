@@ -30,7 +30,10 @@ final class PersonaPrompt {
         String core = o.optString("core", "").trim();
         if (core.isEmpty()) throw new IllegalArgumentException("empty persona core");
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-                .edit().putString(KEY_SNAPSHOT, o.toString()).apply();
+                .edit()
+                .putString(KEY_SNAPSHOT, o.toString())
+                .putBoolean("game_write", o.optBoolean("gameWrite", false))
+                .apply();
     }
 
     static String forVoice(Context ctx) {
@@ -41,6 +44,12 @@ final class PersonaPrompt {
         return build(ctx, "notificationRules");
     }
 
+    static String forTelegram(Context ctx) {
+        return build(ctx, "")
+                + "\n\n现在正在 Telegram 私聊。直接输出简短、自然的中文回复，"
+                + "像平时聊天一样回应他；不要调用工具，不要输出卡片、按钮、标记语言或解释。";
+    }
+
     private static String build(Context ctx, String rulesKey) {
         JSONObject snapshot = readSnapshot(ctx);
         JSONObject defaults = readAsset(ctx);
@@ -49,6 +58,14 @@ final class PersonaPrompt {
         String core = firstNonEmpty(
                 fieldFromAsset(defaults, "core"),
                 snapshot == null ? "" : snapshot.optString("core", ""));
+        // 写游戏开关关闭时，后台也不注入 gameHobby 这段（很长），省 token 并避免她主动提写游戏。
+        // 主界面会在切换开关时同步快照；这里读同一个 SharedPreferences 作为双保险。
+        boolean gameWrite = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                .getBoolean("game_write", false);
+        if (gameWrite) {
+            String hobby = fieldFromAsset(defaults, "gameHobby");
+            if (!hobby.isEmpty()) core = core + "\n" + hobby;
+        }
         String rules = firstNonEmpty(
                 fieldFromAsset(defaults, rulesKey),
                 snapshot == null ? "" : snapshot.optString(rulesKey, ""));

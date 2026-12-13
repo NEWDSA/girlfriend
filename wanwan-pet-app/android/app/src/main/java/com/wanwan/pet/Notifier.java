@@ -20,6 +20,7 @@ public final class Notifier {
     public static final String CHANNEL_SILENT = "wanwan-presence";
     public static final String CHANNEL_CALL = "wanwan-call";
     public static final String CHANNEL_VOICE = "wanwan-voice";  // 后台语音陪伴常驻通知
+    public static final String CHANNEL_TELEGRAM = "wanwan-telegram"; // Telegram 同步常驻/回复
 
     private Notifier() {}
 
@@ -46,6 +47,11 @@ public final class Notifier {
         voice.setDescription("开启后她随时能听到你说话并回复");
         voice.setShowBadge(false);
         nm.createNotificationChannel(voice);
+        // Telegram 轮询常驻通知：低优先级、无声，不影响回复消息使用的提醒渠道。
+        NotificationChannel telegram = new NotificationChannel(CHANNEL_TELEGRAM, "Telegram 同步", NotificationManager.IMPORTANCE_LOW);
+        telegram.setDescription("保持晚晚的 Telegram 私聊消息同步");
+        telegram.setShowBadge(false);
+        nm.createNotificationChannel(telegram);
     }
 
     public static void show(Context ctx, String title, String body) {
@@ -65,6 +71,25 @@ public final class Notifier {
                 .build();
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         nm.notify((int) (System.currentTimeMillis() % 100000), n);
+    }
+
+    /** Telegram 前台服务常驻通知；点击回到主 App，不展示 Token、chat_id 或消息正文。 */
+    public static Notification telegramSync(Context ctx) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 50, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        return new NotificationCompat.Builder(ctx, CHANNEL_TELEGRAM)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("晚晚的 Telegram 同步运行中")
+                .setContentText("正在等待私聊消息 · 点按回到应用")
+                .setOngoing(true)
+                .setShowWhen(false)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setContentIntent(pi)
+                .build();
     }
 
     public static Notification presence(Context ctx) {

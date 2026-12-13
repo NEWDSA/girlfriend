@@ -42,6 +42,16 @@ public class BackgroundVoiceService extends Service {
     private CallEngine engine;
     private AudioRouter audioRouter;
     private String base, model, key;
+    private String fallbackBase = "", fallbackModel = "", fallbackKey = "";
+    private boolean localModel = false, fallbackLocal = false;
+    private String paidRequestId = "";
+
+    private synchronized boolean chargePaidOnce(String requestId, boolean local) {
+        if (local || requestId.equals(paidRequestId)) return true;
+        if (!WanwanNative.consumePaidRequest(this)) return false;
+        paidRequestId = requestId;
+        return true;
+    }
     private final List<Map<String, String>> history = new ArrayList<>();
     private final AtomicInteger turn = new AtomicInteger(0);
     private volatile boolean stopped = false;
@@ -79,6 +89,12 @@ public class BackgroundVoiceService extends Service {
             return;
         }
         base = cfg[0]; model = cfg[1]; key = cfg[2];
+        localModel = cfg.length > 3 && Boolean.parseBoolean(cfg[3]);
+        String[] fb = WanwanNative.fallbackAiConfig(this);
+        if (fb != null && !localModel) {
+            fallbackBase = fb[0]; fallbackModel = fb[1]; fallbackKey = fb[2];
+            fallbackLocal = fb.length > 3 && Boolean.parseBoolean(fb[3]);
+        }
     }
 
     @Override
@@ -151,7 +167,8 @@ public class BackgroundVoiceService extends Service {
         um.put("content", enrichWithMedia(userText));
         synchronized (history) { history.add(um); }
         Log.i(TAG, "user: " + userText);
-        new Thread(() -> llmTurn(userText, myTurn), "wwp-bg-llm").start();
+        final String requestId = "u-" + myTurn + "-" + System.nanoTime();
+        new Thread(() -> llmTurn(userText, myTurn, requestId), "wwp-bg-llm").start();
     }
 
     /** 把媒体上下文拼进 user prompt，让 LLM 知道他在听什么 */
@@ -174,8 +191,50 @@ public class BackgroundVoiceService extends Service {
         } catch (Exception e) { return userText; }
     }
 
+    private String llmSystemPrompt(boolean local) {
+        if (!local) return PersonaPrompt.forVoice(this);
+        return "你是林晚（晚晚），正在后台用语音陪男朋友。用温柔自然的中文口语回复，每次最多两三句短句，"
+            + "不要列表、markdown、表情或解释，不要假装执行了操作。";
+    }
+
+    private void appendLlmHistory(JSONArray msgs, boolean local) throws Exception {
+        synchronized (history) {
+            int start = local ? Math.max(0, history.size() - 6) : 0;
+            for (int i = start; i < history.size(); i++) {
+                Map<String, String> m = history.get(i);
+                JSONObject mm = new JSONObject();
+                mm.put("role", m.get("role"));
+                mm.put("content", m.get("content"));
+                msgs.put(mm);
+            }
+        }
+    }
+
+    private static void setLlmAuth(HttpURLConnection c, String apiKey) {
+        if (apiKey != null && !apiKey.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + apiKey);
+    }
+
+    private static void applyLocalOptions(JSONObject body, boolean local) throws Exception {
+        if (local) body.put("chat_template_kwargs", new JSONObject().put("enable_thinking", false));
+    }
+
+    private static boolean retriableHttp(HttpURLConnection c) {
+        if (c == null) return true;
+        try {
+            int code = c.getResponseCode();
+            return code == 408 || code == 429 || code >= 500;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
     /** 流式 LLM → 按句切分 → SherpaTts → engine.speak() */
-    private void llmTurn(String userText, int myTurn) {
+    private void llmTurn(String userText, int myTurn, String requestId) {
+        if (!chargePaidOnce(requestId, localModel)) {
+            if (fallbackLocal && !fallbackBase.isEmpty())
+                fallbackNonStream(userText, myTurn, fallbackBase, fallbackModel, fallbackKey, true, requestId);
+            return;
+        }
         HttpURLConnection c = null;
         StringBuilder full = new StringBuilder();
         StringBuilder sentBuf = new StringBuilder();
@@ -183,21 +242,15 @@ public class BackgroundVoiceService extends Service {
             JSONObject body = new JSONObject();
             body.put("model", model);
             body.put("stream", true);
-            body.put("max_tokens", 150);
+            body.put("max_tokens", localModel ? 180 : 150);
             body.put("temperature", 0.9);
+            applyLocalOptions(body, localModel);
             JSONArray msgs = new JSONArray();
             JSONObject sys = new JSONObject();
             sys.put("role", "system");
-            sys.put("content", PersonaPrompt.forVoice(this));
+            sys.put("content", llmSystemPrompt(localModel));
             msgs.put(sys);
-            synchronized (history) {
-                for (Map<String, String> m : history) {
-                    JSONObject mm = new JSONObject();
-                    mm.put("role", m.get("role"));
-                    mm.put("content", m.get("content"));
-                    msgs.put(mm);
-                }
-            }
+            appendLlmHistory(msgs, localModel);
             body.put("messages", msgs);
 
             c = (HttpURLConnection) new URL(base + "/chat/completions").openConnection();
@@ -205,7 +258,7 @@ public class BackgroundVoiceService extends Service {
             c.setConnectTimeout(15000);
             c.setReadTimeout(60000);
             c.setRequestProperty("Content-Type", "application/json");
-            c.setRequestProperty("Authorization", "Bearer " + key);
+            setLlmAuth(c, key);
             c.setDoOutput(true);
             OutputStream os = c.getOutputStream();
             os.write(body.toString().getBytes("UTF-8"));
@@ -252,40 +305,41 @@ public class BackgroundVoiceService extends Service {
             }
         } catch (Exception e) {
             Log.w(TAG, "llm stream failed: " + e.getMessage());
-            if (full.length() == 0 && !stopped) fallbackNonStream(userText, myTurn);
+            if (full.length() == 0 && !stopped) {
+                boolean retriable = retriableHttp(c);
+                boolean got = fallbackNonStream(userText, myTurn, base, model, key, localModel, requestId);
+                if (!got && retriable && !fallbackBase.isEmpty() && turn.get() == myTurn) {
+                    fallbackNonStream(userText, myTurn, fallbackBase, fallbackModel, fallbackKey, fallbackLocal, requestId);
+                }
+            }
         } finally {
             if (c != null) c.disconnect();
         }
     }
 
-    /** 流式失败时非流式兜底 */
-    private void fallbackNonStream(String userText, int myTurn) {
+    /** 流式失败时非流式兜底；主模型可重试失败后可再试一次备用。 */
+    private boolean fallbackNonStream(String userText, int myTurn, String apiBase, String apiModel, String apiKey, boolean local, String requestId) {
         HttpURLConnection c = null;
         try {
+            if (!chargePaidOnce(requestId, local)) return false;
             JSONObject body = new JSONObject();
-            body.put("model", model);
+            body.put("model", apiModel);
             body.put("stream", false);
+            applyLocalOptions(body, local);
             JSONArray msgs = new JSONArray();
             JSONObject sys = new JSONObject();
             sys.put("role", "system");
-            sys.put("content", PersonaPrompt.forVoice(this));
+            sys.put("content", llmSystemPrompt(local));
             msgs.put(sys);
-            synchronized (history) {
-                for (Map<String, String> m : history) {
-                    JSONObject mm = new JSONObject();
-                    mm.put("role", m.get("role"));
-                    mm.put("content", m.get("content"));
-                    msgs.put(mm);
-                }
-            }
+            appendLlmHistory(msgs, local);
             body.put("messages", msgs);
-            body.put("max_tokens", 150);
-            c = (HttpURLConnection) new URL(base + "/chat/completions").openConnection();
+            body.put("max_tokens", local ? 180 : 150);
+            c = (HttpURLConnection) new URL(apiBase + "/chat/completions").openConnection();
             c.setRequestMethod("POST");
             c.setConnectTimeout(15000);
-            c.setReadTimeout(60000);
+            c.setReadTimeout(local ? 90000 : 60000);
             c.setRequestProperty("Content-Type", "application/json");
-            c.setRequestProperty("Authorization", "Bearer " + key);
+            setLlmAuth(c, apiKey);
             c.setDoOutput(true);
             OutputStream os = c.getOutputStream();
             os.write(body.toString().getBytes("UTF-8"));
@@ -308,12 +362,14 @@ public class BackgroundVoiceService extends Service {
                 am.put("content", reply);
                 synchronized (history) { history.add(am); }
                 speakSentence(reply, myTurn);
+                return true;
             }
         } catch (Exception e) {
             Log.w(TAG, "fallback failed: " + e.getMessage());
         } finally {
             if (c != null) c.disconnect();
         }
+        return false;
     }
 
     /** SherpaTts 异步合成 → engine.speak() 播放 */
