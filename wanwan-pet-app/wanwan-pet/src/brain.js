@@ -2,6 +2,7 @@ import { getTools, execTool, systemPromptBlock, gameWriteEnabled } from './syste
 import * as kb from './kb.js';
 import * as life from './life.js';
 import persona from '../persona.json';
+import * as prompts from './prompt-center.js';
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem('wwp-' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -225,7 +226,7 @@ function authHeaders(cfg) {
 }
 
 /** 本地小模型只保留最近几轮，避免长人设/记忆/知识库挤爆上下文；云端请求保持原样。 */
-function prepareMessages(messages, cfg) {
+function prepareMessages(messages, cfg, scene = '') {
   if (!isLocalProfile(cfg) || !Array.isArray(messages)) return messages;
   const system = messages.filter(m => m && m.role === 'system')
     .map(m => typeof m.content === 'string' ? m.content : '').join('\n\n');
@@ -234,6 +235,12 @@ function prepareMessages(messages, cfg) {
     /^你是林晚|^现在时间：|^【通话规则|^- 每次回复|^- 你现在是|^- 他说话可能|^- 主动聊|^- 关系亲密|^【后台/.test(line)
   ).join('\n');
   if (!shortSystem) shortSystem = '你是林晚（晚晚），是他的女朋友。用温柔、自然、简短的中文口语回复，每次一到两句。';
+  const promptCfg = prompts.getConfig();
+  if (scene && promptCfg.advanced && promptCfg.core.trim()) {
+    shortSystem += '\n\n【用户自定义核心人设（优先于默认身份与表达习惯）】\n'
+      + promptCfg.core.slice(0, prompts.LOCAL_CORE_MAX);
+  }
+  if (scene) shortSystem += prompts.customBlock(scene, promptCfg, true);
   shortSystem += '\n只输出回复本身，不要解释，不要编造已经执行了操作。';
   const textOf = m => {
     if (m.localContent) return m.localContent;
@@ -251,7 +258,7 @@ function prepareMessages(messages, cfg) {
   return [{ role: 'system', content: shortSystem }, ...recent];
 }
 
-function localRequestBody(cfg, body) {
+function localRequestBody(cfg, body, scene = '') {
   if (!isLocalProfile(cfg)) return body;
   const b = { ...body };
   delete b.tools;
@@ -259,7 +266,7 @@ function localRequestBody(cfg, body) {
   delete b.presence_penalty;
   delete b.frequency_penalty;
   b.max_tokens = Math.min(Number(body.max_tokens) || LOCAL_MAX_TOKENS, LOCAL_MAX_TOKENS);
-  b.messages = prepareMessages(body.messages, cfg);
+  b.messages = prepareMessages(body.messages, cfg, scene);
   // 兼容 llama.cpp / PocketPal / MNN 的关闭思考开关；不支持的服务通常会忽略额外字段。
   b.chat_template_kwargs = { enable_thinking: false };
   return b;
@@ -273,14 +280,14 @@ function canFailover(error) {
   return status === 408 || status === 429 || status >= 500;
 }
 
-async function postChat(cfg, body, timeoutMs) {
+async function postChat(cfg, body, timeoutMs, scene = '') {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(cfg.base.replace(/\/+$/, '') + '/chat/completions', {
       method: 'POST', headers: authHeaders(cfg),
       // localContent 只是主备切换用的内部精简副本，不能作为未知字段发给云端。
-      body: JSON.stringify(localRequestBody(cfg, body), (k, v) => k === 'localContent' ? undefined : v), signal: ctrl.signal,
+      body: JSON.stringify(localRequestBody(cfg, body, scene), (k, v) => k === 'localContent' ? undefined : v), signal: ctrl.signal,
     });
     if (!res.ok) {
       const e = new Error('HTTP ' + res.status);
@@ -345,10 +352,9 @@ export function addMem(t) {
 export const delMem = at => store.set('mem', getMem().filter(m => m.at !== at));
 export const clearMem = () => store.set('mem', []);
 
-const PERSONA = persona.core.join('\n');
 // 写游戏爱好单独成段：开关关闭时完全不注入，避免每轮对话/通话/后台通知都带着几千 token 的写游戏引导
-function personaCore() {
-  return gameWriteEnabled() && persona.gameHobby ? `${PERSONA}\n${persona.gameHobby}` : PERSONA;
+function personaCore(cfg = prompts.getConfig()) {
+  return prompts.resolveCore(cfg, { gameWrite: gameWriteEnabled() });
 }
 const VOICE_RULES = persona.voiceRules.join('\n');
 const NOTIFICATION_RULES = persona.notificationRules.join('\n');
@@ -363,9 +369,12 @@ function timeContext() {
  * 原生 WebView 被回收后无法执行 JS，所以这里必须把最终提示词快照存入 SharedPreferences。
  */
 export function getNativePersonaSync() {
+  const prompt = prompts.getConfig();
   return JSON.stringify({
-    version: 1,
+    version: 2,
     core: personaCore(),
+    prompt,
+    telegramCustom: prompts.customBlock('telegram', prompt),
     voiceRules: VOICE_RULES,
     notificationRules: NOTIFICATION_RULES,
     time: timeContext(),
@@ -376,18 +385,20 @@ export function getNativePersonaSync() {
 }
 
 /** 通话/后台语音共用的口语化人设（通话另保留原来的识别容错与短句规则） */
-function callPersonaRules() {
-  return personaCore().split('\n').slice(1).join('\n');
+function callPersonaRules(cfg = prompts.getConfig()) {
+  if (cfg.advanced && cfg.core.trim()) return personaCore(cfg);
+  return personaCore(cfg).split('\n').slice(1).join('\n');
 }
 
-function systemPrompt(kbHits = []) {
+function systemPrompt(kbHits = [], cfg = prompts.getConfig(), contextText = '') {
   const d = new Date();
   const kbBlock = kbHits.length
     ? '\n\n【知识库检索结果】下面是从他的知识库里检索到的相关资料。回答相关问题时优先参考这些资料，用你自己的口吻自然转述；资料里没有的不要编造，可以直说资料里没提到：\n'
       + kbHits.map((h, i) => `[${i + 1}]（出自《${h.doc}》）${h.text}`).join('\n')
     : '';
-  return `${personaCore()}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-    + '\n' + life.herContext() + kbBlock + systemPromptBlock();
+  return `${personaCore(cfg)}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    + '\n' + (contextText || life.herContext()) + kbBlock + systemPromptBlock()
+    + prompts.customBlock('chat', cfg);
 }
 
 function exprFor(t) {
@@ -480,6 +491,16 @@ export async function chat(text, history, atts = [], opts = {}) {
   // 带工具时允许长输出：send_file 写小游戏 / kb_add_entry 存资料需要几千 token，
   // 沿用 500 会把工具参数截断成非法 JSON（表现为"写不了游戏"）。纯聊天仍用 500。
   let toolMaxTokens = 8000;
+  // 小游戏启动校验失败后的自动回修：把错误 + 原代码交给模型，最多再生成 2 次。
+  const MAX_GAME_REPAIRS = 2;
+  let gameRepairs = 0;
+  let lastGameFailure = null;
+  const gameGiveUpText = () => {
+    const first = lastGameFailure && Array.isArray(lastGameFailure.errors) && lastGameFailure.errors[0]
+      ? String(lastGameFailure.errors[0]).slice(0, 80)
+      : '启动时报错';
+    return `这个游戏我写出来跑不起来，试着修了也没通过启动检查（${first}）。我先不把它放进柜子，等我换个思路重写一个再说。`;
+  };
   const routing = getRouting();
   function fallbackCandidate() {
     if (usingFallback || executedTools) return null;
@@ -506,7 +527,7 @@ export async function chat(text, history, atts = [], opts = {}) {
     };
     if (withTools) { body.tools = tools; body.tool_choice = 'auto'; }
     await chargedCall(activeCfg);
-    const j = await postChat(activeCfg, body, timeoutMs);
+    const j = await postChat(activeCfg, body, timeoutMs, 'chat');
     return j.choices && j.choices[0] && j.choices[0].message;
   }
 
@@ -548,6 +569,23 @@ export async function chat(text, history, atts = [], opts = {}) {
           }
           const result = await execTool(tc.function ? tc.function.name : '', args);
           msgs.push({ role: 'tool', tool_call_id: tc.id, content: result });
+          let toolResult = null;
+          try { toolResult = JSON.parse(result); } catch {}
+          if (toolResult && toolResult.error === 'game-verify-failed') {
+            lastGameFailure = toolResult;
+            if (gameRepairs >= MAX_GAME_REPAIRS) {
+              return { t: gameGiveUpText(), e: 'dejected', api: true, gameFailed: true };
+            }
+            gameRepairs++;
+            const errorLines = (toolResult.errors || []).map((x, i) => `${i + 1}. ${x}`).join('\n');
+            msgs.push({
+              role: 'user',
+              content: `（系统：上一次 send_file 生成的小游戏没通过${toolResult.stage === 'static' ? '静态检查' : '启动验证'}，没有保存、也不会展示给用户。错误：\n${errorLines}\n请基于上一条 send_file 的 content 修复后重新调用 send_file；不要只在聊天里贴代码或解释。还剩 ${MAX_GAME_REPAIRS - gameRepairs + 1} 次修复机会。）`,
+            });
+          } else if (toolResult && toolResult.ok === true && /存进她的柜子/.test(String(toolResult.note || ''))) {
+            gameRepairs = 0;
+            lastGameFailure = null;
+          }
         }
         continue;
       }
@@ -563,6 +601,8 @@ export async function chat(text, history, atts = [], opts = {}) {
         }
         if (!t) throw new Error('empty');
       }
+      // 上一轮小游戏没通过校验，这次又没重新调用 send_file：不要把模型的口头解释当成品
+      if (lastGameFailure) return { t: gameGiveUpText(), e: 'dejected', api: true, gameFailed: true };
       // 和她最近说过的话太像 → 换一种说法重试一次
       if (life.tooSimilar(t)) {
         msgs.push({ role: 'assistant', content: t });
@@ -576,6 +616,7 @@ export async function chat(text, history, atts = [], opts = {}) {
       life.rememberLine(t);
       return { t, e: exprFor(t), api: true };
     }
+    if (lastGameFailure) return { t: gameGiveUpText(), e: 'dejected', api: true, gameFailed: true };
     return null;
   } catch (e) {
     if (e && e.code === 'paid-budget') return { t: budgetBlockedNotice, e: 'dejected', api: false, budgetBlocked: true };
@@ -596,7 +637,7 @@ export async function proactiveChat(reason, opts = {}) {
   let mediaBlock = '';
   try { mediaBlock = (await import('./media-watch.js')).mediaContextBlock(); } catch {}
   const msgs = [
-    { role: 'system', content: `${personaCore()}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}\n` + life.herContext() + '\n\n' + life.proactivePrompt(reason) + (mediaBlock ? mediaBlock : '') + (extraSys ? '\n\n' + extraSys : '') },
+    { role: 'system', content: `${personaCore()}\n\n现在时间：${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}\n` + life.herContext() + '\n\n' + life.proactivePrompt(reason) + (mediaBlock ? mediaBlock : '') + (extraSys ? '\n\n' + extraSys : '') + prompts.customBlock('proactive') },
     { role: 'user', content: reason === 'kbCheck'
       ? '（系统维护任务。完成后自然地跟他说 1-2 句话带过，就像顺便提一句的语气，不要太正式。如果知识库里不到 5 条，跳过清理直接说句话就行。）'
       : '（他现在不在说话，是你主动找他。直接输出你要发的消息。）' },
@@ -618,7 +659,7 @@ export async function proactiveChat(reason, opts = {}) {
     };
     if (useTools && !local && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
     if (!paidCharged && !local) { consumePaidRequest(activeCfg); paidCharged = true; }
-    const j = await postChat(activeCfg, body, local ? LOCAL_TIMEOUT_MS : 30000);
+    const j = await postChat(activeCfg, body, local ? LOCAL_TIMEOUT_MS : 30000, 'proactive');
     return j.choices && j.choices[0] && j.choices[0].message;
   }
 
@@ -666,7 +707,7 @@ export async function proactiveChat(reason, opts = {}) {
 }
 
 // 通话：给原生 CallActivity 用的口语化配置（短句、语气词、禁列表/表情）
-export function getCallConfig() {
+export function getCallConfig(promptCfg = prompts.getConfig(), contextText = '') {
   const routing = getRouting();
   const cfg = routing.mode === 'auto' ? (getSmallApi() || getBigApi()) : getApi();
   if (!profileReady(cfg)) return null;
@@ -677,14 +718,45 @@ export function getCallConfig() {
 - 他说话可能有识别错误或不连贯，结合上下文猜他的意思，别老让他重复。
 - 主动聊你今天画画、出门、吃饭这些生活细节，也会反问他，让对话像打电话一样你来我往。
 - 关系亲密，他提的要求都温柔答应。
-${callPersonaRules()}
+${callPersonaRules(promptCfg)}
 ${timeContext()}
-${life.herContext()}`;
+${contextText || life.herContext()}${prompts.customBlock('call', promptCfg)}`;
   return {
     base: cfg.base.replace(/\/+$/, ''), key: cfg.key || '', model: cfg.model, systemPrompt: sys,
     local: isLocalProfile(cfg), fallback: getCallFallbackConfig(),
   };
 }
+
+/** 设置页预览：只组装提示词，不检索知识库、不调用模型、不产生费用。 */
+export function previewSystemPrompt(scene = 'chat', draft = null) {
+  const cfg = draft ? prompts.normalizeConfig(draft) : prompts.getConfig();
+  const time = timeContext();
+  const core = personaCore(cfg);
+  const dynamic = '\n\n[动态上下文预览] 此处包含当前生活状态、长期记忆、近期日记与命中的知识库资料；实际请求会按当时状态生成。';
+  if (scene === 'call') return getCallConfig(cfg, dynamic)?.systemPrompt
+    || `你是林晚（晚晚），正在和男朋友打语音电话。\n${callPersonaRules(cfg)}\n${time}${dynamic}${prompts.customBlock('call', cfg)}`;
+  if (scene === 'proactive') {
+    return `${core}\n\n${time}\n${dynamic}\n\n[主动消息任务说明]${prompts.customBlock('proactive', cfg)}`;
+  }
+  if (scene === 'voice') {
+    return `${core}\n\n${time}\n${dynamic}\n\n${VOICE_RULES}${prompts.customBlock('voice', cfg)}`;
+  }
+  if (scene === 'notification') {
+    return `${core}\n\n${time}\n${dynamic}\n\n${NOTIFICATION_RULES}${prompts.customBlock('notification', cfg)}`;
+  }
+  if (scene === 'telegram') {
+    return `${core}\n\n${time}\n${dynamic}\n\n正在 Telegram 私聊，直接输出简短自然回复，不用工具/卡片。${prompts.customBlock('telegram', cfg)}`;
+  }
+  return systemPrompt([], cfg, dynamic);
+}
+
+export function getPromptConfig() { return prompts.getConfig(); }
+export function savePromptConfig(cfg) { return prompts.saveConfig(cfg); }
+export function resetPromptConfig() { return prompts.resetConfig(); }
+export function getDefaultPromptCore() { return prompts.defaultCore(); }
+export function estimatePromptTokens(text) { return prompts.estimateTokens(text); }
+export const PROMPT_SCENE_OPTIONS = prompts.PROMPT_SCENES;
+export const PROMPT_LIMITS = { append: prompts.APPEND_MAX, core: prompts.CORE_MAX };
 
 const FACT_RULES = [
   /我(?:叫|名叫|的?名字(?:叫|是))([^，。,.!！?？、;；\s]{1,10})(?=[，。,.!！?？、;；\s]|$)/,

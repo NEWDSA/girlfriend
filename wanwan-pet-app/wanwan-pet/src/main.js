@@ -14,7 +14,11 @@ import * as wxApi from './weather-api.js';
 import * as wardrobe from './wardrobe.js';
 import * as mediaWatch from './media-watch.js';
 import * as creations from './creations.js';
+import * as gameVerify from './game-verify.js';
 import * as telegram from './telegram.js';
+import * as link from './link.js';
+import * as linkMedia from './link-media.js';
+import * as linkViewer from './link-viewer.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -906,9 +910,11 @@ function persistChat() {
     // 自主学习关闭后，旧聊天记录不再自动归档进知识库（直接随裁剪丢弃，与入库失败时的行为一致）
     if (kbAutoLearnEnabled()) {
       const cfg = brain.getBigApi() || brain.getApi();
+      const chatCategory = kb.resolveCategory('chat');
       kb.addDoc(`聊天记录-${new Date().getMonth() + 1}月${new Date().getDate()}日`,
         old.map(m => (m.who === 'me' ? '他：' : '晚晚：') + m.text).join('\n'),
-        cfg.embedModel ? cfg : null).catch(() => {});
+        cfg.embedModel ? cfg : null,
+        { categoryId: chatCategory?.id || '', source: 'chat' }).catch(() => {});
     }
   }
   try { store.set('chat', chatLog.slice(-160)); } catch {}
@@ -1280,16 +1286,32 @@ function scheduleLocalReminder({ hour, minute, minutes, msg }) {
 
 let sheetOpenedAt = 0;
 let sheetHistoryPushed = false;
+let kbSession = null;
 // 换装 / 聊天页关闭时的清理钩子。closeSheet 里会读取，必须先声明，否则抛 ReferenceError 导致弹层关不掉
 let _owCleanup = null;
 let _chatCleanup = null;
+// 全屏页内部的多级返回（如知识库：详情 → 列表 → 设置）。返回 true 表示已在页内消化。
+let _sheetBackHandler = null;
 function onSheetPop() {
+  if (_sheetBackHandler) {
+    let handled = false;
+    try { handled = _sheetBackHandler() === true; } catch {}
+    if (handled) {
+      // popstate 已消费掉一条历史；补回一条，下一次安卓返回仍先交给当前页面。
+      if (!DESKTOP_APP && sheetHistoryPushed) history.pushState({ wwSheet: 1 }, '');
+      return;
+    }
+  }
   // 安卓返回键 / 浏览器后退：先摘掉监听再关页，避免 closeSheet 里 history.back 递归
   window.removeEventListener('popstate', onSheetPop);
   sheetHistoryPushed = false;
   closeSheet();
 }
 function openSheet(title, html, cls = '') {
+  _sheetBackHandler = null;
+  kbSession = null;
+  $('#kbBackSettings')?.remove();
+  $('#sheet .sheet-head').classList.remove('kbm-head');
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
   $('#sheet').className = 'sheet ' + cls;
@@ -1299,12 +1321,16 @@ function openSheet(title, html, cls = '') {
     $('#sheet').classList.add('on');
     $('#sheetBackdrop').classList.add('on');
   });
-  $('#sheetClose').onclick = closeSheet;
+  $('#sheetClose').onclick = () => {
+    if (kbSession?.view === 'edit' && !kbLeaveDetail()) return;
+    closeSheet();
+  };
   // 移动端点击穿透保护：touchend 打开弹层后，浏览器合成的 click 会落到刚出现的遮罩上，
   // 若不加保护会立刻把弹层关掉（表现为"点了没反应"）。400ms 内的遮罩点击一律忽略。
   sheetOpenedAt = Date.now();
   $('#sheetBackdrop').onclick = (e) => {
     if (Date.now() - sheetOpenedAt < 400) { e && e.preventDefault && e.preventDefault(); return; }
+    if (kbSession?.view === 'edit' && !kbLeaveDetail()) return;
     closeSheet();
   };
   // 聊天/全屏/换装页 pet 位置不变（本身 dock 上方小卡或页面已遮住），其他弹层让 pet peek 到左边避让
@@ -1315,6 +1341,7 @@ function openSheet(title, html, cls = '') {
   document.body.classList.remove('full-open');
   if (cls.includes('chat-sheet') && !DESKTOP_APP) document.body.classList.add('chat-open');
   syncTelegramChatVisible(true);
+  linkPanelOpen = false;
   if (cls.includes('full-sheet')) {
     document.body.classList.add('full-open');
     // 全屏页接管安卓返回键：压入一条历史，返回手势/按键先关页面而不是退出 App
@@ -1331,6 +1358,9 @@ function openSheet(title, html, cls = '') {
 }
 
 function closeSheet() {
+  _sheetBackHandler = null;
+  kbSession = null;
+  linkViewer.closeLinkViewer();
   const s = $('#sheet');
   const bd = $('#sheetBackdrop');
   s.classList.remove('on');
@@ -1343,6 +1373,7 @@ function closeSheet() {
   document.body.classList.remove('more-open');
   document.body.classList.remove('full-open');
   document.body.classList.remove('ow-open');
+  linkPanelOpen = false;
   syncTelegramChatVisible(true);
   // 有压栈历史时先摘监听再后退，popstate 触发时监听已不存在，不会递归关页
   if (sheetHistoryPushed) {
@@ -4372,6 +4403,8 @@ async function boot() {
   // 把当前 LLM 配置和聊天同款人设/记忆同步到原生层，供后台 Service 直调
   syncNativePersona();
   startTelegramSync();
+  bindLinkMediaEvents();
+  setTimeout(consumeLinkPrompt, 900);
   // 从系统设置授权回来 / App 回前台：主动拉一次快照校正授权与播放状态
   document.addEventListener('visibilitychange', () => {
     syncNativePersona();
@@ -4573,6 +4606,27 @@ async function boot() {
       if (!filename || !content) return JSON.stringify({ ok: false, error: 'missing-param', note: 'filename 和 content 都不能为空' });
       // 文件名做个基础的合法性过滤
       const safeName = filename.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+      // 小游戏先验再发：静态检查 + 离屏 iframe 真跑一遍。
+      // 没通过就不落库、不进聊天，把错误和原代码回给模型修，避免把白屏当成品。
+      if (/\.html?$/i.test(safeName)) {
+        let verdict;
+        try {
+          verdict = await gameVerify.verifyGame(content);
+        } catch (e) {
+          verdict = { ok: false, stage: 'verify', errors: ['校验过程出错：' + String(e && e.message || e)] };
+        }
+        if (!verdict.ok) {
+          const errors = gameVerify.formatGameErrors(verdict.errors, 6);
+          return JSON.stringify({
+            ok: false,
+            error: 'game-verify-failed',
+            stage: verdict.stage,
+            errors,
+            code: content,
+            note: '这个游戏没通过启动校验，还没有保存，也没有发给他。请基于 code 修复后重新调用 send_file；不要只把代码贴在聊天里，也不要假装已经完成。',
+          });
+        }
+      }
       const att = { kind: 'file', name: safeName, text: content };
       addMsg(caption || '', 'her', true, [att]);
       if (caption) say(caption, 'happy', 4000, { noVoice: true });
@@ -4676,28 +4730,75 @@ async function boot() {
       const content = String(args.content || '').trim().slice(0, 8000);
       const note = String(args.note || '').trim().slice(0, 120);
       if (!title || !content) return JSON.stringify({ ok: false, error: 'missing-param', note: 'title 和 content 都不能为空' });
+      const cats = kb.listCategories();
+      const requestedCategory = String(args.category || '').trim();
+      const resolved = requestedCategory ? kb.resolveCategory(requestedCategory, cats) : { id: '', name: '未分类' };
       const cfg = brain.getBigApi() || brain.getApi();
-      const r = await kb.addDoc(note ? `${title}（${note}）` : title, content, brain.profileReady(cfg) ? cfg : null);
+      const r = await kb.addDoc(note ? `${title}（${note}）` : title, content, brain.profileReady(cfg) ? cfg : null,
+        { categoryId: resolved?.id || '', source: 'ai' });
       if (!r.ok) return JSON.stringify({ ok: false, error: 'kb-add-failed', note: r.msg || '存进知识库失败了' });
-      const parts = [`已存进知识库「${title}」`];
+      const parts = [`已存进知识库「${title}」`, `分类：${kb.categoryName(r.categoryId, cats)}`];
+      if (!resolved && requestedCategory) parts.push(`没有找到分类「${requestedCategory}」，已先放入未分类`);
       if (r.chunks) parts.push(`分 ${r.chunks} 段`);
       if (r.vectorized) parts.push('已做语义向量化');
       else if (r.embedError) parts.push('（未向量化，关键词检索兜底）');
-      return JSON.stringify({ ok: true, id: r.id, chunks: r.chunks, vectorized: r.vectorized, note: parts.join('，') });
+      return JSON.stringify({
+        ok: true, id: r.id, chunks: r.chunks, vectorized: r.vectorized,
+        categoryId: r.categoryId, categoryName: kb.categoryName(r.categoryId, cats),
+        categories: cats.map(c => ({ id: c.id, name: c.name })), note: parts.join('，'),
+      });
     }
     if (name === 'kb_list_entries') {
       try {
-        const docs = await kb.listDocs();
+        const cats = kb.listCategories();
+        if (args.id) {
+          const doc = await kb.getDoc(String(args.id));
+          if (!doc) return JSON.stringify({ ok: false, error: 'not-found', note: '找不到这个条目，先用 kb_list_entries 核对 id' });
+          const limit = 12000;
+          return JSON.stringify({
+            ok: true, categories: cats.map(c => ({ id: c.id, name: c.name })),
+            entry: {
+              id: doc.id, name: doc.name, categoryId: doc.categoryId,
+              categoryName: kb.categoryName(doc.categoryId, cats), content: doc.content.slice(0, limit),
+              truncated: doc.content.length > limit, chars: doc.chars, at: doc.at, updatedAt: doc.updatedAt,
+              daysSinceAdded: doc.daysSinceAdded, daysSinceLastHit: doc.daysSinceLastHit,
+            },
+            note: '这是资料正文，只用于查看和判断是否需要清理；你不能修改正文。需要调整分类用 kb_move_entry，删除用 kb_del_entry。',
+          });
+        }
+        const requestedCategory = String(args.category || '').trim();
+        const resolved = requestedCategory ? kb.resolveCategory(requestedCategory, cats) : null;
+        if (requestedCategory && !resolved) {
+          return JSON.stringify({ ok: false, error: 'unknown-category', categories: cats.map(c => ({ id: c.id, name: c.name })), note: '没有这个分类，请使用已有分类 id 或名称；也可以不传 category 查看全部' });
+        }
+        const query = String(args.query || '').trim().slice(0, 100);
+        const docs = await kb.listDocs({ categoryId: resolved ? resolved.id : undefined, query });
         return JSON.stringify({
           ok: true, count: docs.length,
+          categories: [{ id: '', name: '未分类' }, ...cats.map(c => ({ id: c.id, name: c.name }))],
           entries: docs.map(d => ({
-            id: d.id, name: d.name, chars: d.chars, chunks: d.chunks,
-            vectorized: d.vectorized, at: d.at,
+            id: d.id, name: d.name, categoryId: d.categoryId,
+            categoryName: kb.categoryName(d.categoryId, cats), chars: d.chars, chunks: d.chunks,
+            vectorized: d.vectorized, at: d.at, updatedAt: d.updatedAt,
+            daysSinceAdded: d.daysSinceAdded, daysSinceLastHit: d.daysSinceLastHit,
           })),
-          note: '如果想清理过期内容，用 kb_del_entry 按 id 删除',
+          note: '可传 category（id 或名称）筛选、query 搜索标题和正文、id 查看某条正文。清理过期内容用 kb_del_entry，调整分类用 kb_move_entry。',
         });
       } catch (e) {
         return JSON.stringify({ ok: false, error: 'kb-list-failed', note: String(e && e.message || e) });
+      }
+    }
+    if (name === 'kb_move_entry') {
+      const id = String(args.id || '').trim();
+      if (!id) return JSON.stringify({ ok: false, error: 'empty-id', note: 'id 不能为空，先 kb_list_entries 拿到 id' });
+      const cats = kb.listCategories();
+      const resolved = kb.resolveCategory(String(args.category || ''), cats);
+      if (!resolved) return JSON.stringify({ ok: false, error: 'unknown-category', categories: cats.map(c => ({ id: c.id, name: c.name })), note: '只能移动到已有分类或未分类，不能新建分类' });
+      try {
+        const r = await kb.updateDoc(id, { categoryId: resolved.id });
+        return JSON.stringify({ ok: true, id, categoryId: r.categoryId, categoryName: kb.categoryName(r.categoryId, cats), note: `已把「${r.name}」移到${kb.categoryName(r.categoryId, cats)}` });
+      } catch (e) {
+        return JSON.stringify({ ok: false, error: 'kb-move-failed', note: String(e && e.message || e) });
       }
     }
     if (name === 'kb_del_entry') {
@@ -4851,6 +4952,132 @@ async function boot() {
 }
 
 // ---------- settings: API / voice / memory / desktop ----------
+function promptCenterInnerHtml() {
+  const cfg = brain.getPromptConfig();
+  const scenes = brain.PROMPT_SCENE_OPTIONS;
+  return `
+    <b>人格与提示词</b>
+    <p class="sheet-sub">自定义她的称呼、性格、回复长度和工作规则。追加规则不会删除时间、记忆、知识库与工具说明；保存后对下一轮对话生效。</p>
+    <label class="field">
+      <span>自定义规则（追加到系统提示词末尾） <em id="pAppendCount">${cfg.append.length}/${brain.PROMPT_LIMITS.append}</em></span>
+      <textarea class="prompt-text" id="pAppend" rows="6" maxlength="${brain.PROMPT_LIMITS.append}" placeholder="例如：叫我哥哥；日常回复尽量不超过两行；处理 MES/PLC 点表时严格按照模板顺序，地址小数点后的 0 省略。">${esc(cfg.append)}</textarea>
+    </label>
+    <b class="set-subtitle">生效场景</b>
+    <div class="prompt-scenes">
+      ${scenes.map(s => `<label class="prompt-scene"><input type="checkbox" data-prompt-scene="${s.id}" ${cfg.scenes[s.id] ? 'checked' : ''}><span>${s.label}</span></label>`).join('')}
+    </div>
+    <p class="sheet-sub">关闭某个场景后，追加规则不会进入该场景；高级核心覆盖仍对所有这些场景生效。本地小模型只会保留精简核心和最多 1200 字追加规则。</p>
+    <details class="prompt-advanced" id="pAdvanced" ${cfg.advanced ? 'open' : ''}>
+      <summary>高级：覆盖默认核心人设</summary>
+      <div class="switch-row prompt-core-switch">
+        <div><b>启用自定义核心</b><span>只替换人设正文，不删除运行时上下文和工具安全规则。</span></div>
+        <label class="switch"><input type="checkbox" id="pCoreOn" ${cfg.advanced ? 'checked' : ''}><i></i></label>
+      </div>
+      <label class="field">
+        <span>核心人设正文 <em id="pCoreCount">${cfg.core.length}/${brain.PROMPT_LIMITS.core}</em></span>
+        <textarea class="prompt-text prompt-core" id="pCore" rows="10" maxlength="${brain.PROMPT_LIMITS.core}" ${cfg.advanced ? '' : 'disabled'} placeholder="留空并启用时仍使用默认核心。">${esc(cfg.core)}</textarea>
+      </label>
+      <div class="sheet-actions">
+        <button class="ghost" id="pFillDefault" type="button">填入当前默认核心</button>
+      </div>
+    </details>
+    <div class="sheet-actions">
+      <button class="solid" id="pSave" type="button">保存提示词</button>
+      <button class="ghost" id="pReset" type="button">恢复默认</button>
+    </div>
+    <p class="sheet-sub" id="pStatus" role="status"></p>
+    <b class="set-subtitle">最终提示词预览</b>
+    <label class="field"><span>预览场景</span><select id="pPreviewScene">
+      ${scenes.map(s => `<option value="${s.id}" ${s.id === 'chat' ? 'selected' : ''}>${s.label}</option>`).join('')}
+    </select></label>
+    <div class="sheet-actions prompt-preview-actions">
+      <button class="ghost" id="pPreviewBtn" type="button">预览当前编辑</button>
+      <button class="ghost" id="pCopyPreview" type="button">复制预览</button>
+    </div>
+    <p class="sheet-sub" id="pTokenCount"></p>
+    <pre class="prompt-preview" id="pPreview">点击“预览当前编辑”查看实际提示词结构。预览不调用模型、不消耗 API 次数；动态记忆和知识库内容以实际请求为准。</pre>
+  `;
+}
+
+function promptDraftFromUi() {
+  const cfg = brain.getPromptConfig();
+  const scenes = { ...cfg.scenes };
+  $$('#promptCenterCard [data-prompt-scene]').forEach(el => { scenes[el.dataset.promptScene] = el.checked; });
+  return {
+    version: 1,
+    append: $('#pAppend').value,
+    advanced: $('#pCoreOn').checked,
+    core: $('#pCore').value,
+    scenes,
+  };
+}
+
+function bindPromptCenter() {
+  const append = $('#pAppend');
+  const core = $('#pCore');
+  const updateCounts = () => {
+    $('#pAppendCount').textContent = `${append.value.length}/${brain.PROMPT_LIMITS.append}`;
+    $('#pCoreCount').textContent = `${core.value.length}/${brain.PROMPT_LIMITS.core}`;
+  };
+  append.oninput = updateCounts;
+  core.oninput = updateCounts;
+  updateCounts();
+  $('#pCoreOn').onchange = () => {
+    core.disabled = !$('#pCoreOn').checked;
+    if ($('#pCoreOn').checked && !core.value.trim()) core.value = brain.getDefaultPromptCore();
+    updateCounts();
+  };
+  $('#pFillDefault').onclick = () => {
+    core.value = brain.getDefaultPromptCore();
+    updateCounts();
+    $('#pStatus').textContent = '已填入默认核心；保存后才会生效。';
+  };
+  $('#pSave').onclick = () => {
+    try {
+      brain.savePromptConfig(promptDraftFromUi());
+      syncNativePersona();
+      $('#pStatus').textContent = '已保存并同步。主聊天下一轮生效，安卓后台与 Telegram 会同步更新。';
+      toast('提示词已保存');
+    } catch {
+      $('#pStatus').textContent = '保存失败：本机存储空间可能不足或被浏览器禁用。请缩短内容后重试。';
+      toast('提示词保存失败');
+    }
+  };
+  $('#pReset').onclick = async () => {
+    if (!confirm('确定清空追加规则和自定义核心，恢复全部默认提示词吗？')) return;
+    brain.resetPromptConfig();
+    syncNativePersona();
+    $('#promptCenterCard').innerHTML = promptCenterInnerHtml();
+    bindPromptCenter();
+    toast('已恢复默认提示词');
+  };
+  const renderPreview = () => {
+    const scene = $('#pPreviewScene').value;
+    const text = brain.previewSystemPrompt(scene, promptDraftFromUi());
+    $('#pPreview').textContent = text;
+    $('#pTokenCount').textContent = `约 ${brain.estimatePromptTokens(text)} tokens；字符数 ${text.length}。仅为估算，实际以模型分词器为准。`;
+  };
+  $('#pPreviewBtn').onclick = renderPreview;
+  $('#pPreviewScene').onchange = renderPreview;
+  $('#pCopyPreview').onclick = async () => {
+    const text = $('#pPreview').textContent || '';
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('预览已复制');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      toast('预览已复制');
+    }
+  };
+}
+
 function memListHtml() {
   const mem = brain.getMem();
   if (!mem.length) return '<p class="sheet-foot">她还没记下关于你的事。聊天时说说你自己，或者讲"记住……"。</p>';
@@ -5008,6 +5235,9 @@ function openSettings() {
       </div>
       <div class="chip-row" id="sceneChips">${SCENES.map(s => `<button class="chip-toggle${s.id === scene ? ' on' : ''}" data-scene="${s.id}">${s.cn}</button>`).join('')}</div>
     </div>
+    <div class="set-block" id="promptCenterCard">
+      ${promptCenterInnerHtml()}
+    </div>
     <div class="set-block">
       <b>AI 模型</b>
       <p class="sheet-sub">可添加多个 OpenAI 兼容接口（DeepSeek、Moonshot、智谱、PocketPal、MNN、Ollama 都行），聊天里随时切换。本地小模型允许空 Key，只做短文字聊天与故障兜底，不接收图片、文件、知识库向量或工具任务。都不配就用本地规则回复，不联网。</p>
@@ -5116,19 +5346,14 @@ function openSettings() {
       </div>
       <b class="set-subtitle">知识库</b>
       <p class="sheet-sub">把资料交给她：你提问时她会先检索这里，再结合资料回答。支持 txt / md / 代码 / CSV / PDF / Word(docx)，全部存在本机。</p>
-      <div id="kbList"></div>
-      <div class="sheet-actions">
-        <button class="ghost" id="kbAddFile">添加文件</button>
-        <button class="ghost" id="kbAddText">粘贴文本</button>
-      </div>
-      <div id="kbTextForm" hidden>
-        <label class="field"><span>标题</span><input id="kbTitle" placeholder="如：我的作息表"></label>
-        <textarea id="kbText" rows="6" placeholder="把文字粘贴到这里…"></textarea>
-        <div class="sheet-actions"><button class="ghost" id="kbTextSave">存入知识库</button></div>
+      <div class="kbm-settings-entry">
+        <span id="kbSettingsCount">正在读取知识库…</span>
+        <button class="solid" id="kbOpenManager">管理知识库 · 分类 / 搜索 / 编辑</button>
       </div>
     </div>
   `, 'settings-sheet full-sheet');
 
+  bindPromptCenter();
   bindModelList();
   bindTelegramSettings();
   const saveRouting = () => {
@@ -5203,35 +5428,8 @@ function openSettings() {
     toast(r.msg);
   };
 
-  renderKbList();
-  $('#kbAddFile').onclick = async () => {
-    const files = await pickFiles(FILE_ACCEPT, true);
-    for (const f of files) {
-      if (f.size > 20 * 1024 * 1024) { toast(f.name + ' 超过 20MB，太大了'); continue; }
-      toast('正在读 ' + f.name + '…');
-      try {
-        const { text } = await readFileText(f, 200000);
-        const cfg = brain.getBigApi() || brain.getApi();
-        if (cfg.embedModel && brain.profileReady(cfg)) toast('正在向量化 ' + f.name + '…');
-        const r = await kb.addDoc(f.name, text, brain.profileReady(cfg) ? cfg : null);
-        if (!r.ok) { toast(r.msg); continue; }
-        toast(`《${f.name}》已入库：${r.chunks} 段 · ${r.vectorized ? '向量检索' : '关键词检索'}`);
-      } catch (e) { toast(String((e && e.message) || e)); }
-    }
-    renderKbList();
-  };
-  $('#kbAddText').onclick = () => { $('#kbTextForm').hidden = !$('#kbTextForm').hidden; };
-  $('#kbTextSave').onclick = async () => {
-    const title = $('#kbTitle').value.trim() || '未命名资料';
-    const text = $('#kbText').value.trim();
-    if (!text) return toast('先粘贴点内容');
-    const cfg = brain.getBigApi() || brain.getApi();
-    const r = await kb.addDoc(title, text, brain.profileReady(cfg) ? cfg : null);
-    toast(r.ok ? (r.vectorized ? '已入库，语义检索就绪' : '已入库，用关键词检索') : r.msg);
-    $('#kbTitle').value = ''; $('#kbText').value = '';
-    $('#kbTextForm').hidden = true;
-    renderKbList();
-  };
+  refreshKbSettingsCount();
+  $('#kbOpenManager').onclick = () => openKbManager($('#sheetBody').scrollTop || 0);
   $('#voiceSwitch').onchange = e => {
     voiceOn = e.target.checked; store.set('voice', voiceOn);
     toast(voiceOn ? '语音已开' : '语音已关');
@@ -5775,28 +5973,1312 @@ function bindModelList() {
   });
 }
 
-async function renderKbList() {
-  const wrap = $('#kbList');
-  if (!wrap) return;
-  let docs = [];
-  try { docs = await kb.listDocs(); } catch {}
-  if (!docs.length) {
-    wrap.innerHTML = '<p class="sheet-foot">知识库还是空的。添加文件或粘贴文本，她回答问题时会先查这里。</p>';
-    return;
+async function refreshKbSettingsCount() {
+  const el = $('#kbSettingsCount');
+  if (!el) return;
+  try {
+    const docs = await kb.listDocs();
+    el.textContent = `共 ${docs.length} 条资料 · ${kb.listCategories().length} 个分类`;
+  } catch {
+    el.textContent = '暂时无法读取知识库';
   }
-  wrap.innerHTML = '<ul class="kb-list">' + docs.map(d => `
-    <li>
-      <div class="m-info"><b>${esc(d.name)}</b><span>${d.chunks} 段 · ${d.vectorized ? '向量检索' : '关键词检索'}</span></div>
-      <button data-kbdel="${d.id}" aria-label="从知识库删除">×</button>
-    </li>`).join('') + '</ul>';
-  $$('#kbList [data-kbdel]').forEach(b => {
-    b.onclick = async () => {
-      await kb.delDoc(b.dataset.kbdel);
-      renderKbList();
-      toast('已从知识库移除');
+}
+
+// ---------- 知识库独立管理页 ----------
+const KB_ALL = 'all';
+const KB_NONE = 'uncategorized';
+
+function kbCfg() {
+  const cfg = brain.getBigApi() || brain.getApi();
+  return brain.profileReady(cfg) ? cfg : null;
+}
+
+function kbDate(ts) {
+  if (!ts) return '';
+  const d = new Date(ts), now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay
+    ? `今天 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function kbCategoryOptions(cats, selected) {
+  return `<option value=""${!selected ? ' selected' : ''}>未分类</option>` + cats.map(c =>
+    `<option value="${esc(c.id)}"${selected === c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
+}
+
+function kbCategoryMatches(categoryId, filter) {
+  if (!filter || filter === KB_ALL) return true;
+  if (filter === KB_NONE) return !categoryId;
+  return categoryId === filter;
+}
+
+async function openKbManager(settingsScroll = 0) {
+  openSheet('知识库', '<div class="kbm-root" id="kbmRoot"><p class="sheet-sub">正在读取资料…</p></div>', 'kb-manager-sheet full-sheet');
+  kbSession = {
+    view: 'list', filter: KB_ALL, query: '', cats: kb.listCategories(),
+    docs: [], matched: [], detail: null, busy: false, searchTimer: 0, detailRequest: 0, searchComposing: false, renamingCat: '',
+    request: 0, settingsScroll: settingsScroll || 0,
+  };
+  const head = $('#sheet .sheet-head');
+  head.classList.add('kbm-head');
+  const back = document.createElement('button');
+  back.id = 'kbBackSettings';
+  back.className = 'kbm-back';
+  back.type = 'button';
+  back.setAttribute('aria-label', '返回设置');
+  back.textContent = '‹';
+  back.onclick = () => {
+    const s = kbSession;
+    if (!s || s.busy) return;
+    if (s.view === 'detail' || s.view === 'edit') { if (kbLeaveDetail()) showKbList(); }
+    else if (s.view === 'cats') { s.view = 'list'; s.renamingCat = ''; renderKbManager(); }
+    else closeKbManagerToSettings();
+  };
+  head.insertBefore(back, head.firstChild);
+  _sheetBackHandler = () => {
+    const s = kbSession;
+    if (!s) return false;
+    if (s.busy) return true;
+    if (s.view === 'edit' || s.view === 'detail') {
+      if (!kbLeaveDetail()) return true;
+      showKbList();
+      return true;
+    }
+    if (s.view === 'cats') {
+      s.view = 'list';
+      renderKbManager();
+      return true;
+    }
+    if (document.activeElement?.id === 'kbSearch') document.activeElement.blur();
+    closeKbManagerToSettings();
+    return true;
+  };
+  await refreshKbDocs();
+}
+
+async function closeKbManagerToSettings() {
+  const scroll = kbSession?.settingsScroll || 0;
+  kbSession = null;
+  _sheetBackHandler = null;
+  openSettings();
+  requestAnimationFrame(() => { const body = $('#sheetBody'); if (body) body.scrollTop = scroll; });
+}
+
+async function refreshKbDocs() {
+  const s = kbSession;
+  if (!s) return;
+  const request = ++s.request;
+  let matched;
+  try {
+    matched = await kb.listDocs({ query: s.query });
+  } catch (e) {
+    matched = [];
+    toast('读取知识库失败：' + String((e && e.message) || e));
+  }
+  // 快速切换分类/搜索时，只允许最后一次请求写回界面状态。
+  if (request !== s.request || kbSession !== s) return;
+  s.matched = matched;
+  s.docs = matched.filter(d => kbCategoryMatches(d.categoryId, s.filter));
+  renderKbManager();
+}
+
+function renderKbManager() {
+  const s = kbSession;
+  const root = $('#kbmRoot');
+  if (!s || !root) return;
+  $('#sheetTitle').textContent = s.view === 'detail' ? '资料详情' : s.view === 'edit' ? '编辑资料' : s.view === 'cats' ? '分类管理' : '知识库';
+  if (s.view === 'detail' || s.view === 'edit') renderKbDetail();
+  else if (s.view === 'cats') renderKbCategories();
+  else renderKbListManager();
+}
+
+async function showKbDetail(id, edit = false) {
+  const s = kbSession;
+  if (!s || s.busy) return;
+  clearTimeout(s.searchTimer);
+  const request = ++s.detailRequest;
+  try {
+    const detail = await kb.getDoc(id);
+    if (!detail) return toast('这条资料已经不存在了');
+    if (kbSession !== s || request !== s.detailRequest || s.view !== 'list') return;
+    s.detail = detail;
+    s.view = edit ? 'edit' : 'detail';
+    renderKbManager();
+  } catch (e) { toast(String((e && e.message) || e)); }
+}
+
+function kbLeaveDetail() {
+  const s = kbSession;
+  if (!s) return true;
+  if (s.view !== 'edit') return true;
+  const title = $('#kbEditTitle')?.value.trim() || '';
+  const content = $('#kbEditContent')?.value || '';
+  const categoryId = $('#kbEditCategory')?.value || '';
+  const original = s.detail;
+  const changed = title !== original.name || content !== original.content || categoryId !== original.categoryId;
+  return !changed || confirm('放弃这次未保存的修改？');
+}
+
+function showKbList() {
+  const s = kbSession;
+  if (!s) return;
+  clearTimeout(s.searchTimer);
+  s.detailRequest++;
+  s.view = 'list';
+  s.detail = null;
+  renderKbManager();
+}
+
+function renderKbListManager() {
+  const s = kbSession;
+  const root = $('#kbmRoot');
+  const counts = new Map();
+  let uncategorized = 0;
+  for (const d of s.matched) {
+    counts.set(d.categoryId, (counts.get(d.categoryId) || 0) + 1);
+    if (!d.categoryId) uncategorized++;
+  }
+  const total = s.docs.length;
+  const matchedTotal = s.matched.length;
+  const active = document.activeElement;
+  const searchWasFocused = active?.id === 'kbSearch';
+  const searchSelection = searchWasFocused ? [active.selectionStart, active.selectionEnd] : null;
+  const chip = (id, label, count) => `<button type="button" class="kbm-chip${s.filter === id ? ' on' : ''}" data-kbfilter="${esc(id)}">${esc(label)}<span>${count}</span></button>`;
+  root.innerHTML = `
+    <div class="kbm-search-wrap">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+      <input id="kbSearch" type="search" value="${esc(s.query)}" placeholder="搜索标题或正文" autocomplete="off" autocapitalize="off">
+      ${s.query ? '<button type="button" id="kbSearchClear" aria-label="清空搜索">×</button>' : ''}
+    </div>
+    <div class="kbm-cats">
+      ${chip(KB_ALL, '全部', matchedTotal)}
+      ${chip(KB_NONE, '未分类', uncategorized)}
+      ${s.cats.map(c => chip(c.id, c.name, counts.get(c.id) || 0)).join('')}
+      <button type="button" class="kbm-chip kbm-cat-manage" id="kbManageCats">管理分类</button>
+    </div>
+    <div class="kbm-toolbar">
+      <span>${s.query || s.filter !== KB_ALL ? `当前 ${total} 条` : `共 ${total} 条资料`}</span>
+      <div><button type="button" class="kbm-text-btn" id="kbAddText">＋ 文本</button><button type="button" class="kbm-text-btn" id="kbAddFile">＋ 文件</button></div>
+    </div>
+    <div class="kbm-file-cat"><span>文件导入到</span><select id="kbFileCategory" aria-label="导入文件的分类">${kbCategoryOptions(s.cats, s.filter !== KB_ALL && s.filter !== KB_NONE ? s.filter : '')}</select></div>
+    <div id="kbTextForm" class="kbm-editor kbm-add-form" hidden>
+      <label class="field"><span>标题</span><input id="kbTitle" maxlength="60" placeholder="如：我的作息表"></label>
+      <label class="field"><span>分类</span><select id="kbNewCategory">${kbCategoryOptions(s.cats, s.filter !== KB_ALL && s.filter !== KB_NONE ? s.filter : '')}</select></label>
+      <textarea id="kbText" rows="7" maxlength="200000" placeholder="把文字粘贴到这里…"></textarea>
+      <div class="sheet-actions">
+        <button class="solid" id="kbTextSave">存入知识库</button>
+        <button class="ghost" id="kbTextCancel">取消</button>
+      </div>
+    </div>
+    <div class="kbm-list" id="kbList">
+      ${s.docs.length ? s.docs.map(d => `
+        <article class="kbm-card" data-kbopen="${esc(d.id)}" role="button" tabindex="0">
+          <div class="kbm-card-top"><b>${esc(d.name)}</b><span class="kbm-chevron">›</span></div>
+          <p>${esc(d.preview || '（没有可显示的正文）')}</p>
+          <div class="kbm-meta">
+            <span>${esc(kb.categoryName(d.categoryId, s.cats))}</span>
+            <span>${d.chars || 0} 字 · ${d.chunks} 段</span>
+            <span>${d.vectorized ? '语义检索' : '关键词检索'}</span>
+            <span>${esc(kbDate(d.updatedAt))}</span>
+          </div>
+        </article>`).join('') : `
+        <div class="kbm-empty">
+          <b>${s.query ? '没有找到匹配资料' : s.filter === KB_ALL ? '知识库还是空的' : '这个分类还没有资料'}</b>
+          <p>${s.query ? '换个关键词，或清空搜索后再试。' : '添加文件或粘贴文本，她回答问题时会先查这里。'}</p>
+        </div>`}
+    </div>`;
+
+  const search = $('#kbSearch');
+  if (searchWasFocused) {
+    search.focus({ preventScroll: true });
+    try { search.setSelectionRange(searchSelection[0], searchSelection[1]); } catch {}
+  }
+  search.addEventListener('compositionstart', () => {
+    s.searchComposing = true;
+    clearTimeout(s.searchTimer);
+  });
+  search.addEventListener('compositionend', () => {
+    s.searchComposing = false;
+    clearTimeout(s.searchTimer);
+    s.query = search.value.trim();
+    refreshKbDocs();
+  });
+  search.oninput = () => {
+    clearTimeout(s.searchTimer);
+    if (s.searchComposing || search.isComposing) return;
+    s.searchTimer = setTimeout(() => {
+      if (kbSession !== s || s.searchComposing) return;
+      s.query = search.value.trim();
+      refreshKbDocs();
+    }, 180);
+  };
+  $('#kbSearchClear')?.addEventListener('click', () => {
+    s.query = '';
+    renderKbManager();
+    refreshKbDocs();
+    $('#kbSearch')?.focus();
+  });
+  $$('#kbmRoot [data-kbfilter]').forEach(b => {
+    b.onclick = () => { s.filter = b.dataset.kbfilter; refreshKbDocs(); };
+  });
+  $('#kbManageCats').onclick = () => { s.view = 'cats'; renderKbManager(); };
+  $('#kbAddText').onclick = () => {
+    const form = $('#kbTextForm');
+    form.hidden = !form.hidden;
+    if (!form.hidden) setTimeout(() => $('#kbTitle')?.focus(), 50);
+  };
+  $('#kbTextCancel').onclick = () => { $('#kbTextForm').hidden = true; };
+  $('#kbTextSave').onclick = () => saveKbNewText();
+  $('#kbAddFile').onclick = () => importKbFiles();
+  $$('#kbList [data-kbopen]').forEach(card => {
+    const open = () => showKbDetail(card.dataset.kbopen);
+    card.onclick = open;
+    card.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
+  });
+}
+
+async function saveKbNewText() {
+  const s = kbSession;
+  if (!s || s.busy) return;
+  const titleEl = $('#kbTitle'), textEl = $('#kbText'), catEl = $('#kbNewCategory');
+  const title = titleEl.value.trim() || '未命名资料';
+  const text = textEl.value.trim();
+  if (!text) return toast('先粘贴点内容');
+  s.busy = true;
+  const btn = $('#kbTextSave');
+  if (btn) { btn.disabled = true; btn.textContent = '正在保存…'; }
+  try {
+    const r = await kb.addDoc(title, text, kbCfg(), { categoryId: catEl.value, source: 'manual' });
+    if (!r.ok) return toast(r.msg || '保存失败');
+    s.filter = r.categoryId || KB_NONE;
+    s.query = '';
+    toast(r.vectorized ? '已入库，语义检索就绪' : '已保存，使用关键词检索');
+    await refreshKbDocs();
+    if (kbSession === s) { const form = $('#kbTextForm'); if (form) form.hidden = true; }
+    refreshKbSettingsCount();
+  } catch (e) {
+    toast(String((e && e.message) || e));
+  } finally {
+    s.busy = false;
+    if (btn?.isConnected) { btn.disabled = false; btn.textContent = '存入知识库'; }
+  }
+}
+
+async function importKbFiles() {
+  const s = kbSession;
+  if (!s || s.busy) return;
+  const files = await pickFiles(FILE_ACCEPT, true);
+  if (!files?.length || kbSession !== s) return;
+  const select = $('#kbFileCategory');
+  const categoryId = select?.value || '';
+  s.busy = true;
+  try {
+    for (const f of files) {
+      if (f.size > 20 * 1024 * 1024) { toast(f.name + ' 超过 20MB，太大了'); continue; }
+      toast('正在读 ' + f.name + '…');
+      try {
+        const { text } = await readFileText(f, 200000);
+        const cfg = kbCfg();
+        if (cfg?.embedModel) toast('正在向量化 ' + f.name + '…');
+        const r = await kb.addDoc(f.name, text, cfg, { categoryId, source: 'file' });
+        if (!r.ok) { toast(r.msg); continue; }
+        toast(`《${f.name}》已入库：${r.chunks} 段 · ${r.vectorized ? '向量检索' : '关键词检索'}`);
+      } catch (e) { toast(String((e && e.message) || e)); }
+    }
+    s.filter = categoryId || KB_ALL;
+    await refreshKbDocs();
+    refreshKbSettingsCount();
+  } finally {
+    s.busy = false;
+  }
+}
+
+function renderKbDetail() {
+  const s = kbSession;
+  const d = s.detail;
+  const root = $('#kbmRoot');
+  if (!d || !root) return;
+  const editing = s.view === 'edit';
+  if (editing) {
+    root.innerHTML = `
+      <div class="kbm-editor">
+        <label class="field"><span>标题</span><input id="kbEditTitle" maxlength="60" value="${esc(d.name)}"></label>
+        <label class="field"><span>分类</span><select id="kbEditCategory">${kbCategoryOptions(s.cats, d.categoryId)}</select></label>
+        <label class="field"><span>正文 <em>修改正文后会重新分块和检索</em></span><textarea id="kbEditContent" rows="16" maxlength="200000">${esc(d.content)}</textarea></label>
+        <div class="sheet-actions">
+          <button class="solid" id="kbEditSave">保存</button>
+          <button class="ghost" id="kbEditCancel">取消</button>
+        </div>
+        <div class="sheet-actions"><button class="kbm-danger" id="kbDetailDelete">删除这条资料</button></div>
+      </div>`;
+    $('#kbEditCancel').onclick = () => { if (kbLeaveDetail()) { s.view = 'detail'; renderKbManager(); } };
+    $('#kbEditSave').onclick = () => saveKbDetail();
+  } else {
+    root.innerHTML = `
+      <div class="kbm-detail">
+        <div class="kbm-detail-title"><h2>${esc(d.name)}</h2><span>${esc(kb.categoryName(d.categoryId, s.cats))}</span></div>
+        <div class="kbm-meta">
+          <span>${d.chars || 0} 字 · ${d.chunks} 段</span>
+          <span>${d.vectorized ? '语义检索' : '关键词检索'}</span>
+          <span>更新于 ${esc(kbDate(d.updatedAt))}</span>
+        </div>
+        ${d.legacyContent ? '<p class="kbm-legacy-tip">旧版资料只保存了分块，以下为按顺序合并的正文，可能存在少量重复；编辑保存后会保留完整原文。</p>' : ''}
+        ${d.embedError ? `<p class="kbm-legacy-tip">向量模型本次不可用（${esc(d.embedError)}），资料已保存，可使用关键词检索。</p>` : ''}
+        <pre class="kbm-content">${esc(d.content || '（没有可显示的正文）')}</pre>
+        <div class="sheet-actions">
+          <button class="solid" id="kbDetailEdit">编辑</button>
+          <button class="ghost" id="kbDetailMove">调整分类</button>
+        </div>
+        <label class="field kbm-move-field" id="kbMoveField" hidden><span>移动到分类</span><select id="kbMoveCategory">${kbCategoryOptions(s.cats, d.categoryId)}</select></label>
+        <div class="sheet-actions" id="kbMoveActions" hidden><button class="solid" id="kbMoveSave">确认移动</button><button class="ghost" id="kbMoveCancel">取消</button></div>
+        <div class="sheet-actions"><button class="kbm-danger" id="kbDetailDelete">删除这条资料</button></div>
+      </div>`;
+    $('#kbDetailEdit').onclick = () => { s.view = 'edit'; renderKbManager(); };
+    $('#kbDetailMove').onclick = () => {
+      $('#kbMoveField').hidden = false;
+      $('#kbMoveActions').hidden = false;
+    };
+    $('#kbMoveCancel').onclick = () => {
+      $('#kbMoveField').hidden = true;
+      $('#kbMoveActions').hidden = true;
+    };
+    $('#kbMoveSave').onclick = () => moveKbDetail();
+  }
+  $('#kbDetailDelete').onclick = () => deleteKbDoc(d.id, d.name);
+}
+
+async function saveKbDetail() {
+  const s = kbSession;
+  if (!s || s.busy || !s.detail) return;
+  const name = $('#kbEditTitle')?.value.trim();
+  const content = $('#kbEditContent')?.value;
+  const categoryId = $('#kbEditCategory')?.value || '';
+  if (!name) return toast('标题不能为空');
+  if (!content?.trim()) return toast('正文不能为空');
+  s.busy = true;
+  const btn = $('#kbEditSave');
+  if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+  try {
+    const r = await kb.updateDoc(s.detail.id, { name, content, categoryId }, kbCfg());
+    s.detail = r;
+    s.view = 'detail';
+    toast(r.vectorized ? '已保存并完成语义索引' : '已保存，使用关键词检索');
+    await refreshKbDocs();
+    if (kbSession === s && s.view === 'detail') renderKbManager();
+    refreshKbSettingsCount();
+  } catch (e) {
+    toast(String((e && e.message) || e));
+  } finally {
+    s.busy = false;
+    if (btn?.isConnected) { btn.disabled = false; btn.textContent = '保存'; }
+  }
+}
+
+async function moveKbDetail() {
+  const s = kbSession;
+  if (!s || s.busy || !s.detail) return;
+  const categoryId = $('#kbMoveCategory')?.value || '';
+  s.busy = true;
+  try {
+    const r = await kb.updateDoc(s.detail.id, { categoryId });
+    s.detail = r;
+    toast('分类已调整');
+    await refreshKbDocs();
+    if (kbSession === s) renderKbManager();
+  } catch (e) { toast(String((e && e.message) || e)); }
+  finally { s.busy = false; }
+}
+
+async function deleteKbDoc(id, name) {
+  const s = kbSession;
+  if (!s || s.busy) return;
+  if (!confirm(`确定删除《${name}》？删除后不会再被检索到，且不能恢复。`)) return;
+  s.busy = true;
+  try {
+    await kb.delDoc(id);
+    toast('已从知识库移除');
+    s.detail = null;
+    s.view = 'list';
+    await refreshKbDocs();
+    refreshKbSettingsCount();
+  } catch (e) { toast(String((e && e.message) || e)); }
+  finally { s.busy = false; }
+}
+
+function renderKbCategories() {
+  const s = kbSession;
+  const root = $('#kbmRoot');
+  if (!s || !root) return;
+  root.innerHTML = `
+    <p class="sheet-sub">分类只用于整理和筛选。删除分类时，其中的资料会移到「未分类」，不会删除正文。</p>
+    <div class="kbm-cat-list">
+      ${s.cats.map(c => s.renamingCat === c.id ? `
+        <div class="kbm-cat-row editing" data-kbcat="${esc(c.id)}">
+          <input id="kbRenameCatInput" maxlength="16" value="${esc(c.name)}" aria-label="分类名称">
+          <div><button type="button" data-kbcat-rename-save="${esc(c.id)}">保存</button><button type="button" data-kbcat-rename-cancel="${esc(c.id)}">取消</button></div>
+        </div>` : `
+        <div class="kbm-cat-row" data-kbcat="${esc(c.id)}">
+          <b>${esc(c.name)}</b>
+          <div><button type="button" data-kbcat-rename="${esc(c.id)}">重命名</button><button type="button" class="danger" data-kbcat-delete="${esc(c.id)}">删除</button></div>
+        </div>`).join('')}
+    </div>
+    <div class="kbm-cat-add">
+      <input id="kbNewCatName" maxlength="16" placeholder="新分类名称，如：健康记录">
+      <button class="solid" id="kbAddCategory">新增分类</button>
+    </div>
+    <div class="sheet-actions"><button class="ghost" id="kbCatsDone">完成</button></div>`;
+  $('#kbCatsDone').onclick = () => { s.view = 'list'; renderKbManager(); };
+  $('#kbAddCategory').onclick = () => {
+    const input = $('#kbNewCatName');
+    try {
+      kb.createCategory(input.value);
+      s.cats = kb.listCategories();
+      renderKbCategories();
+      refreshKbSettingsCount();
+    } catch (e) { toast(String((e && e.message) || e)); }
+  };
+  $$('#kbmRoot [data-kbcat-rename]').forEach(btn => {
+    btn.onclick = () => {
+      s.renamingCat = btn.dataset.kbcatRename;
+      renderKbCategories();
+      setTimeout(() => {
+        const input = $('#kbRenameCatInput');
+        input?.focus();
+        input?.select();
+      }, 30);
+    };
+  });
+  $$('#kbmRoot [data-kbcat-rename-cancel]').forEach(btn => {
+    btn.onclick = () => { s.renamingCat = ''; renderKbCategories(); };
+  });
+  const saveRename = id => {
+    const input = $('#kbRenameCatInput');
+    if (!input) return;
+    try {
+      kb.renameCategory(id, input.value);
+      s.cats = kb.listCategories();
+      s.renamingCat = '';
+      renderKbCategories();
+      refreshKbSettingsCount();
+    } catch (e) { toast(String((e && e.message) || e)); }
+  };
+  $$('#kbmRoot [data-kbcat-rename-save]').forEach(btn => {
+    btn.onclick = () => saveRename(btn.dataset.kbcatRenameSave);
+  });
+  $('#kbRenameCatInput')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); saveRename(s.renamingCat); }
+  });
+  $$('#kbmRoot [data-kbcat-delete]').forEach(btn => {
+    btn.onclick = async () => {
+      const cat = s.cats.find(c => c.id === btn.dataset.kbcatDelete);
+      if (!cat || s.busy) return;
+      if (!confirm(`删除分类「${cat.name}」？该分类下的资料会移到「未分类」，不会被删除。`)) return;
+      s.busy = true;
+      try {
+        const moved = await kb.deleteCategory(cat.id);
+        s.cats = kb.listCategories();
+        if (s.filter === cat.id) s.filter = KB_NONE;
+        toast(moved ? `分类已删除，${moved} 条资料已移到未分类` : '分类已删除');
+        await refreshKbDocs();
+        if (kbSession === s) { s.view = 'cats'; renderKbCategories(); }
+        refreshKbSettingsCount();
+      } catch (e) { toast(String((e && e.message) || e)); }
+      finally { s.busy = false; }
     };
   });
 }
+
+// ---------- 设备互联（第一阶段：配对 + 双向任务；远控画面后续接入） ----------
+let linkSnapshot = null;
+let linkPanelOpen = false;
+let linkBusy = false;
+let linkUnsubDesktop = null;
+let linkUnsubPhone = null;
+let linkPendingPromptBusy = false;
+let linkMediaState = null;
+let linkIncomingOffers = [];
+let linkOutgoingOffers = new Set();
+let linkOfferFiles = new Map();
+let linkTransfers = [];
+let linkReceived = store.get('linkReceived', []);
+let linkRelayUnsub = null;
+let linkPresentation = null;
+let linkContinuity = null;
+let linkLocalMediaState = null;
+let linkPresentationSession = { active: false, file: null, page: 1, pages: 0, leader: false, deviceId: '' };
+
+function linkFmtTime(ms) {
+  const n = Math.max(0, Math.round(Number(ms) / 1000) || 0);
+  return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
+}
+
+function linkMediaCardHtml() {
+  const m = linkMediaState;
+  if (!m) return '<p class="sheet-sub">读取当前媒体会话…需要通知使用权；没有播放时只显示“无活动会话”。</p>';
+  return `<div class="link-now">
+    <div class="link-now-info"><b>${esc(m.title || '未知内容')}</b><span>${esc(m.appName || m.appPkg || '未知 App')}${m.artist ? ' · ' + esc(m.artist) : ''}</span>
+    <small>${m.state === 'playing' ? '播放中' : m.state === 'paused' ? '已暂停' : '状态未知'} · ${linkFmtTime(m.position)} / ${linkFmtTime(m.duration)}</small></div>
+    <div class="link-media-controls"><button data-media="previous" aria-label="上一首">⏮</button><button data-media="play-pause" class="main" aria-label="播放或暂停">${m.state === 'playing' ? '⏸' : '▶'}</button><button data-media="next" aria-label="下一首">⏭</button></div>
+  </div>
+  <p class="sheet-sub">这里只能同步系统公开的标题、进度和播放控制，不能直接搬运任意 App 的画面、声音或 DRM 内容。要实际接续播放，请选择本地视频、音乐或图片。</p>`;
+}
+
+function linkOffersHtml() {
+  if (!linkIncomingOffers.length) return '';
+  return linkIncomingOffers.map(o => `<div class="link-offer" data-offer="${esc(o.offerId)}">
+    <div><b>${esc(o.name)}</b><span>${linkMedia.formatBytes(o.size)} · ${o.direction === 'in' ? (esc(o.deviceName || '手机发来')) : '等待对方接收'}</span></div>
+    ${o.direction === 'in' ? `<div class="link-offer-actions"><button class="ghost mini" data-offer-reject="${esc(o.offerId)}">拒绝</button><button class="solid mini" data-offer-accept="${esc(o.offerId)}">接收</button></div>` : '<span class="link-wait">等待确认…</span>'}
+  </div>`).join('');
+}
+
+function linkTransfersHtml() {
+  if (!linkTransfers.length && !linkReceived.length) return '<p class="sheet-sub link-empty">还没有传输过文件。</p>';
+  const active = linkTransfers.map(t => `<div class="link-transfer"><div><b>${esc(t.name)}</b><span>${esc(t.status || '')}${t.total ? ' · ' + Math.round(100 * t.done / t.total) + '%' : ''}</span></div><progress max="100" value="${t.total ? Math.min(100, 100 * t.done / t.total) : 0}"></progress></div>`).join('');
+  const recent = linkReceived.slice(0, 8).map((f, i) => `<div class="link-received-row"><div><b>${esc(f.name)}</b><span>${linkMedia.formatBytes(f.size)} · ${f.kind || '文件'}</span></div>${isElectron && f.kind === 'ppt' ? `<button class="ghost mini" data-link-convert-received="${i}">转 PDF 演示</button>` : ''}<button class="ghost mini" data-link-open-received="${i}">打开</button></div>`).join('');
+  return active + recent;
+}
+
+function saveLinkReceived() {
+  linkReceived = linkReceived.slice(0, 30);
+  store.set('linkReceived', linkReceived);
+}
+
+function rememberReceived(file) {
+  const row = {
+    id: file.requestId || file.fileId || '',
+    name: file.name || '接收的文件',
+    path: file.path || '',
+    url: file.url || '',
+    size: file.size || 0,
+    mime: file.mime || '',
+    kind: linkMedia.kindOf(file.name || '', file.mime),
+    at: Date.now(),
+  };
+  linkReceived.unshift(row);
+  saveLinkReceived();
+  return row;
+}
+
+function renderLinkMediaPanel() {
+  if (!linkPanelOpen || !$('#linkMediaCard')) return;
+  $('#linkMediaCard').innerHTML = linkMediaCardHtml();
+  $$('[data-media]').forEach(btn => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const r = await linkMedia.mediaStatus(btn.dataset.media, linkMediaState?.position || 0);
+      if (r.state) { linkMediaState = r.state; renderLinkMediaPanel(); }
+      else toast(r.error === 'notification-permission-required' ? '请先在媒体陪伴里授予通知使用权' : '当前没有可控制的媒体会话');
+      btn.disabled = false;
+    };
+  });
+  const offers = $('#linkOffers');
+  if (offers) offers.innerHTML = linkOffersHtml();
+  $$('[data-offer-accept]').forEach(btn => { btn.onclick = () => acceptLinkOffer(btn.dataset.offerAccept, true); });
+  $$('[data-offer-reject]').forEach(btn => { btn.onclick = () => acceptLinkOffer(btn.dataset.offerReject, false); });
+  const transfers = $('#linkTransfers');
+  if (transfers) transfers.innerHTML = linkTransfersHtml();
+  $$('[data-link-open-received]').forEach(btn => {
+    btn.onclick = () => openReceivedByIndex(Number(btn.dataset.linkOpenReceived));
+  });
+  $$('[data-link-convert-received]').forEach(btn => {
+    btn.onclick = () => {
+      const f = linkReceived[Number(btn.dataset.linkConvertReceived)];
+      if (f?.path) convertAndOfferPpt({ path: f.path, name: f.name, file: { type: 'application/vnd.ms-powerpoint' } });
+    };
+  });
+}
+
+async function refreshLinkMedia() {
+  if (!link.linkSupported) return;
+  const r = await linkMedia.mediaStatus('status');
+  if (r && r.ok && r.state) linkMediaState = r.state;
+  else linkMediaState = null;
+  renderLinkMediaPanel();
+}
+
+function targetDeviceId() {
+  if (!isElectron) return 'desktop';
+  return $('#linkTarget')?.value || linkSnapshot?.devices?.find(d => d.online)?.id || '';
+}
+
+async function sendPickedLinkFiles(files, options = {}) {
+  const deviceId = options.deviceId || targetDeviceId();
+  if (!deviceId) return toast('请先选择在线设备');
+  for (const picked of files.slice(0, 4)) {
+    const file = picked.file;
+    const name = picked.name || file?.name || '文件';
+    const size = picked.size || file?.size || 0;
+    if (!size) { toast('不能发送空文件'); continue; }
+    const t = { id: linkMedia.nextRequestId('transfer'), name, done: 0, total: size, status: '等待对方确认' };
+    linkTransfers.unshift(t);
+    let offeredId = '';
+    renderLinkMediaPanel();
+    try {
+      const r = isElectron
+        ? await link.desktopLink('offer-file', { deviceId, file: { path: picked.path, name, size, mime: file?.type || '', origin: options.origin || 'file' } })
+        : await new Promise(resolve => {
+            const offerId = linkMedia.nextRequestId('offer');
+            offeredId = offerId;
+            linkOutgoingOffers.add(offerId);
+            const onEvent = msg => {
+              if (msg.type !== 'file-decision' || msg.offerId !== offerId) return;
+              unsub();
+              resolve(msg.accepted ? { ok: true, file: msg.file } : { ok: false, error: 'rejected' });
+            };
+            const unsub = linkMedia.onLinkMedia(onEvent);
+            linkMedia.rawSend({ type: 'file-offer', offerId, file: { name, size, mime: file?.type || '', origin: options.origin || 'file' } });
+            setTimeout(() => { unsub(); resolve({ ok: false, error: 'offer-timeout' }); }, 65000);
+          });
+      if (!r.ok) throw new Error(r.message || r.error || '对方未接收');
+      if (options.afterAccepted) options.afterAccepted(r);
+      if (isElectron) {
+        t.status = '等待手机下载'; t.done = 0;
+      } else {
+        t.status = '正在上传';
+        await linkMedia.uploadToGrant(file, r.file.uploadUrl, (done, total) => {
+          t.done = done; t.total = total; t.status = '正在上传'; renderLinkMediaPanel();
+        });
+        t.status = '已上传到电脑'; t.done = size;
+        if (options.afterUploaded) options.afterUploaded(r);
+      }
+      if (offeredId) linkOutgoingOffers.delete(offeredId);
+      if (options.playAfter) openPickedLocal(picked);
+      return r;
+    } catch (e) {
+      t.status = '失败：' + (e.message || e);
+      if (offeredId) linkOutgoingOffers.delete(offeredId);
+    }
+    renderLinkMediaPanel();
+  }
+}
+
+async function acceptLinkOffer(offerId, accepted) {
+  const offer = linkIncomingOffers.find(o => o.offerId === offerId);
+  if (!offer) return;
+  if (!accepted) {
+    await linkMedia.respondFileOffer(offerId, false);
+    linkIncomingOffers = linkIncomingOffers.filter(o => o.offerId !== offerId);
+    renderLinkMediaPanel();
+    return;
+  }
+  if (isElectron) {
+    const r = await link.desktopLink('accept-file', { offerId, accepted: true });
+    if (!r.ok) return toast('接收失败：' + (r.error || ''));
+    linkIncomingOffers = linkIncomingOffers.filter(o => o.offerId !== offerId);
+    const t = { id: offerId, name: offer.name, done: 0, total: offer.size, status: '等待上传' };
+    linkTransfers.unshift(t);
+    renderLinkMediaPanel();
+    return;
+  }
+  await linkMedia.respondFileOffer(offerId, true, false);
+  linkIncomingOffers = linkIncomingOffers.filter(o => o.offerId !== offerId);
+  toast('已允许接收，等待电脑开始传输');
+  renderLinkMediaPanel();
+}
+
+async function openReceivedByIndex(index) {
+  const f = linkReceived[index];
+  if (!f) return;
+  if (isElectron) {
+    if (f.path && /\.(pptx?|docx?|xlsx?|zip|txt|md)$/i.test(f.name)) {
+      await window.wanwanDesktop.linkMedia('open-local', { path: f.path });
+    } else if (f.path) {
+      const r = await window.wanwanDesktop.linkMedia('prepare-view', { path: f.path, name: f.name, mime: f.mime });
+      if (!r.ok) return toast('无法打开这个文件');
+      openLinkContent({ ...r.file, kind: f.kind, path: f.path });
+    }
+    return;
+  }
+  if (f.path && /\.(pptx?|docx?|xlsx?|zip)$/i.test(f.name)) {
+    linkMedia.openAndroidFile(f.path, f.name);
+    return;
+  }
+  if (f.url && (f.kind === 'video' || f.kind === 'audio' || f.kind === 'image' || f.kind === 'pdf')) {
+    openLinkContent(f, {});
+    return;
+  }
+  if (f.path && (f.kind === 'video' || f.kind === 'audio' || f.kind === 'image' || f.kind === 'pdf')) {
+    // 授权地址过期或电脑离线时，退回安卓系统应用打开已下载的本地副本。
+    linkMedia.openAndroidFile(f.path, f.name);
+    return;
+  }
+  if (f.path) linkMedia.openAndroidFile(f.path, f.name);
+}
+
+function openLinkContent(file, options = {}) {
+  if (!document.querySelector('.link-sheet')) openDeviceLink();
+  _sheetBackHandler = () => {
+    if (!linkViewer.linkViewerOpen()) return false;
+    linkViewer.closeLinkViewer();
+    return true;
+  };
+  const kind = options.kind || linkMedia.kindOf(file.name, file.mime);
+  if (kind === 'ppt') {
+    if (isElectron && file.path) window.wanwanDesktop.linkMedia('open-local', { path: file.path });
+    else if (file.path) linkMedia.openAndroidFile(file.path, file.name);
+    return;
+  }
+  if (kind === 'pdf') {
+    linkViewer.openPdfPresentation(file, {
+      leader: !!options.leader,
+      page: options.page || 1,
+      onPageChange: (page, pages) => {
+        linkPresentation.page = page; linkPresentation.pages = pages;
+        if (linkPresentation.active && linkPresentation.deviceId) {
+          linkMedia.relay(linkPresentation.deviceId, 'presentation-sync', {
+            sessionId: linkPresentation.sessionId, fileId: file.fileId || '', page, pages, type: 'page',
+          });
+        }
+      },
+    }).catch(e => toast('PDF 打开失败：' + (e.message || e)));
+  } else {
+    linkViewer.openMediaViewer(file, {
+      position: options.position || 0,
+      autoplay: false,
+      onMediaState: state => {
+        linkLocalMediaState = state;
+        if (linkContinuity?.leader && linkContinuity.deviceId) {
+          linkMedia.relay(linkContinuity.deviceId, 'media-sync', {
+            type: 'state', sessionId: linkContinuity.sessionId, ...state,
+          });
+        }
+      },
+    });
+  }
+}
+
+async function openPickedLocal(picked) {
+  const name = picked.name || picked.file?.name || '';
+  const kind = linkMedia.kindOf(name, picked.file?.type);
+  if (kind === 'ppt') {
+    toast('PPT 请选择“转为 PDF 演示”或“发送原文件”');
+    return;
+  }
+  if (isElectron && picked.path) {
+    const r = await window.wanwanDesktop.linkMedia('prepare-view', { path: picked.path, name, mime: picked.file?.type || '', fromPicker: true });
+    if (r.ok) openLinkContent({ ...r.file, kind }, { position: 0 });
+  } else if (picked.file) {
+    const url = URL.createObjectURL(picked.file);
+    openLinkContent({ name, url, kind }, {});
+  }
+}
+
+async function startLocalContinuity(picked) {
+  const deviceId = targetDeviceId();
+  if (!deviceId) return toast('请先选择在线设备');
+  const name = picked.name || picked.file?.name || '';
+  if (!['video', 'audio'].includes(linkMedia.kindOf(name, picked.file?.type))) {
+    return toast('接续播放请选择视频或音乐');
+  }
+  await openPickedLocal(picked);
+  const sessionId = 'av_' + Date.now().toString(36);
+  const sendStart = file => {
+    if (!file?.url) return;
+    linkContinuity = { active: true, leader: true, deviceId, sessionId };
+    linkMedia.relay(deviceId, 'media-sync', {
+      type: 'start', sessionId, file,
+      position: linkLocalMediaState?.position || 0, state: 'paused',
+    });
+  };
+  const sent = await sendPickedLinkFiles([picked], {
+    origin: 'continuity',
+    afterAccepted: result => { if (isElectron) sendStart(result.file); },
+    afterUploaded: result => {
+      const f = result.file || {};
+      let url = f.url || f.downloadUrl || '';
+      if (url && url.startsWith('/')) {
+        const s = link.phoneStatus();
+        url = `http://${s.host}:${s.port || 47820}${url}`;
+      }
+      sendStart({ ...f, url, name, mime: picked.file?.type || '', size });
+    },
+  });
+  if (!sent?.ok) toast('文件还没送达，暂时不能跨设备接续');
+}
+
+async function convertAndOfferPpt(picked) {
+  if (!isElectron || !picked.path) return toast('手机端暂不能直接转换 PPT，可发送原文件到电脑转换');
+  const deviceId = targetDeviceId();
+  if (!deviceId) return toast('请先选择在线手机');
+  toast('正在用 PowerPoint 导出 PDF，复杂动画不会保留…', 0);
+  const r = await window.wanwanDesktop.linkMedia('convert-ppt', { input: picked.path });
+  if (!r.ok) {
+    toast('转换失败，可改用“发送原文件”。请确认电脑安装了 PowerPoint', 9000);
+    return;
+  }
+  const converted = { path: r.path, name: r.name, size: r.size, file: { type: 'application/pdf' } };
+  const sessionId = 'ppt_' + Date.now().toString(36);
+  let receiverFile = null;
+  const sent = await sendPickedLinkFiles([converted], {
+    origin: 'presentation',
+    afterAccepted: result => { receiverFile = result.file; },
+  });
+  const view = await window.wanwanDesktop.linkMedia('prepare-view', { path: r.path, name: r.name });
+  if (view.ok) {
+    linkPresentation = { active: true, sessionId, file: view.file, page: 1, pages: 0, leader: true, deviceId };
+    openLinkContent({ ...view.file, kind: 'pdf' }, { leader: true, page: 1 });
+    if (sent && sent.ok && receiverFile?.url) {
+      linkMedia.relay(deviceId, 'presentation-sync', {
+        type: 'start', sessionId, page: 1,
+        file: { name: r.name, size: r.size, mime: 'application/pdf', url: receiverFile.url, fileId: receiverFile.fileId },
+      });
+    }
+  }
+}
+
+function bindLinkMediaEvents() {
+  if (linkRelayUnsub) return;
+  linkRelayUnsub = linkMedia.onLinkMedia(msg => {
+    if (msg.type === 'file-offer') {
+      const outgoing = linkOutgoingOffers.has(msg.offerId);
+      if (outgoing) {
+        linkOfferFiles.set(msg.offerId, { ...msg.file, direction: 'out' });
+      } else if (!linkIncomingOffers.some(o => o.offerId === msg.offerId)) {
+        linkIncomingOffers.push({
+          ...msg,
+          direction: 'in',
+          name: msg.file?.name || msg.name || '文件',
+          size: Number(msg.file?.size ?? msg.size) || 0,
+          mime: msg.file?.mime || '',
+        });
+        linkOfferFiles.set(msg.offerId, msg.file || msg);
+        renderLinkMediaPanel();
+        if (linkPanelOpen) toast(`收到文件：${msg.file?.name || msg.name || ''}`);
+      }
+    } else if (msg.type === 'file-decision') {
+      const outgoing = linkOutgoingOffers.has(msg.offerId);
+      if (!msg.accepted) {
+        if (outgoing) linkOutgoingOffers.delete(msg.offerId);
+        linkTransfers.unshift({ id: msg.offerId, name: '文件', status: '对方拒绝或已超时' });
+      } else if (outgoing && msg.file?.uploadUrl) {
+        const t = linkTransfers.find(x => x.id === msg.offerId);
+        if (t) t.status = '对方已接受，等待上传';
+      } else if (!outgoing && msg.file?.url && !isElectron) {
+        linkOfferFiles.set(msg.offerId, { ...(linkOfferFiles.get(msg.offerId) || {}), ...msg.file });
+        const offered = linkOfferFiles.get(msg.offerId) || {};
+        const requestId = msg.offerId;
+        const streamOnly = offered.origin === 'presentation' || offered.origin === 'continuity';
+        if (!streamOnly && !linkTransfers.some(t => t.id === requestId)) {
+          linkTransfers.unshift({ id: requestId, name: msg.file.name || offered.name || '文件', done: 0, total: msg.file.size || offered.size || 0, status: '开始下载' });
+          linkMedia.startDownload(requestId, msg.file);
+        }
+      }
+      renderLinkMediaPanel();
+    } else if (msg.type === 'download-progress') {
+      let t = linkTransfers.find(x => x.id === msg.requestId);
+      if (!t) { t = { id: msg.requestId, name: '接收文件' }; linkTransfers.unshift(t); }
+      t.done = msg.done; t.total = msg.total; t.status = '正在下载';
+      renderLinkMediaPanel();
+    } else if (msg.type === 'download-done') {
+      let t = linkTransfers.find(x => x.id === msg.requestId);
+      if (t) { t.done = t.total; t.status = msg.ok ? '已接收' : '接收失败'; }
+      if (msg.ok) {
+        const offered = linkOfferFiles.get(msg.requestId) || {};
+        rememberReceived({ ...msg, url: offered.url || '', mime: offered.mime || msg.mime || '' });
+      }
+      saveLinkReceived();
+      renderLinkMediaPanel();
+    } else if (msg.type === 'file-uploaded') {
+      const row = rememberReceived(msg);
+      row.path = msg.path;
+      saveLinkReceived();
+      renderLinkMediaPanel();
+    } else if (msg.type === 'relay') {
+      const event = isElectron ? msg : msg;
+      const kind = event.kind;
+      const payload = event.payload || {};
+      if (kind === 'presentation-sync') {
+        if (payload.type === 'start' && payload.file?.url) {
+          linkPresentation.deviceId = event.deviceId || targetDeviceId();
+          linkPresentation.active = true;
+          openLinkContent(payload.file, { leader: false, page: payload.page || 1 });
+        } else if (payload.type === 'page' && linkViewer.linkViewerOpen()) {
+          linkPresentation.page = payload.page;
+          window.dispatchEvent(new CustomEvent('ww-link-page', { detail: payload.page }));
+        }
+      } else if (kind === 'media-sync') {
+        if (payload.type === 'start' && (payload.file?.url || payload.file?.path)) {
+          linkContinuity = { active: true, leader: false, deviceId: event.deviceId || targetDeviceId(), sessionId: payload.sessionId };
+          const incoming = payload.file;
+          if (isElectron && incoming.path) {
+            window.wanwanDesktop.linkMedia('prepare-view', { path: incoming.path, name: incoming.name, mime: incoming.mime }).then(r => {
+              if (r.ok) openLinkContent(r.file, { position: payload.position || 0 });
+            });
+          } else if (incoming.url) {
+            openLinkContent(incoming, { position: payload.position || 0 });
+          }
+          toast('已收到跨设备媒体，点击播放器开始播放');
+        } else if (payload.position != null) {
+          window.dispatchEvent(new CustomEvent('ww-link-media-seek', { detail: payload }));
+        }
+      }
+    }
+  });
+}
+
+function linkStatusLine() {
+  if (!link.linkSupported) return '当前环境不支持后台设备连接，请使用 Windows 桌面版或安卓 App。';
+  if (isElectron) {
+    if (!linkSnapshot) return '正在读取电脑连接状态…';
+    if (!linkSnapshot.enabled) return '连接服务已关闭。启用后，手机可以在同一 Wi-Fi 或 Tailscale 中连接这台电脑。';
+    const online = linkSnapshot.devices.filter(d => d.online).length;
+    return `服务运行中 · 端口 ${linkSnapshot.port} · ${online} 台手机在线`;
+  }
+  const s = linkSnapshot || link.phoneStatus();
+  if (!s.paired) return '尚未配对。先在电脑上打开“更多 → 设备互联”生成配对码。';
+  if (s.connected) return s.status || '已连接电脑';
+  if (s.enabled) return s.status || '正在连接电脑…';
+  return '连接已关闭；配对信息会保留，重新开启即可连接。';
+}
+
+function linkDeviceRows() {
+  if (!linkSnapshot || !Array.isArray(linkSnapshot.devices) || !linkSnapshot.devices.length) {
+    return '<p class="sheet-sub link-empty">还没有已配对的手机。</p>';
+  }
+  return linkSnapshot.devices.map(d => `
+    <div class="link-device" data-device="${esc(d.id)}">
+      <div class="link-device-main">
+        <b>${esc(d.name || '安卓手机')}</b>
+        <span><i class="link-dot ${d.online ? 'on' : ''}"></i>${d.online ? '在线' : '离线'}${d.model ? ' · ' + esc(d.model) : ''}</span>
+      </div>
+      <button class="ghost mini" data-link-unpair="${esc(d.id)}">移除</button>
+    </div>`).join('');
+}
+
+function linkHistoryRows() {
+  const rows = linkSnapshot?.history || [];
+  if (!rows.length) return '<p class="sheet-sub link-empty">还没有任务记录。</p>';
+  const actionName = a => ({
+    'desktop.openUrl': '电脑打开网页', 'desktop.openBrowser': '电脑打开浏览器', 'desktop.notify': '电脑通知',
+    'phone.openUrl': '手机打开网页', 'phone.notify': '手机通知', 'phone.speak': '手机播报', 'phone.forwardToWanwan': '交给手机晚晚',
+  })[a] || a;
+  const statusName = s => ({ completed: '已完成', failed: '失败', timeout: '超时', sent: '等待回应', running: '执行中' })[s] || s;
+  return rows.slice(0, 12).map(h => `
+    <div class="link-history-row">
+      <div><b>${h.direction === 'in' ? '手机 → 电脑' : '电脑 → 手机'} · ${esc(actionName(h.action))}</b>
+      <span>${esc(h.deviceName || '')} · ${esc(statusName(h.status))}${h.message ? ' · ' + esc(h.message) : ''}</span></div>
+      <time>${new Date(h.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time>
+    </div>`).join('');
+}
+
+function renderLinkPanel() {
+  if (!linkPanelOpen || !$('#linkStatus')) return;
+  $('#linkStatus').textContent = linkStatusLine();
+  if (isElectron) {
+    const s = linkSnapshot;
+    const on = !!s?.enabled;
+    const sw = $('#linkEnabled');
+    if (sw) sw.checked = on;
+    const pairBtn = $('#linkPairCode');
+    if (pairBtn) pairBtn.disabled = !on || linkBusy;
+    const codeBox = $('#linkCodeBox');
+    if (codeBox) {
+      const pairing = s?.pairing;
+      codeBox.hidden = !pairing;
+      if (pairing) codeBox.innerHTML = `<span>手机配对码</span><strong>${esc(pairing.code)}</strong><small>10 分钟内有效</small>`;
+    }
+    const addr = $('#linkAddresses');
+    if (addr) {
+      const list = s?.addresses || [];
+      addr.innerHTML = list.length ? list.map(a => `<button type="button" class="link-address" data-copy="${esc(a.address)}"><code>${esc(a.address)}</code><span>${esc(a.name)} · 复制</span></button>`).join('') : '<p class="sheet-sub">未发现可用 IPv4 地址。</p>';
+    }
+    const devices = $('#linkDevices');
+    if (devices) devices.innerHTML = linkDeviceRows();
+    const target = $('#linkTarget');
+    if (target) {
+      const old = target.value;
+      target.innerHTML = (s?.devices || []).map(d => `<option value="${esc(d.id)}" ${d.online ? '' : 'disabled'}>${esc(d.name)}${d.online ? '' : '（离线）'}</option>`).join('');
+      if (old && [...target.options].some(o => o.value === old)) target.value = old;
+    }
+    const hist = $('#linkHistory');
+    if (hist) hist.innerHTML = linkHistoryRows();
+    $$('[data-link-unpair]').forEach(btn => {
+      btn.onclick = async () => {
+        if (!(await confirmAction('移除这台手机的配对？移除后需要重新输入配对码。'))) return;
+        const r = await link.desktopLink('remove', { deviceId: btn.dataset.linkUnpair });
+        if (r.ok) linkSnapshot = r;
+        renderLinkPanel();
+      };
+    });
+    $$('[data-copy]').forEach(btn => {
+      btn.onclick = () => copyLinkText(btn.dataset.copy, '电脑地址已复制，填到手机的“电脑地址”里');
+    });
+  } else {
+    const s = linkSnapshot || link.phoneStatus();
+    const sw = $('#linkPhoneEnabled');
+    if (sw) sw.checked = !!s.enabled;
+    const st = $('#linkPhoneState');
+    if (st) st.textContent = s.connected ? '已连接' : s.enabled ? '等待连接' : '未连接';
+    const host = $('#linkHost');
+    if (host && document.activeElement !== host) host.value = s.host || store.get('linkHost', '');
+    const port = $('#linkPort');
+    if (port && document.activeElement !== port) port.value = s.port || store.get('linkPort', 47820);
+    const err = $('#linkPhoneError');
+    if (err) err.textContent = s.lastError ? link.pairErrorText(s.lastError) : '';
+    const unpaired = !s.paired;
+    const pairBtn = $('#linkPairSubmit');
+    if (pairBtn) pairBtn.textContent = unpaired ? '配对并连接' : '重新配对';
+  }
+}
+
+async function copyLinkText(text, okText) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(okText || '已复制');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast(okText || '已复制'); }
+    catch { toast('复制失败，请手动选择文本'); }
+    ta.remove();
+  }
+}
+
+function linkTaskHint(action, result) {
+  return result?.message || (result?.ok ? '任务已完成' : '任务失败');
+}
+
+function bindLinkPanel() {
+  if (!isElectron && !link.linkSupported) return;
+  bindLinkMediaEvents();
+  const refreshBtn = $('#linkMediaRefresh');
+  if (refreshBtn) refreshBtn.onclick = refreshLinkMedia;
+  const pickSend = $('#linkPickSend');
+  if (pickSend) pickSend.onclick = async () => {
+    const files = await linkMedia.pickLocalFiles('video/*,audio/*,image/*,.pdf,.ppt,.pptx,.txt,.md');
+    if (files.length) sendPickedLinkFiles(files);
+  };
+  const pickPlay = $('#linkPickPlay');
+  if (pickPlay) pickPlay.onclick = async () => {
+    const files = await linkMedia.pickLocalFiles('video/*,audio/*');
+    if (files[0]) startLocalContinuity(files[0]);
+  };
+  const pickPpt = $('#linkPickPpt');
+  if (pickPpt) pickPpt.onclick = async () => {
+    const files = await linkMedia.pickLocalFiles('.ppt,.pptx,.pps,.ppsx');
+    if (files[0]) convertAndOfferPpt(files[0]);
+  };
+  const pickPptOriginal = $('#linkPickPptOriginal');
+  if (pickPptOriginal) pickPptOriginal.onclick = async () => {
+    const files = await linkMedia.pickLocalFiles('.ppt,.pptx,.pps,.ppsx');
+    if (files[0]) sendPickedLinkFiles(files);
+  };
+  renderLinkMediaPanel();
+  refreshLinkMedia();
+  if (isElectron) {
+    $('#linkEnabled').onchange = async e => {
+      if (linkBusy) return;
+      linkBusy = true;
+      try {
+        const r = await link.desktopLink(e.target.checked ? 'start' : 'stop');
+        if (!r.ok) {
+          toast(r.error === 'port-in-use' ? '连接端口被占用，请关闭占用 47820 的程序后重试' : '启动设备连接失败');
+          e.target.checked = !e.target.checked;
+        } else { linkSnapshot = r; toast(e.target.checked ? '设备连接服务已开启' : '设备连接服务已关闭'); }
+      } finally { linkBusy = false; renderLinkPanel(); }
+    };
+    $('#linkPairCode').onclick = async () => {
+      const r = await link.desktopLink('pair-code');
+      if (r.ok) { linkSnapshot = r; renderLinkPanel(); }
+      else toast('生成配对码失败，请先开启连接服务');
+    };
+    $('#linkRefresh').onclick = async () => {
+      linkSnapshot = await link.desktopLink('status');
+      renderLinkPanel();
+    };
+    $('#linkSendUrl').onclick = async () => {
+      const deviceId = $('#linkTarget').value;
+      const url = $('#linkUrl').value.trim();
+      if (!/^https?:\/\//i.test(url)) return toast('请输入完整的 http:// 或 https:// 网址');
+      const r = await link.desktopLink('send', { deviceId, action: 'phone.openUrl', args: { url } });
+      toast(linkTaskHint('phone.openUrl', r), r.ok ? 4200 : 8000);
+      linkSnapshot = await link.desktopLink('status'); renderLinkPanel();
+    };
+    $('#linkSendNotify').onclick = async () => {
+      const deviceId = $('#linkTarget').value;
+      const body = $('#linkMessage').value.trim();
+      if (!body) return toast('先填写要发送的内容');
+      const r = await link.desktopLink('send', { deviceId, action: 'phone.notify', args: { title: '来自电脑', body } });
+      toast(linkTaskHint('phone.notify', r), r.ok ? 4200 : 8000);
+      linkSnapshot = await link.desktopLink('status'); renderLinkPanel();
+    };
+    $('#linkSendPrompt').onclick = async () => {
+      const deviceId = $('#linkTarget').value;
+      const text = $('#linkMessage').value.trim();
+      if (!text) return toast('先填写要交给晚晚的话');
+      const r = await link.desktopLink('send', { deviceId, action: 'phone.forwardToWanwan', args: { text } });
+      toast(linkTaskHint('phone.forwardToWanwan', r), r.ok ? 4200 : 8000);
+      linkSnapshot = await link.desktopLink('status'); renderLinkPanel();
+    };
+    $('#linkClearHistory').onclick = async () => {
+      linkSnapshot = await link.desktopLink('clear-history'); renderLinkPanel();
+    };
+  } else {
+    $('#linkPhoneEnabled').onchange = e => {
+      const s = link.phoneSetEnabled(e.target.checked);
+      linkSnapshot = s;
+      renderLinkPanel();
+      toast(e.target.checked ? '已开启后台连接' : '已关闭设备连接');
+    };
+    $('#linkPairSubmit').onclick = async () => {
+      if (linkBusy) return;
+      const host = $('#linkHost').value.trim();
+      const port = Number($('#linkPort').value) || 47820;
+      const code = $('#linkCode').value.trim();
+      if (!host) return toast('请填写电脑的 IPv4 或 Tailscale 地址');
+      if (!/^[0-9]{6}$/.test(code)) return toast('请输入电脑上显示的 6 位配对码');
+      linkBusy = true;
+      $('#linkPairSubmit').disabled = true;
+      $('#linkPairSubmit').textContent = '正在配对…';
+      store.set('linkHost', host); store.set('linkPort', port);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        const r = link.phonePair(host, port, code);
+        if (r.ok) {
+          linkSnapshot = link.phoneStatus();
+          $('#linkCode').value = '';
+          toast('配对成功，正在连接电脑');
+        } else {
+          toast(link.pairErrorText(r.error), 9000);
+          const err = $('#linkPhoneError');
+          if (err) err.textContent = link.pairErrorText(r.error);
+        }
+      } finally {
+        linkBusy = false;
+        const btn = $('#linkPairSubmit');
+        if (btn) btn.disabled = false;
+        renderLinkPanel();
+      }
+    };
+    $('#linkSendPcUrl').onclick = async () => {
+      const url = $('#linkPcUrl').value.trim();
+      if (!/^https?:\/\//i.test(url)) return toast('请输入完整的 http:// 或 https:// 网址');
+      const r = await link.sendPhoneTask('desktop.openUrl', { url });
+      toast(linkTaskHint('desktop.openUrl', r), r.ok ? 4200 : 8000);
+    };
+    $('#linkSendPcNotify').onclick = async () => {
+      const body = $('#linkPcMessage').value.trim();
+      if (!body) return toast('先填写要显示在电脑上的通知内容');
+      const r = await link.sendPhoneTask('desktop.notify', { title: '来自手机', body });
+      toast(linkTaskHint('desktop.notify', r), r.ok ? 4200 : 8000);
+    };
+    $('#linkUnpair').onclick = async () => {
+      if (!(await confirmAction('解除这台手机与当前电脑的配对？'))) return;
+      linkSnapshot = link.phoneUnpair();
+      renderLinkPanel();
+      toast('已解除配对');
+    };
+  }
+}
+
+function openDeviceLink() {
+  linkSnapshot = isElectron ? null : link.phoneStatus();
+  const desktop = isElectron;
+  openSheet('设备互联', `
+    <div class="link-panel">
+      <div class="link-hero">
+        <div><b>${desktop ? '这台电脑' : '这台手机'}</b><span id="linkStatus">正在读取状态…</span></div>
+        ${desktop
+          ? '<label class="switch"><input type="checkbox" id="linkEnabled"><i></i></label>'
+          : '<label class="switch"><input type="checkbox" id="linkPhoneEnabled"><i></i></label>'}
+      </div>
+      <div class="link-future"><b>远程画面与 AI 操作</b><span>后续阶段接入。届时可由你或 AI 开启电脑/手机远控画面；不开启画面时，任务结果和提醒以通知显示。</span></div>
+      <b class="set-subtitle">正在播放</b>
+      <div id="linkMediaCard">${linkMediaCardHtml()}</div>
+      <div class="sheet-actions">
+        <button class="ghost" id="linkMediaRefresh">刷新媒体状态</button>
+      </div>
+      <b class="set-subtitle">文件与本地接续</b>
+      <p class="sheet-sub">选择视频、音乐、图片、PDF 或普通文件，经局域网发给另一台设备。对方确认后才开始传输；大文件会显示进度。网页视频只发送链接，续播进度取决于平台。</p>
+      <div class="sheet-actions link-file-actions">
+        <button class="solid" id="linkPickSend">选择文件发送</button>
+        <button class="ghost" id="linkPickPlay">选本地媒体接续</button>
+      </div>
+      <div id="linkOffers"></div>
+      <div id="linkTransfers"></div>
+      <b class="set-subtitle">PPT 演示</b>
+      <p class="sheet-sub">兼容版会调用本机 PowerPoint 转成 PDF，保留排版、图片和字体并同步翻页，但不保留动画、嵌入视频和复杂切换。也可以发送原始 .ppt/.pptx，由接收方的 PowerPoint/WPS 打开。</p>
+      <div class="sheet-actions link-file-actions">
+        ${desktop ? '<button class="solid" id="linkPickPpt">转 PDF 并同步演示</button>' : ''}
+        <button class="ghost" id="linkPickPptOriginal">发送 PPT 原文件</button>
+      </div>
+      ${desktop ? `
+        <b class="set-subtitle">1. 手机配对</b>
+        <p class="sheet-sub">手机和电脑连同一 Wi-Fi，或都登录同一个 Tailscale。手机填写下方任一电脑地址；首次配对需要 6 位配对码。</p>
+        <div class="sheet-actions"><button class="solid" id="linkPairCode">生成 / 刷新配对码</button><button class="ghost" id="linkRefresh">刷新</button></div>
+        <div class="link-code-box" id="linkCodeBox" hidden></div>
+        <div class="link-addresses" id="linkAddresses"></div>
+        <b class="set-subtitle">2. 已配对手机</b>
+        <div id="linkDevices"></div>
+        <b class="set-subtitle">3. 向手机发任务</b>
+        <label class="field"><span>目标设备</span><select id="linkTarget"></select></label>
+        <label class="field"><span>打开网页</span><input id="linkUrl" type="url" placeholder="https://www.bilibili.com"></label>
+        <div class="sheet-actions"><button class="solid" id="linkSendUrl">在手机打开</button></div>
+        <label class="field"><span>通知 / 交给晚晚的文字</span><textarea id="linkMessage" rows="3" placeholder="例如：提醒我下班带伞"></textarea></label>
+        <div class="sheet-actions"><button class="ghost" id="linkSendNotify">只显示通知</button><button class="solid" id="linkSendPrompt">交给手机晚晚</button></div>
+        <div class="link-history-head"><b>最近任务</b><button class="ghost mini" id="linkClearHistory">清空</button></div>
+        <div id="linkHistory"></div>
+      ` : link.linkSupported ? `
+        <b class="set-subtitle">1. 连接电脑</b>
+        <p class="sheet-sub">填写电脑的 IPv4 或 Tailscale 地址。端口保持默认即可；Windows 防火墙需允许晚晚在专用网络通信。</p>
+        <div class="link-host-row">
+          <label class="field"><span>电脑地址</span><input id="linkHost" placeholder="如 192.168.1.20 或 100.x.x.x" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+          <label class="field link-port"><span>端口</span><input id="linkPort" type="number" min="1" max="65535" value="47820"></label>
+        </div>
+        <label class="field"><span>6 位配对码</span><input id="linkCode" inputmode="numeric" maxlength="6" placeholder="电脑上生成"></label>
+        <div class="sheet-actions"><button class="solid" id="linkPairSubmit">配对并连接</button></div>
+        <p class="sheet-sub" id="linkPhoneError"></p>
+        <div class="link-phone-state"><span id="linkPhoneState">未连接</span><button class="ghost mini" id="linkUnpair">解除配对</button></div>
+        <b class="set-subtitle">2. 让电脑执行任务</b>
+        <label class="field"><span>在电脑打开网页</span><input id="linkPcUrl" type="url" placeholder="https://www.bilibili.com"></label>
+        <div class="sheet-actions"><button class="solid" id="linkSendPcUrl">打开电脑浏览器</button></div>
+        <label class="field"><span>电脑通知</span><textarea id="linkPcMessage" rows="3" placeholder="发一条通知到电脑"></textarea></label>
+        <div class="sheet-actions"><button class="solid" id="linkSendPcNotify">发送电脑通知</button></div>
+        <p class="sheet-sub">退到后台后由原生前台服务保持连接。被系统强行停止、限制自启动或省电回收后，需要重新打开 App；小米手机请允许自启动并将省电策略设为无限制。</p>
+      ` : '<p class="sheet-sub">普通浏览器没有原生后台连接能力，请使用安卓 App 或 Windows 桌面版。</p>'}
+    </div>
+  `, 'settings-sheet full-sheet link-sheet');
+  linkPanelOpen = true;
+  bindLinkPanel();
+  renderLinkPanel();
+  if (isElectron) {
+    link.desktopLink('status').then(s => { if (linkPanelOpen) { linkSnapshot = s; renderLinkPanel(); } });
+    if (!linkUnsubDesktop) linkUnsubDesktop = link.onDesktopUpdate(s => {
+      if (!linkPanelOpen) return;
+      linkSnapshot = s; renderLinkPanel();
+    });
+  } else if (!linkUnsubPhone) {
+    linkUnsubPhone = link.onPhoneUpdate(s => {
+      if (!linkPanelOpen) return;
+      linkSnapshot = s; renderLinkPanel();
+    });
+    setTimeout(() => {
+      if (!linkPanelOpen) return;
+      linkSnapshot = link.phoneStatus(); renderLinkPanel();
+    }, 400);
+  }
+}
+
+/** 电脑转发来的文字：只消费一次，并复用现有聊天/模型链路。 */
+async function consumeLinkPrompt() {
+  if (PET_ONLY || linkPendingPromptBusy) return;
+  const p = link.takePendingPrompt();
+  if (!p || !p.text) return;
+  linkPendingPromptBusy = true;
+  try {
+    link.clearPendingPrompt(p.id);
+    if (!document.querySelector('.chat-sheet')) openChat();
+    setTimeout(() => sendToHer(p.text), 350);
+  } finally {
+    setTimeout(() => { linkPendingPromptBusy = false; }, 1200);
+  }
+}
+
+window.__wanwanLinkResume = () => { setTimeout(consumeLinkPrompt, 300); };
+window.__wanwanLinkPrompt = () => { setTimeout(consumeLinkPrompt, 120); };
 
 function openMore() {
   openSheet('更多', `
@@ -5814,6 +7296,7 @@ function openMore() {
     </div>
     <div class="sheet-actions col">
       <button class="ghost" id="openSettings">设置 · 模型 / 知识库 / 语音 / 外观 / 记忆 / 桌面模式</button>
+      <button class="ghost" id="openDeviceLink">设备互联 · 手机 ↔ 电脑</button>
       <button class="ghost" id="openMedia">陪伴 · 一起听歌 / 看剧</button>
       <button class="ghost" id="openCreations">📦 晚晚的柜子 · 她自己写的小游戏/故事</button>
       <button class="ghost" id="resetPos">把她放回原位</button>
@@ -5842,6 +7325,7 @@ function openMore() {
     toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭，写游戏相关的提示词也已省掉');
   };
   $('#openSettings').onclick = openSettings;
+  $('#openDeviceLink').onclick = openDeviceLink;
   $('#openMedia').onclick = openMediaSheet;
   $('#openCreations').onclick = () => creations.openCreationsSheet(openSheet);
   $('#resetPos').onclick = () => {

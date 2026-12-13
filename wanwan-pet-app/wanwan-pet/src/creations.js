@@ -2,6 +2,8 @@
 // 完全自包含，不 import main.js 的任何东西，保持解耦。
 // main.js 在 import 后会注册全局 postMessage 监听来接住游戏结果回传。
 
+import { injectRuntime } from './game-verify.js';
+
 const LS_KEY = 'wwp-creations';
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -179,6 +181,17 @@ let gameHistoryPushed = false;
 let gameHistoryAdded = false;
 let gamePreviousState = null;
 let gameFullscreen = false;
+// 当前这一局的启动/运行报告：父窗口在关闭前可以判定这局到底有没有跑起来
+let activeGame = null;
+export function getGameReport() {
+  if (!activeGame) return null;
+  return {
+    startedAt: activeGame.startedAt,
+    ok: activeGame.ok,
+    boot: activeGame.boot,
+    errors: activeGame.errors.slice(),
+  };
+}
 // 旧版本可能留下 wwGame 标记但没有对应的 popstate 监听；首屏先清掉，避免污染返回键。
 try {
   if (history.state && history.state.wwGame && !document.querySelector('.game-preview-mask')) {
@@ -210,6 +223,13 @@ function setGameFullscreen(on, opts = {}) {
 export function closeHtmlGame() {
   const mask = document.querySelector('.game-preview-mask');
   if (!mask) return;
+  // 关闭前留下这一局的启动/运行报告，父窗口可据此判断是否真的跑起来了
+  const report = getGameReport();
+  if (report) window.__wwLastGameReport = report;
+  if (report && report.ok === false) {
+    console.warn('[game] 本局没有通过启动检查', (report.errors || []).slice(0, 3));
+  }
+  activeGame = null;
   gameFullscreen = false;
   try {
     const frame = mask.querySelector('iframe');
@@ -288,14 +308,36 @@ function bindTap(el, fn) {
   el.addEventListener('touchend', fire, { passive: false });
 }
 
-// 接收游戏内部的全屏请求。只接受当前游戏 iframe 的消息，避免其他 postMessage 误改布局。
+// 接收游戏 iframe 的运行时消息：全屏请求、启动报告、运行错误。
+// 只接受当前游戏 iframe 的消息，避免其他 postMessage 误改状态。
+function activeGameFrame() {
+  const mask = document.querySelector('.game-preview-mask');
+  return mask ? mask.querySelector('iframe') : null;
+}
 window.addEventListener('message', ev => {
   const data = ev.data;
-  if (!data || data.type !== 'ww-game-request-fullscreen') return;
-  const mask = document.querySelector('.game-preview-mask');
-  const frame = mask?.querySelector('iframe');
-  if (!mask || !frame || ev.source !== frame.contentWindow) return;
-  setGameFullscreen(data.fullscreen !== false);
+  if (!data || typeof data !== 'object') return;
+  const frame = activeGameFrame();
+  if (!frame || ev.source !== frame.contentWindow) return;
+  if (data.type === 'ww-game-request-fullscreen') {
+    setGameFullscreen(data.fullscreen !== false);
+    return;
+  }
+  if (data.type === 'ww-game-error') {
+    if (activeGame) {
+      activeGame.errors.push(data);
+      if (activeGame.errors.length > 20) activeGame.errors.shift();
+    }
+    console.warn('[game-runtime]', data.message, data.line ? `@${data.line}` : '');
+    return;
+  }
+  if (data.type === 'ww-game-boot') {
+    if (!activeGame) return;
+    activeGame.boot = data;
+    activeGame.ok = !!data.ok;
+    window.__wwLastGameReport = getGameReport();
+    if (!data.ok) console.warn('[game-boot] failed', data);
+  }
 });
 
 export function openHtmlGame(entry) {
@@ -342,25 +384,11 @@ export function openHtmlGame(entry) {
   iframe.setAttribute('allowfullscreen', 'true');
   iframe.setAttribute('allow', 'fullscreen; autoplay; gamepad; pointer-lock');
   iframe.style.cssText = 'width: 100%; border: 0; display: block; min-height: 0;';
-  // 游戏 iframe 没开 allow-same-origin（保持隔离），此时读写 localStorage 会抛 SecurityError，
-  // 很多小游戏一启动就读"最高分"，异常会让后面的初始化和绘制全部不执行（表现为一片空白）。
-  // 所以在游戏脚本之前垫一个内存版 localStorage，只在内容确实用到时才注入。
-  const STORAGE_SHIM = '<script>(function(){try{window.localStorage.length}catch(e){var m=new Map();Object.defineProperty(window,"localStorage",{configurable:true,value:{getItem:function(k){return m.has(k)?m.get(k):null},setItem:function(k,v){m.set(k,String(v))},removeItem:function(k){m.delete(k)},clear:function(){m.clear()},key:function(i){return Array.from(m.keys())[i]||null},get length(){return m.size}}})}})();</script>';
-  // 不进入 Android 系统全屏：外层 creations.js 收到请求后只放大 iframe，并始终保留退出控件。
-  // 同时模拟 fullscreenElement / fullscreenchange，兼容游戏里常见的 requestFullscreen 写法。
-  const FULLSCREEN_SHIM = '<script>(function(){try{var doc=document,fs=false;function apply(v){v=!!v;if(fs===v)return;fs=v;try{doc.dispatchEvent(new Event("fullscreenchange"))}catch(e){}try{doc.dispatchEvent(new Event("webkitfullscreenchange"))}catch(e){}}function request(v){return function(){try{parent.postMessage({type:"ww-game-request-fullscreen",fullscreen:v},"*")}catch(e){}apply(v);return Promise.resolve()}}function define(obj,key,value){try{Object.defineProperty(obj,key,{configurable:true,get:value})}catch(e){}}if(window.Element&&Element.prototype){Element.prototype.requestFullscreen=request(true);Element.prototype.webkitRequestFullscreen=request(true);Element.prototype.webkitRequestFullScreen=request(true)}if(doc){doc.exitFullscreen=request(false);doc.webkitExitFullscreen=request(false);doc.webkitCancelFullScreen=request(false);define(doc,"fullscreenElement",function(){return fs?doc.documentElement:null});define(doc,"webkitFullscreenElement",function(){return fs?doc.documentElement:null});define(doc,"webkitCurrentFullScreenElement",function(){return fs?doc.documentElement:null});define(doc,"webkitIsFullScreen",function(){return fs});define(doc,"fullscreenEnabled",function(){return true});define(doc,"webkitFullscreenEnabled",function(){return true})}addEventListener("message",function(e){if(e.source!==parent||!e.data||e.data.type!=="ww-game-fullscreen")return;apply(e.data.fullscreen)})}catch(e){}})();</script>';
-  let html = String(entry.content || '');
-  const storage = /localStorage/.test(html) ? STORAGE_SHIM : '';
-  const headShim = FULLSCREEN_SHIM + storage;
-  // 兼容脚本较长，必须排在 <meta charset> 后面；否则 charset 超过前 1024 字节可能失效，中文游戏乱码。
-  if (/<meta[^>]+charset\s*=[^>]*>/i.test(html)) {
-    html = html.replace(/<meta[^>]+charset\s*=[^>]*>/i, m => m + headShim);
-  } else if (/<head[^>]*>/i.test(html)) {
-    html = html.replace(/<head[^>]*>/i, m => m + '<meta charset="utf-8">' + headShim);
-  } else {
-    html = '<meta charset="utf-8">' + headShim + html;
-  }
+  // 统一注入运行时补丁：错误桥、localStorage 垫片、伪全屏、启动报告。
+  // 启动后约 1.5s 父窗口会收到 ww-game-boot，可据此判定这局有没有跑起来。
+  let html = injectRuntime(String(entry.content || ''), { bootMs: 1500 });
   // srcdoc 加载本地内容，避免 CORS 问题
+  activeGame = { startedAt: Date.now(), errors: [], boot: null, ok: null };
   iframe.srcdoc = html;
   mask.appendChild(iframe);
 

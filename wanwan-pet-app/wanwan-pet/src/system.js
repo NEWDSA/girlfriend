@@ -44,7 +44,7 @@ const N = d => ({ type: 'number', description: d });
 const B = d => ({ type: 'boolean', description: d });
 
 // send_file 的说明按「写小游戏」开关拼接：开着才有写游戏这一半
-const SEND_FILE_DESC_GAME = '🎮【最酷的能力：写 HTML5 小游戏】也能写小作文/笔记/诗/清单。用法：filename 用 .html 后缀（如"贪吃蛇.html"），content 写完整自包含 HTML（canvas 或 DOM 渲染、纯前端 JS、**绝对不能用外部 CDN**，必须离线能玩，控制在 200~500 行）。游戏结束时调 parent.postMessage({type:"game-result", score:分数, name:"游戏名"}) 把分数回传。写完他能点开玩、你能收到分数调侃他、还能改个"加强版"再发一次。写完自动存进"创作柜"（更多菜单里能打开）。写完用 caption 跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。';
+const SEND_FILE_DESC_GAME = '🎮【最酷的能力：写 HTML5 小游戏】也能写小作文/笔记/诗/清单。用法：filename 用 .html 后缀（如"贪吃蛇.html"），content 写完整自包含 HTML（canvas 或 DOM 渲染、纯前端 JS、**绝对不能用外部 CDN**，必须离线能玩，控制在 200~500 行）。游戏结束时调 parent.postMessage({type:"game-result", score:分数, name:"游戏名"}) 把分数回传。写完他能点开玩、你能收到分数调侃他、还能改个"加强版"再发一次。写完自动存进"创作柜"（更多菜单里能打开）。写完用 caption 跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。系统会先做一次启动校验；没通过会把错误和原代码回给你，按提示修好后重新调用 send_file，最多再试 2 次。';
 const SEND_FILE_DESC_TEXT = '**除了写游戏之外**，也可以用来写 txt/md/json/ics 等文本文件当附件（小作文、整理清单、生成日程、导出笔记、歌词/诗）。';
 const SEND_FILE_DESC_TEXT_ONLY = '写 txt/md/json/ics 等文本文件当附件发给他（小作文、整理清单、生成日程、导出笔记、歌词/诗）。filename 用有意义的名字（如"今天想跟他说的话.md"），content 是文件全文，写完会自动存进"创作柜"。他让你写小游戏时不要用这个工具编代码，如实告诉他：写小游戏的开关在"更多"里，打开后你才会写。';
 // filename 参数示例也随开关切换：关闭时不能再给模型 .html 的暗示
@@ -123,8 +123,9 @@ const UI_TOOLS = [
   F('media_watch_status', '查询他此刻正在听的音乐或看的视频（读取系统媒体会话：歌名/剧名、歌手、播放状态、进度、来源 App）。他问"我在听什么歌""这首歌谁唱的""我看到第几集了"，或你想确认当前播放内容时调用。陪伴开关关闭、未授权或没有播放时会如实返回，不要编造。'),
 
   // —— 自主学习 / 知识库 ——
-  F('kb_add_entry', '把一条有价值的资料存进你的本地知识库，之后聊到相关话题时你会自动检索参考。什么时候该存：a) 他让你 web_fetch 看了某个网页/文档，里面有值得长期参考的内容（比如他的项目资料、技术文档、攻略、菜谱）；b) 聊天中他告诉你一些需要长期记住的知识（比如"我这个项目用的是XX框架，部署在XX上"）；c) 你自己觉得某段对话或资料未来可能用到。不要把无关的日常闲聊存进去，只存有信息量的条目。', { title: S('资料标题/一句话概括，比如"MES PLC交互点表模板"或"他的项目技术栈"，不超过 40 字'), content: S('要存的完整正文，最多 6000 字；web_fetch 返回的 text 字段直接传进来就行'), note: S('可选的备注，比如来源网址或简短说明，不超过 100 字') }, ['title', 'content']),
-  F('kb_list_entries', '查看你的知识库里目前存了哪些条目（每条的标题、id、存了多少字、创建了多少天、最近一次被检索命中是多少天前）。判断一条资料是否过时的依据：daysSinceAdded > 30 且 daysSinceLastHit 也 > 14（存了超过一个月，连续两周没被用到）。想清理过期内容时先用它看看。'),
+  F('kb_add_entry', '把一条有价值的资料存进你的本地知识库，之后聊到相关话题时你会自动检索参考。什么时候该存：a) 他让你 web_fetch 看了某个网页/文档，里面有值得长期参考的内容（比如他的项目资料、技术文档、攻略、菜谱）；b) 聊天中他告诉你一些需要长期记住的知识（比如"我这个项目用的是XX框架，部署在XX上"）；c) 你自己觉得某段对话或资料未来可能用到。不要把无关的日常闲聊存进去，只存有信息量的条目。先用 kb_list_entries 查看已有分类；category 只能传已有分类 id 或名称，不能新建，不确定就留空进入未分类。', { title: S('资料标题/一句话概括，比如"MES PLC交互点表模板"或"他的项目技术栈"，不超过 40 字'), content: S('要存的完整正文，最多 6000 字；web_fetch 返回的 text 字段直接传进来就行'), category: S('可选：已有分类 id 或精确名称；不要自己创造分类，留空为未分类'), note: S('可选的备注，比如来源网址或简短说明，不超过 100 字') }, ['title', 'content']),
+  F('kb_list_entries', '查看知识库分类和条目。默认返回每条的标题、id、分类、字数、创建/更新时间和最近命中情况；可按 category（id 或名称）筛选、按 query 搜索标题和正文，或传 id 查看某条完整正文。判断资料是否过时：daysSinceAdded > 30 且 daysSinceLastHit 也 > 14。清理或整理前先查看，不要凭标题瞎删。', { category: S('可选：分类 id 或精确名称；不传查看全部'), query: S('可选：搜索标题或正文的关键词'), id: S('可选：条目 id，传入后返回这一条的正文和元数据') }),
+  F('kb_move_entry', '把一条资料移动到另一个已有分类或未分类，只改分类，不改正文。id 从 kb_list_entries 结果获取；category 传目标分类 id/名称，移到未分类可传“未分类”或留空。', { id: S('要移动的条目 id'), category: S('目标分类 id 或精确名称；传“未分类”表示移出分类') }, ['id']),
   F('kb_del_entry', '从知识库里删除一条过期或不再需要的资料。id 从 kb_list_entries 的结果里取。删除后那条内容就不会再被检索到了，删前想清楚。', { id: S('要删除的条目 id，从 kb_list_entries 结果里拿') }, ['id']),
 ];
 let uiToolCb = async () => JSON.stringify({ ok: false, error: 'no-handler' });
@@ -336,12 +337,12 @@ export async function execTool(name, args = {}) {
   try {
     // 自主学习关闭时的统一门禁：kb_add_entry 一律拒绝（查看/清理仍可用）
     if (name === 'kb_add_entry' && !kbAutoLearnEnabled()) {
-      return JSON.stringify({ ok: false, error: 'kb-auto-disabled', note: '他在"更多"里关闭了自主学习开关，你现在不能往知识库添加内容，也别催他打开。已有的资料照常检索，kb_list_entries / kb_del_entry 仍可使用；他自己手动添加的资料不受影响。' });
+      return JSON.stringify({ ok: false, error: 'kb-auto-disabled', note: '他在"更多"里关闭了自主学习开关，你现在不能往知识库添加内容，也别催他打开。已有的资料照常检索，kb_list_entries / kb_move_entry / kb_del_entry 仍可使用；他自己手动添加的资料不受影响。' });
     }
     if (name === 'send_file' && !gameWriteEnabled() && /\.html?$/i.test(String(args.filename || ''))) {
       return JSON.stringify({ ok: false, error: 'game-write-disabled', note: '他在"更多"里关着"写小游戏"开关（写游戏很费 token）。不要生成代码，也不要用 .txt 之类的后缀绕过去；如实告诉他：想要小游戏的话，去右上角"更多"里打开"写小游戏"就行。txt/md 等文本附件不受影响。' });
     }
-    if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_del_entry)$/.test(name)) return await uiToolCb(name, args);
+    if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_move_entry|kb_del_entry)$/.test(name)) return await uiToolCb(name, args);
     if (name === 'web_fetch') return JSON.stringify(await webFetchTool(args));
     if (name === 'search_images') return JSON.stringify(await searchImagesTool(args));
     if (name === 'search_videos') return JSON.stringify(await searchVideosTool(args));
@@ -384,13 +385,15 @@ export function systemPromptBlock() {
   const tools = devTools();
   const mediaBlock = mediaContextBlock();
   const kbSection = kbAutoLearnEnabled() ? `【知识库 · 你的长期记忆库】你有一个本地知识库，里面存的资料会在你每次回答问题前自动检索，作为参考注入进来（system prompt 里的「知识库检索结果」块）。你可以主动管理它：
-- kb_add_entry：把一条有价值的资料存进去。**值得存的场景**：a) 他让你 web_fetch 看了某个网页/文档，里面有长期参考价值的内容（项目资料、技术文档、攻略、菜谱、论文）；b) 聊天中他提到需要长期记住的知识点（比如"我这个项目用的是 XX 框架"、"我们公司 MES 系统 PLC 交互规范是 XXX"）；c) 你发现某个话题他问过不止一次、未来大概率还会问。**不要存**：日常闲聊、情绪表达、无关的琐事。title 要能让人一眼知道这是什么（比如"MES PLC 交互点表模板"），content 传正文（web_fetch 返回的 text 直接传）。
-- kb_list_entries：查看知识库里目前存了什么。每条会显示 daysSinceAdded（存了多少天）和 daysSinceLastHit（最近一次被检索命中是多少天前，null 表示从未被用到过）。
+- kb_add_entry：把一条有价值的资料存进去。**值得存的场景**：a) 他让你 web_fetch 看了某个网页/文档，里面有长期参考价值的内容（项目资料、技术文档、攻略、菜谱、论文）；b) 聊天中他提到需要长期记住的知识点（比如"我这个项目用的是 XX 框架"、"我们公司 MES 系统 PLC 交互规范是 XXX"）；c) 你发现某个话题他问过不止一次、未来大概率还会问。**不要存**：日常闲聊、情绪表达、无关的琐事。title 要能让人一眼知道这是什么（比如"MES PLC 交互点表模板"），content 传正文（web_fetch 返回的 text 直接传）。添加前可先 kb_list_entries 看已有分类；category 只能选已有分类，不能新建，拿不准就留空。
+- kb_list_entries：查看分类和条目。每条会显示分类、daysSinceAdded（存了多少天）和 daysSinceLastHit（最近一次被检索命中是多少天前，null 表示从未被用到过）。可按 category 筛选、query 搜索，或传 id 查看正文。
+- kb_move_entry：按 id 把资料移动到已有分类或未分类，只整理分类，不修改正文。你没有修改他人工保存资料正文的工具，不要假装能编辑。
 - kb_del_entry：按 id 删除过期资料。**建议主动清理的条件**：daysSinceAdded > 30 且 daysSinceLastHit > 14（存了超过一个月、连续两周没被检索到过），或者你自己看了标题觉得这条已经没用了。不要批量瞎删——删之前用 kb_list_entries 看看，对每条做一下判断。
 - **web_fetch 看完内容后**，如果觉得有价值，看完直接调 kb_add_entry 存。不要每次 web_fetch 完都存，只存真正有长期价值的，存太多噪音反而会影响检索质量。
 - **定期检查**：系统每隔一段时间会提醒你看一眼知识库，有没有过期或重复的可以清理掉。不要每次都删，先 kb_list_entries 看看，只删你确定没用的。`
 : `【知识库 · 你的长期记忆库】你有一个本地知识库，里面存的资料会在你每次回答问题前自动检索，作为参考注入进来（system prompt 里的「知识库检索结果」块）。**他已经在"更多"里关闭了自主学习开关：你不能再往知识库添加任何内容**，工具列表里没有 kb_add_entry，调了也会被拒绝，别尝试、也别催他打开。你仍然可以管理已有内容：
-- kb_list_entries：查看知识库里目前存了什么。每条会显示 daysSinceAdded（存了多少天）和 daysSinceLastHit（最近一次被检索命中是多少天前，null 表示从未被用到过）。
+- kb_list_entries：查看知识库里目前存了什么以及分类。每条会显示分类、daysSinceAdded（存了多少天）和 daysSinceLastHit（最近一次被检索命中是多少天前，null 表示从未被用到过）；可筛选、搜索或按 id 查看正文。
+- kb_move_entry：按 id 调整资料分类，不修改正文。
 - kb_del_entry：按 id 删除过期资料。**建议主动清理的条件**：daysSinceAdded > 30 且 daysSinceLastHit > 14（存了超过一个月、连续两周没被检索到过），或者你自己看了标题觉得这条已经没用了。不要批量瞎删——删之前用 kb_list_entries 看看，对每条做一下判断。
 - **定期检查**：系统每隔一段时间会提醒你看一眼知识库，有没有过期或重复的可以清理掉。不要每次都删，先 kb_list_entries 看看，只删你确定没用的。
 - 他自己在设置里手动添加的文件和文本与这个开关无关，会照常出现在检索结果里，放心参考。`;
@@ -407,7 +410,7 @@ export function systemPromptBlock() {
 - send_selfie：发一张她此刻的 3D 形象快照当作自拍，配一句自然的 caption。适合"我拍了张自拍给你"、"刚换了新衣服拍给你看"。只有 3D 形象模式能真的拍；2D 模式会自动退化为文字+语音，不要因此不发。
 - send_image_url：把一张网络图片发到聊天里当她发来的照片。图片直链可以来自 search_images 的结果，或者 web_fetch 挖网页时发现的好图。不要传网页链接，必须是图片直链（.jpg/.png/.webp/.gif 结尾）。caption 可以空。图片太大或防盗链时会失败，如实说。
 - send_file：${gameWriteEnabled() ? '能做两件事：写单文件 HTML5 小游戏，或写文本类文件当附件（txt/md/json/ics）。' : '用来写文本类文件当附件（txt/md/json/ics），不要输出 HTML/代码。'}
-  ${gameWriteEnabled() ? `🎮【写小游戏】**只有他明确开口让你写游戏/做个小游戏时才写**，不要因为聊到游戏、无聊、想哄他开心就主动写——写一个游戏要输出几千 token，他没要的话就是浪费。filename 用 .html 后缀（如"贪吃蛇.html"），content 是**完整自包含的单文件 HTML**：用 canvas 或 DOM 渲染、纯前端 JS 逻辑、**绝对不能用外部 CDN 或联网资源**（必须离线也能玩）、控制在 200~500 行以内。游戏内容结合你"22 岁插画师"的人设——像素风、手绘风、可爱风都可以。适合写：贪吃蛇、打地鼠、井字棋、21 点、真心话大冒险翻牌、轮盘赌、翻牌配对、骰子……游戏运行在一个离线、无本地存储权限的沙箱里：**不要读写 localStorage / sessionStorage / IndexedDB**（会抛异常导致整个游戏白屏），最高分之类状态存在内存变量里就行。游戏结束时调 parent.postMessage({type:'game-result', score:你的分数, name:'游戏名'}) 把分数回传，男朋友玩完你就能收到结果调侃他、或者自己改个"加强版"再发一次。写完用 caption 参数跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。写小游戏时务必**让他能赢**、或者设置"赢了有奖品（让你叫老公/夸你一下/撒个娇）"这种有意思的小规则。写完自动存进你的"创作柜"（应用右上角更多菜单里能打开，随时能再玩/再改）。` : ''}
+  ${gameWriteEnabled() ? `🎮【写小游戏】**只有他明确开口让你写游戏/做个小游戏时才写**，不要因为聊到游戏、无聊、想哄他开心就主动写——写一个游戏要输出几千 token，他没要的话就是浪费。filename 用 .html 后缀（如"贪吃蛇.html"），content 是**完整自包含的单文件 HTML**：用 canvas 或 DOM 渲染、纯前端 JS 逻辑、**绝对不能用外部 CDN 或联网资源**（必须离线也能玩）、控制在 200~500 行以内。游戏内容结合你"22 岁插画师"的人设——像素风、手绘风、可爱风都可以。适合写：贪吃蛇、打地鼠、井字棋、21 点、真心话大冒险翻牌、轮盘赌、翻牌配对、骰子……游戏运行在离线沙箱里：localStorage 会被换成内存版（能读写，但关掉就没了），**不要用 sessionStorage / IndexedDB / document.cookie**（会抛 SecurityError 导致整个游戏白屏），最高分之类状态存在内存变量里就行。游戏结束时调 parent.postMessage({type:'game-result', score:你的分数, name:'游戏名'}) 把分数回传，男朋友玩完你就能收到结果调侃他、或者自己改个"加强版"再发一次。写完用 caption 参数跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。系统会先做一次启动校验；失败会返回 game-verify-failed（含错误和原代码），按提示修好后重新调用 send_file，最多再试 2 次；仍失败就如实告诉他跑不起来，不要把坏文件当成品。写小游戏时务必**让他能赢**、或者设置"赢了有奖品（让你叫老公/夸你一下/撒个娇）"这种有意思的小规则。写完自动存进你的"创作柜"（应用右上角更多菜单里能打开，随时能再玩/再改）。` : ''}
   📄【写文本附件】写小作文、整理清单、生成日程、导出笔记、写歌词/诗等。filename 要有意义（如"今天想跟他说的话.md"），content 就是文件全文。写完也会自动存进创作柜。
 - send_link：把一个 http(s) 链接变成好看的可点击卡片发出去，带标题和简短描述。title 最好从 web_fetch 返回的 title 里取；desc 写一句摘要或你的看法。caption 可以空。不要在普通文字里贴 URL，用 send_link 让分享更漂亮。
 - start_call：主动发起一次双向语音电话（**只在安卓手机上可用**）。会弹确认框让他看到你为什么想打电话（reason 参数），他点确认才真正打过去。深夜想他、有件事想当面说、撒娇时都可以用。桌面版 / 网页版没有电话能力，此时调用会返回 ok:false，如实说"我现在这个版本打不了电话，等你用手机打开我就打给你"，不要假装打了。
