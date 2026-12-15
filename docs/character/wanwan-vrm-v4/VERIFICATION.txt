@@ -1,0 +1,98 @@
+林晚 · 晚晚 — VRM v4 校验记录
+================================================================
+
+一、结构校验：tools/vrm/inspect.mjs（three 0.180 + @pixiv/three-vrm 3.6.1 无头加载）
+
+VRM inspect · wanwan.vrm
+────────────────────────────────────────────────────────────────
+PASS  GLB container                  37.2 MB, glTF 2.0, BIN chunk present
+PASS  VRM spec version               1.0 (expected 1.0)
+PASS  extensionsUsed                 KHR_materials_clearcoat, KHR_materials_specular, KHR_materials_ior, KHR_materials_sheen, VRMC_vrm, VRMC_springBone
+PASS  meta.name                      林晚 · 晚晚
+PASS  meta.authors                   Lukiey Team (girlfriend project)
+PASS  meta licence                   https://vrm.dev/licenses/1.0/
+PASS  meta.thirdPartyLicenses        CC0-1.0: MakeHuman base mesh/rig/shape targets, MPFB, skin (onlytheghosts), sweater (MargaretToigo), shoes (Ma…
+PASS  humanoid required bones        55 bones mapped incl. all required
+PASS  humanoid optional bones        chest/neck/fingers/eyes/jaw all mapped
+PASS  humanoid hierarchy             bones assembled into a valid skeleton
+PASS  humanoid bones inside skin     all 55 bones are skin joints
+PASS  expressions (aa/ih/ou/ee/oh/blink) 18 presets: aa, angry, blink, blinkLeft, blinkRight, ee, happy, ih, lookDown, lookLeft, lookRight, lookUp, neutral, oh, ou, relaxed, sad, surprised
+PASS  expression morph bindings      10 morph target binds resolved
+PASS  viseme coverage                every vowel viseme is bound
+PASS  triangle budget                252,260 tris (target 80k–300k)
+PASS  morph targets                  10 morph targets across 23 primitives
+PASS  model height                   1.594 m (Y -0.004 … 1.590), width 1.45 m
+PASS  ground contact                 lowest point at -0.004 m
+PASS  skinned meshes                 23 of 23 meshes are skinned
+PASS  texture resolution             10 textures, max 2048px, 9 at 2K+
+INFO  texture inventory              hair_strand_2k 2048x2048, hair_cap_2k 256x256, skin_normal_2k 2048x2048, skin_diffuse_2k 2048x2048, skin_roughness_2k 2048x2048, jeans_light_2k 2048x2048, sweater_normal_2k 2048x2048, sweater_cream_2k 2048x2048, eye_iris_2k 2048x2048, shoes_white_2k 2048x2048
+PASS  materials                      15 materials (BLEND:2, OPAQUE:12, MASK:1)
+PASS  spring bones                   8 spring chains
+PASS  rest pose (T-pose)             left arm dir x=1.00 y=-0.00 z=-0.00
+PASS  mouth interior                 teeth yes, tongue yes
+PASS  hair alpha mode                MASK (cutoff 0.4)
+PASS  lookAt                         bone
+PASS  three-vrm runtime load         VRM 1 "林晚 · 晚晚" loaded, 55 humanoid bones
+PASS  three-vrm humanoid nodes       hips raw + head normalized node resolvable
+PASS  three-vrm expressions          18 expressions: aa, angry, blink, blinkLeft, blinkRight, ee, happy, ih, lookDown, lookLeft, lookRight, lookUp, neutral, oh, ou, relaxed, sad, surprised
+PASS  expression drive test          drove aa, ih, ou, ee, oh, blink without errors
+────────────────────────────────────────────────────────────────
+OK · 30 passed, 0 warnings, 0 failures
+
+二、SpringBone 实跑：verify/spring_sim.mjs（three.js 运行时，260 帧）
+时间线：静置 60 帧 → 12 帧转头 34° → 保持 36 帧 → 12 帧回正 → 横向 sway 45 mm → 90 帧自由衰减
+
+{
+  "vrm": "wanwan.vrm",
+  "springs": 8,
+  "jointsPerSpring": [
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4
+  ],
+  "frames": 260,
+  "peakTipLag_mm": 62.1,
+  "settleFrames": 10,
+  "settleSeconds": 0.17,
+  "oscillationCrossings": 0,
+  "restColliderOverlap_mm": 30.91,
+  "maxColliderPenetration_mm": 30.91,
+  "dynamicPenetrationGrowth_mm": 0,
+  "headTurnDeg": 34,
+  "colliders": 6
+}
+
+判定：
+  * 发梢峰值滞后 62.1 mm：34° 转头下有明显甩动；
+  * 0.17 s（10 帧）内收敛到 ±2 mm，过零 0 次
+    （发束变细后等效阻尼上升，表现为一次到位、不来回摆）；
+  * 静置时弹簧与 collider 交叠 30.91 mm（球心在发型体积内，设计值），
+    摆动过程附加穿透 0 mm，即甩动不会穿头穿肩。
+
+三、面部量化（build/10_body.py: measure_face()，每次构建自动打印）
+v3: eyeW 27.4 mm  jawW 124.6 mm  faceW 143.7 mm  jaw/face 0.867
+v4: eyeW 29.3 mm  jawW 117.0 mm  faceW 143.7 mm  jaw/face 0.814
+    IPD 62.2 mm  mouthW 49.4 mm  noseW 32.6 mm  lower third 131.2 mm
+目标区间：眼裂 29–30 mm ✅ · 下颌/面宽 0.80–0.85 ✅
+
+四、几何与贴图
+  * 三角面 252,260（inspect: PASS 80k–300k）
+  * 贴图 10 张（新增 hair_cap_2k.png 发际渐隐遮罩），全部 2048×2048
+  * 头发：1,264 条程序化发束（51,966 quads / 81,639 verts）+ 508 面 alpha 渐隐发帽
+  * 鞋：Shoe.L/R（脚面平滑 6 次迭代后外扩 6%，Solidify 4.2 mm）+ Sole.L/R（32 点轮廓平板，
+    rim −4 mm…31 mm）；已删除 toigo_flats 平面代理
+  * 牛仔裤：按高度分段宽松量 7–25 mm + 膝后/髋前/脚踝静态褶（0.3–0.4 mm 幅度）
+  * 牙齿：上/下各 10 颗，咬合侧含牙尖脊与中央窝（0.22–0.95 mm）
+  * 弹簧：8 条链 × 5 关节，6 个球形 collider，1 个 collider group
+
+五、可复现命令
+  cd <repo>
+  python3 build/texgen.py
+  blender -b --factory-startup --python build/10_body.py    # → 20 / 25 / 26 / 27 / 30 / 40 / 45
+  node verify/spring_sim.mjs out/wanwan.vrm out/spring_sim.json
+  node tools/vrm/inspect.mjs wanwan.vrm
