@@ -1,0 +1,1174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>晚晚 · VRM 验证台</title>
+<!--
+  晚晚 VRM 验证页（开发工具，不参与业务逻辑，也没被 index.html 引用）
+
+  怎么跑：
+    cd wanwan-pet-app/wanwan-pet && python -m http.server 8080
+    浏览器打开 http://localhost:8080/test-vrm.html
+  仓库里没有 VRM 时，直接点「载入内置 alina.glb」就能跑通全部指标
+  （它是 CC 骨架的普通 GLB：骨骼按名字识别、表情走形态键降级模式）。
+
+  版本对齐：与 package.json 一致 —— three 0.180.0 + @pixiv/three-vrm 3.6.1，
+  加载方式与 src/scene.js 相同（GLTFLoader + MeshoptDecoder + VRMLoaderPlugin）。
+  依赖走 CDN；若要在完全离线的机器上用，先 npm i，再把下面的 importmap 换成
+  本地路径并改用 wanwan-pet-app 作为 http.server 根目录。
+-->
+<style>
+  :root {
+    --bg: #14100f; --panel: #1c1715; --panel2: #241d1a; --line: #3a2d28;
+    --text: #f0e3d8; --dim: #a08b7d; --warm: #ffb08a; --ok: #7ed3a2;
+    --warn: #f0c274; --bad: #e8756b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 13px/1.55 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    display: flex; overflow: hidden;
+  }
+  #stage { position: relative; flex: 1; min-width: 0; }
+  #view { display: block; width: 100%; height: 100%; }
+  #hud {
+    position: absolute; left: 14px; top: 14px; padding: 8px 12px;
+    background: rgba(20,16,15,.72); border: 1px solid var(--line); border-radius: 10px;
+    font-size: 12px; color: var(--dim); pointer-events: none; max-width: 60%;
+  }
+  #hud b { color: var(--text); font-weight: 600; }
+  #drop {
+    position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(255,176,138,.12); border: 2px dashed var(--warm); color: var(--warm);
+    font-size: 16px; pointer-events: none; z-index: 5;
+  }
+  #drop.on { display: flex; }
+  #bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: transparent;
+  }
+  #bar > i { display: block; height: 100%; width: 0; background: var(--warm); transition: width .15s; }
+
+  aside {
+    width: 400px; flex: none; height: 100vh; overflow-y: auto;
+    background: var(--panel); border-left: 1px solid var(--line); padding: 14px 16px 40px;
+  }
+  h1 { font-size: 15px; margin: 0 0 2px; letter-spacing: .02em; }
+  .sub { color: var(--dim); font-size: 11.5px; margin-bottom: 12px; }
+  section { border-top: 1px solid var(--line); padding: 12px 0; }
+  section:first-of-type { border-top: 0; }
+  h2 {
+    font-size: 12px; margin: 0 0 8px; color: var(--warm); font-weight: 600;
+    letter-spacing: .06em; text-transform: uppercase;
+    display: flex; align-items: center; gap: 6px;
+  }
+  h2 small { color: var(--dim); font-weight: 400; letter-spacing: 0; text-transform: none; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 10px; font: inherit; cursor: pointer;
+  }
+  button:hover { border-color: var(--warm); }
+  button.primary { background: #3a2721; border-color: #6b4436; }
+  button.on { background: var(--warm); color: #22140e; border-color: var(--warm); }
+  label.file { display: inline-block; }
+  input[type=file] { display: none; }
+  .slider { display: grid; grid-template-columns: 62px 1fr 44px; gap: 8px; align-items: center; margin: 4px 0; }
+  .slider span { color: var(--dim); font-size: 12px; }
+  .slider output { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
+  input[type=range] { width: 100%; accent-color: var(--warm); }
+  .tag {
+    display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10.5px;
+    border: 1px solid var(--line); color: var(--dim); margin-left: 4px;
+  }
+  .tag.vrm { color: var(--ok); border-color: #35624a; }
+  .tag.morph { color: var(--warn); border-color: #6b5730; }
+  .tag.none { color: var(--bad); border-color: #6b3a35; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-variant-numeric: tabular-nums; }
+  .kv dt { color: var(--dim); }
+  .kv dd { margin: 0; text-align: right; }
+  .bones { display: flex; flex-wrap: wrap; gap: 4px; }
+  .bone {
+    font-size: 11px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--panel2); color: var(--dim); white-space: nowrap;
+  }
+  .bone.yes { color: var(--ok); border-color: #33543f; }
+  .bone.no { color: var(--bad); border-color: #5d322e; }
+  .bone b { color: inherit; font-weight: 600; }
+  .bone i { font-style: normal; opacity: .65; font-size: 10px; margin-left: 4px; }
+  .check { display: flex; gap: 8px; padding: 5px 0; border-bottom: 1px dashed #2e2521; align-items: flex-start; }
+  .check:last-child { border-bottom: 0; }
+  .check input { margin: 3px 0 0; accent-color: var(--warm); }
+  .check .t { flex: 1; min-width: 0; }
+  .check .t b { font-weight: 500; }
+  .check .t em { display: block; font-style: normal; color: var(--dim); font-size: 11px; }
+  .st { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+  .st.pass { color: var(--ok); border-color: #33543f; }
+  .st.warn { color: var(--warn); border-color: #6b5730; }
+  .st.fail { color: var(--bad); border-color: #5d322e; }
+  .st.wait { color: var(--dim); }
+  #msg { color: var(--bad); font-size: 12px; min-height: 16px; margin-top: 6px; }
+  .note { color: var(--dim); font-size: 11px; margin-top: 6px; }
+  @media (max-width: 820px) {
+    body { flex-direction: column; overflow: auto; }
+    #stage { height: 52vh; flex: none; }
+    aside { width: 100%; height: auto; border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <canvas id="view"></canvas>
+  <div id="hud"><b>等待载入模型</b></div>
+  <div id="drop">松手载入 .vrm / .glb</div>
+  <div id="bar"><i></i></div>
+</div>
+
+<aside>
+  <h1>晚晚 · VRM 验证台</h1>
+  <div class="sub">three 0.180.0 + @pixiv/three-vrm 3.6.1</div>
+
+  <section>
+    <h2>模型</h2>
+    <div class="row">
+      <button id="btnBuiltin" class="primary">载入内置 alina.glb</button>
+      <label class="file"><button id="btnPick">选择文件…</button>
+        <input type="file" id="file" accept=".vrm,.glb,.gltf,model/gltf-binary"></label>
+      <button id="btnUnload">卸载</button>
+    </div>
+    <div id="msg"></div>
+    <div class="note">也可以把文件直接拖到左边画面里。单文件 .vrm / .glb 都可以。</div>
+  </section>
+
+  <section id="secBlink">
+    <h2>眨眼</h2>
+    <div class="row">
+      <button id="blinkOnce">眨一次</button>
+      <button id="blinkBoth">全闭</button>
+      <button id="blinkZero">睁开</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>口型 <small>互斥，点一个开一个</small></h2>
+    <div class="row" id="visemeBtns"></div>
+    <div id="visemeSliders"></div>
+    <div class="note" id="mouthNote"></div>
+  </section>
+
+  <section>
+    <h2>表情 <small>四个基础情绪</small></h2>
+    <div class="row" id="emotionBtns"></div>
+    <div id="emotionSliders"></div>
+  </section>
+
+  <section id="secLook">
+    <h2>视线 lookAt</h2>
+    <div class="row">
+      <button id="lookAuto">自动扫视</button>
+      <button id="lookReset">回正</button>
+    </div>
+    <div class="note" id="lookNote">—</div>
+  </section>
+
+  <section>
+    <h2>性能与规模</h2>
+    <dl class="kv" id="stats"></dl>
+  </section>
+
+  <section>
+    <h2>验证清单 <small id="checkSum">0 / 0</small></h2>
+    <div id="checklist"></div>
+    <div class="note">左边是人工签核框，右边是自动判定。灰色「待测」表示还没载入模型。</div>
+  </section>
+
+  <section>
+    <h2>骨骼检查 <small>VRM Humanoid 明细</small></h2>
+    <div id="boneGroups"></div>
+  </section>
+</aside>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.1/lib/three-vrm.module.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+// 与 src/scene.js 的内置模型路径保持一致
+const BUILTIN_URL = 'assets3d/alina.glb?v=hd-raw';
+
+// 移动端验收阈值（按手机 GPU 的保守预算，可在控制台改 window.VRM_BUDGET）
+const BUDGET = window.VRM_BUDGET || { tris: 200000, materials: 20, drawCalls: 32, fps: 30 };
+
+// ------------------------------------------------------------ 骨骼候选名 ----
+// 同一个 Humanoid 骨在不同来源里的叫法；顺序 = 可信度。
+// VRM 优先用 vrm.humanoid.getRawBoneNode()，这里的名字用于普通 GLB（MetaHuman / CC）。
+const BODY_CANDIDATES = {
+  hips: ['hips', 'J_Bip_C_Hips', 'CC_Base_Hip', 'CC_Base_Hips', 'pelvis'],
+  spine: ['spine', 'J_Bip_C_Spine', 'CC_Base_Spine01', 'spine_01'],
+  chest: ['chest', 'J_Bip_C_Chest', 'CC_Base_Spine02', 'spine_03'],
+  upperChest: ['upperChest', 'J_Bip_C_UpperChest', 'spine_05'],
+  neck: ['neck', 'J_Bip_C_Neck', 'CC_Base_NeckTwist01', 'neck_01'],
+  head: ['head', 'J_Bip_C_Head', 'CC_Base_Head'],
+  jaw: ['jaw', 'J_Bip_C_Jaw', 'CC_Base_JawRoot'],
+  leftEye: ['leftEye', 'J_Adj_L_FaceEye', 'CC_Base_L_Eye', 'eye_l'],
+  rightEye: ['rightEye', 'J_Adj_R_FaceEye', 'CC_Base_R_Eye', 'eye_r'],
+  leftShoulder: ['leftShoulder', 'J_Bip_L_Shoulder', 'CC_Base_L_Clavicle', 'clavicle_l'],
+  leftUpperArm: ['leftUpperArm', 'J_Bip_L_UpperArm', 'CC_Base_L_Upperarm', 'upperarm_l'],
+  leftLowerArm: ['leftLowerArm', 'J_Bip_L_LowerArm', 'CC_Base_L_Forearm', 'lowerarm_l'],
+  leftHand: ['leftHand', 'J_Bip_L_Hand', 'CC_Base_L_Hand', 'hand_l'],
+  rightShoulder: ['rightShoulder', 'J_Bip_R_Shoulder', 'CC_Base_R_Clavicle', 'clavicle_r'],
+  rightUpperArm: ['rightUpperArm', 'J_Bip_R_UpperArm', 'CC_Base_R_Upperarm', 'upperarm_r'],
+  rightLowerArm: ['rightLowerArm', 'J_Bip_R_LowerArm', 'CC_Base_R_Forearm', 'lowerarm_r'],
+  rightHand: ['rightHand', 'J_Bip_R_Hand', 'CC_Base_R_Hand', 'hand_r'],
+  leftUpperLeg: ['leftUpperLeg', 'J_Bip_L_UpperLeg', 'CC_Base_L_Thigh', 'thigh_l'],
+  leftLowerLeg: ['leftLowerLeg', 'J_Bip_L_LowerLeg', 'CC_Base_L_Calf', 'calf_l'],
+  leftFoot: ['leftFoot', 'J_Bip_L_Foot', 'CC_Base_L_Foot', 'foot_l'],
+  leftToes: ['leftToes', 'J_Bip_L_ToeBase', 'CC_Base_L_ToeBase', 'ball_l'],
+  rightUpperLeg: ['rightUpperLeg', 'J_Bip_R_UpperLeg', 'CC_Base_R_Thigh', 'thigh_r'],
+  rightLowerLeg: ['rightLowerLeg', 'J_Bip_R_LowerLeg', 'CC_Base_R_Calf', 'calf_r'],
+  rightFoot: ['rightFoot', 'J_Bip_R_Foot', 'CC_Base_R_Foot', 'foot_r'],
+  rightToes: ['rightToes', 'J_Bip_R_ToeBase', 'CC_Base_R_ToeBase', 'ball_r'],
+};
+
+// 手指：VRM 规范名（Little 不是 Pinky）↔ VRM0 J_Bip ↔ CC ↔ MetaHuman
+const FINGERS = [
+  { name: 'Thumb', segs: ['Metacarpal', 'Proximal', 'Distal'], cc: 'Thumb', mh: 'thumb' },
+  { name: 'Index', segs: ['Proximal', 'Intermediate', 'Distal'], cc: 'Index', mh: 'index' },
+  { name: 'Middle', segs: ['Proximal', 'Intermediate', 'Distal'], cc: 'Mid', mh: 'middle' },
+  { name: 'Ring', segs: ['Proximal', 'Intermediate', 'Distal'], cc: 'Ring', mh: 'ring' },
+  { name: 'Little', segs: ['Proximal', 'Intermediate', 'Distal'], cc: 'Pinky', mh: 'pinky' },
+];
+
+function fingerSpecs() {
+  const out = [];
+  for (const side of ['Left', 'Right']) {
+    const L = side === 'Left' ? 'L' : 'R';
+    const l = side === 'Left' ? 'l' : 'r';
+    for (const f of FINGERS) {
+      f.segs.forEach((seg, i) => {
+        out.push({
+          spec: side.toLowerCase() + f.name + seg,
+          candidates: [
+            side.toLowerCase() + f.name + seg,
+            `J_Bip_${L}_${f.name}${i + 1}`,
+            `CC_Base_${L}_${f.cc}${i + 1}`,
+            `${f.mh}_0${i + 1}_${l}`,
+          ],
+        });
+      });
+    }
+  }
+  return out;
+}
+
+const FINGER_SPECS = fingerSpecs();
+const REQUIRED_SPECS = [
+  'hips', 'spine', 'head',
+  'leftUpperArm', 'leftLowerArm', 'leftHand',
+  'rightUpperArm', 'rightLowerArm', 'rightHand',
+  'leftUpperLeg', 'leftLowerLeg', 'leftFoot',
+  'rightUpperLeg', 'rightLowerLeg', 'rightFoot',
+];
+const OPTIONAL_SPECS = ['chest', 'upperChest', 'neck', 'jaw', 'leftEye', 'rightEye',
+  'leftShoulder', 'rightShoulder', 'leftToes', 'rightToes'];
+
+// 表情预设 + 权限：VRM 用 expressionManager，普通 GLB 用同名 CC 形态键近似。
+const PRESET_EMOTIONS = ['happy', 'angry', 'sad', 'relaxed'];
+const PRESET_VISEMES = ['aa', 'ih', 'ou', 'ee', 'oh'];
+const PRESET_ALL = ['aa', 'ih', 'ou', 'ee', 'oh', 'blink', 'blinkLeft', 'blinkRight',
+  'happy', 'angry', 'sad', 'relaxed', 'surprised'];
+
+const MORPH_FALLBACK = {
+  aa: [['Jaw_Open', 0.9]],
+  ih: [['Jaw_Open', 0.2], ['Mouth_Smile_L', 0.3], ['Mouth_Smile_R', 0.3]],
+  ou: [['Mouth_Pucker_Up_L', 0.7], ['Mouth_Pucker_Up_R', 0.7], ['Mouth_Funnel_Up_L', 0.4], ['Mouth_Funnel_Up_R', 0.4]],
+  ee: [['Mouth_Smile_L', 0.5], ['Mouth_Smile_R', 0.5], ['Jaw_Open', 0.12]],
+  oh: [['Mouth_Funnel_Up_L', 0.7], ['Mouth_Funnel_Up_R', 0.7], ['Jaw_Open', 0.5]],
+  blink: [['Eye_Blink_L', 0.95], ['Eye_Blink_R', 0.95], ['Eyelash_Upper_Down_L', 0.6], ['Eyelash_Upper_Down_R', 0.6]],
+  blinkLeft: [['Eye_Blink_L', 0.95]],
+  blinkRight: [['Eye_Blink_R', 0.95]],
+  happy: [['Mouth_Smile_L', 0.8], ['Mouth_Smile_R', 0.8], ['Cheek_Raise_L', 0.4], ['Cheek_Raise_R', 0.4], ['Eye_Squint_L', 0.3], ['Eye_Squint_R', 0.3]],
+  angry: [['Brow_Drop_L', 0.8], ['Brow_Drop_R', 0.8], ['Mouth_Frown_L', 0.35], ['Mouth_Frown_R', 0.35], ['Eye_Squint_L', 0.2], ['Eye_Squint_R', 0.2]],
+  sad: [['Brow_Raise_Inner_L', 0.7], ['Brow_Raise_Inner_R', 0.7], ['Mouth_Frown_L', 0.55], ['Mouth_Frown_R', 0.55]],
+  relaxed: [['Mouth_Smile_L', 0.16], ['Mouth_Smile_R', 0.16], ['Eye_Squint_L', 0.1], ['Eye_Squint_R', 0.1]],
+  surprised: [['Brow_Raise_Inner_L', 0.85], ['Brow_Raise_Inner_R', 0.85], ['Eye_Wide_L', 0.8], ['Eye_Wide_R', 0.8], ['Jaw_Open', 0.3]],
+};
+
+// --------------------------------------------------------------- 渲染环境 ----
+
+// 没有 WebGL 时明确报错：远程桌面 / 虚拟机里常见，否则只会看到一个空面板
+const glProbe = document.createElement('canvas');
+const glOk = !!(glProbe.getContext('webgl2') || glProbe.getContext('webgl'));
+if (!glOk) {
+  document.getElementById('hud').textContent = '当前浏览器没有 WebGL，无法渲染 3D';
+  document.getElementById('msg').textContent =
+    '拿不到 WebGL 上下文（常见于无显卡的远程桌面 / 虚拟机）。换一台有 GPU 的机器，或在浏览器设置里打开硬件加速后再刷新。';
+  throw new Error('WebGL unavailable');
+}
+
+const canvas = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x14100f);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.45;
+pmrem.dispose();
+
+scene.add(new THREE.HemisphereLight(0xfff1e0, 0x2a1d18, 1.1));
+const keyLight = new THREE.DirectionalLight(0xffe6cf, 2.2);
+keyLight.position.set(1.6, 3.0, 2.6);
+scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0xff9d6e, 1.4);
+rimLight.position.set(-2.4, 2.2, -1.8);
+scene.add(rimLight);
+
+const camera = new THREE.PerspectiveCamera(30, 1, 0.01, 60);
+camera.position.set(0, 1.2, 3);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.target.set(0, 1.1, 0);
+
+// 视线测试用的目标点（VRM lookAt.target）
+const lookTarget = new THREE.Object3D();
+lookTarget.position.set(0, 1.6, 2.4);
+scene.add(lookTarget);
+
+// -------------------------------------------------------------- 运行状态 ----
+
+const state = {
+  model: null,
+  vrm: null,
+  source: '',
+  bones: new Map(),        // 'lowercasename' -> Object3D
+  boneFound: new Map(),    // spec -> { node, name, via }
+  morphMeshes: [],         // [{ dict, inf }]
+  morphNames: new Set(),
+  exprCaps: new Map(),     // preset -> 'vrm' | 'morph' | 'none'
+  values: {},              // preset -> 0..1（UI 的唯一真源）
+  look: { auto: false, yaw: 0, pitch: 0, t: 0 },
+  stats: null,
+  fps: 0,
+  drawCalls: 0,
+  trisDrawn: 0,
+};
+
+// ------------------------------------------------------------------- UI ----
+
+const $ = (id) => document.getElementById(id);
+const msg = (text) => { $('msg').textContent = text || ''; };
+
+/* 一条滑块：标题 + range + 数值。内部按 0..1000 步进，外部只谈真实值。
+   opts: { min = 0, max = 1, value = 0 }，返回 { el, set(v) }。 */
+function makeSlider(parent, label, onInput, opts = {}) {
+  const min = opts.min ?? 0;
+  const max = opts.max ?? 1;
+  const value = opts.value ?? min;
+  const wrap = document.createElement('div');
+  wrap.className = 'slider';
+  const name = document.createElement('span');
+  name.textContent = label;
+  const input = document.createElement('input');
+  input.type = 'range';
+  input.min = '0';
+  input.max = '1000';
+  const out = document.createElement('output');
+  const toValue = () => min + (Number(input.value) / 1000) * (max - min);
+  const render = (v) => { out.textContent = v.toFixed(2); };
+  input.value = String(Math.round(((value - min) / (max - min)) * 1000));
+  render(value);
+  wrap.append(name, input, out);
+  input.addEventListener('input', () => {
+    const v = toValue();
+    render(v);
+    onInput(v);
+  });
+  parent.append(wrap);
+  return {
+    el: wrap,
+    set(v) {
+      input.value = String(Math.round(((v - min) / (max - min)) * 1000));
+      render(v);
+    },
+  };
+}
+
+const visemeSliders = {};
+const emotionSliders = {};
+const visemeButtons = {};
+const emotionButtons = {};
+
+for (const name of PRESET_VISEMES) {
+  const btn = document.createElement('button');
+  btn.textContent = name;
+  btn.addEventListener('click', () => triggerViseme(name));
+  $('visemeBtns').append(btn);
+  visemeButtons[name] = btn;
+  visemeSliders[name] = makeSlider($('visemeSliders'), name, (v) => {
+    setViseme(name, v, true);
+  });
+}
+
+for (const name of PRESET_EMOTIONS) {
+  const btn = document.createElement('button');
+  btn.textContent = name;
+  btn.addEventListener('click', () => triggerEmotion(name));
+  $('emotionBtns').append(btn);
+  emotionButtons[name] = btn;
+  emotionSliders[name] = makeSlider($('emotionSliders'), name, (v) => setValue(name, v));
+}
+
+const blinkSlider = makeSlider($('secBlink'), 'blink', (v) => setValue('blink', v));
+
+// 五官状态的唯一入口：VRM 走表情预设，普通 GLB 走形态键近似
+function setValue(name, value) {
+  state.values[name] = Math.max(0, Math.min(1, value));
+}
+
+function setViseme(name, value, fromSlider) {
+  for (const other of PRESET_VISEMES) if (other !== name) state.values[other] = 0;
+  state.values[name] = Math.max(0, Math.min(1, value));
+  if (fromSlider) {
+    for (const other of PRESET_VISEMES) {
+      if (other === name) visemeSliders[other].set(state.values[other]);
+      else if (state.values[other] === 0 && visemeSliders[other]) visemeSliders[other].set(0);
+    }
+  }
+}
+
+function triggerViseme(name) {
+  for (const other of PRESET_VISEMES) state.values[other] = 0;
+  state.values[name] = 1;
+  for (const other of PRESET_VISEMES) {
+    visemeSliders[other].set(other === name ? 1 : 0);
+    visemeButtons[other].classList.toggle('on', other === name);
+  }
+  setTimeout(() => {
+    // 双击「听」一下口型：1.1 秒后自动收口
+    if (state.values[name] === 1) {
+      state.values[name] = 0;
+      visemeSliders[name].set(0);
+      visemeButtons[name].classList.remove('on');
+    }
+  }, 1100);
+}
+
+function triggerEmotion(name) {
+  const next = state.values[name] > 0.5 ? 0 : 1;
+  state.values[name] = next;
+  emotionSliders[name].set(next);
+  emotionButtons[name].classList.toggle('on', next > 0.5);
+}
+
+$('blinkOnce').addEventListener('click', () => {
+  if (state.blinkTimer) return;
+  let t = 0;
+  state.blinkTimer = setInterval(() => {
+    t += 40;
+    const p = Math.min(1, t / 180);
+    setValue('blink', Math.sin(p * Math.PI));
+    blinkSlider.set(state.values.blink || 0);
+    if (p >= 1) {
+      clearInterval(state.blinkTimer);
+      state.blinkTimer = null;
+      setValue('blink', 0);
+      blinkSlider.set(0);
+    }
+  }, 40);
+});
+$('blinkBoth').addEventListener('click', () => { setValue('blink', 1); blinkSlider.set(1); });
+$('blinkZero').addEventListener('click', () => { setValue('blink', 0); blinkSlider.set(0); });
+
+// 视线控制：-1..1，0 是正前方
+const yawSlider = makeSlider($('secLook'), '水平', (v) => {
+  state.look.auto = false;
+  $('lookAuto').classList.remove('on');
+  state.look.yaw = v;
+}, { min: -1, max: 1 });
+const pitchSlider = makeSlider($('secLook'), '垂直', (v) => {
+  state.look.auto = false;
+  $('lookAuto').classList.remove('on');
+  state.look.pitch = v;
+}, { min: -1, max: 1 });
+
+$('lookAuto').addEventListener('click', () => {
+  state.look.auto = !state.look.auto;
+  $('lookAuto').classList.toggle('on', state.look.auto);
+});
+$('lookReset').addEventListener('click', () => {
+  state.look.auto = false;
+  state.look.yaw = 0;
+  state.look.pitch = 0;
+  $('lookAuto').classList.remove('on');
+  yawSlider.set(0);
+  pitchSlider.set(0);
+});
+
+// ------------------------------------------------------------------ 加载 ----
+
+const loader = new GLTFLoader();
+loader.setMeshoptDecoder(MeshoptDecoder);
+loader.register((parser) => new VRMLoaderPlugin(parser));
+
+const bar = $('bar').firstElementChild;
+function progress(p) {
+  bar.style.width = (p > 0 && p < 1) ? `${Math.round(p * 100)}%` : (p >= 1 ? '100%' : '0');
+  if (p >= 1) setTimeout(() => { bar.style.width = '0'; }, 400);
+}
+
+function clearModel() {
+  if (state.model) {
+    scene.remove(state.model);
+    state.model.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+      for (const m of mats) if (m) m.dispose();
+    });
+  }
+  state.model = null;
+  state.vrm = null;
+  state.bones.clear();
+  state.boneFound.clear();
+  state.morphMeshes = [];
+  state.morphNames.clear();
+  state.exprCaps.clear();
+  state.stats = null;
+  state.values = {};
+  state.source = '';
+  for (const s of [...Object.values(visemeSliders), ...Object.values(emotionSliders)]) s.set(0);
+  blinkSlider.set(0);
+  for (const b of [...Object.values(visemeButtons), ...Object.values(emotionButtons)]) b.classList.remove('on');
+  $('hud').innerHTML = '<b>等待载入模型</b>';
+}
+
+function attach(gltf, source) {
+  const model = gltf.scene;
+  const vrm = gltf.userData?.vrm || null;
+  state.model = model;
+  state.vrm = vrm;
+  state.source = source;
+
+  if (vrm) {
+    VRMUtils.rotateVRM0(vrm);           // VRM 0.x 的正面约定差 180°
+    vrm.humanoid.autoUpdateHumanBones = true;
+    if (vrm.lookAt) {
+      vrm.lookAt.target = lookTarget;
+      vrm.lookAt.autoUpdate = true;
+    }
+  }
+
+  scene.add(model);
+  model.updateMatrixWorld(true);
+
+  // 骨骼索引：先收骨骼，再收普通节点（CC 的 Upperarm/Forearm 不是 joint）
+  const nodes = new Map();
+  const add = (o, force) => {
+    const k = o.name.toLowerCase();
+    if (!k) return;
+    if (force || !nodes.has(k)) nodes.set(k, o);
+  };
+  model.traverse((o) => { if (o.isBone) add(o, true); });
+  model.traverse((o) => add(o, false));
+  state.bones = nodes;
+
+  resolveBones();
+  collectMorphs(model);
+  detectExpressionCaps();
+  state.stats = collectStats(model);
+  frameModel();
+  renderer.render(scene, camera);   // 先出一帧，draw call / 本帧三角面立刻有数
+  state.drawCalls = renderer.info.render.calls;
+  state.trisDrawn = renderer.info.render.triangles;
+  updateBoneUI();
+  updateStatsUI();
+  updateMouthNote();
+  updateLookNote();
+  $('hud').innerHTML = `<b>${vrm ? 'VRM' : 'GLB（非 VRM）'}</b> · ${source.split('/').pop()}`;
+  msg('');
+}
+
+function resolveBones() {
+  state.boneFound.clear();
+  const vrm = state.vrm;
+  for (const [spec, candidates] of Object.entries(BODY_CANDIDATES)) {
+    let node = null;
+    let via = '';
+    if (vrm) {
+      const raw = vrm.humanoid.getRawBoneNode(spec);
+      if (raw) { node = raw; via = 'humanoid'; }
+    }
+    if (!node) {
+      for (const name of candidates) {
+        const hit = state.bones.get(name.toLowerCase());
+        if (hit) { node = hit; via = 'name'; break; }
+      }
+    }
+    if (node) state.boneFound.set(spec, { node, name: node.name, via });
+  }
+  for (const { spec, candidates } of FINGER_SPECS) {
+    let node = null;
+    let via = '';
+    if (vrm) {
+      const raw = vrm.humanoid.getRawBoneNode(spec);
+      if (raw) { node = raw; via = 'humanoid'; }
+    }
+    if (!node) {
+      for (const name of candidates) {
+        const hit = state.bones.get(name.toLowerCase());
+        if (hit) { node = hit; via = 'name'; break; }
+      }
+    }
+    if (node) state.boneFound.set(spec, { node, name: node.name, via });
+  }
+}
+
+function collectMorphs(model) {
+  state.morphMeshes = [];
+  state.morphNames = new Set();
+  model.traverse((o) => {
+    if (!o.isMesh || !o.morphTargetDictionary) return;
+    state.morphMeshes.push({ dict: o.morphTargetDictionary, inf: o.morphTargetInfluences });
+    for (const name of Object.keys(o.morphTargetDictionary)) state.morphNames.add(name);
+  });
+}
+
+function detectExpressionCaps() {
+  state.exprCaps.clear();
+  const manager = state.vrm?.expressionManager;
+  for (const name of PRESET_ALL) {
+    if (manager && manager.getExpression(name)) state.exprCaps.set(name, 'vrm');
+    else if ((MORPH_FALLBACK[name] || []).some(([m]) => state.morphNames.has(m))) {
+      state.exprCaps.set(name, 'morph');
+    } else state.exprCaps.set(name, 'none');
+  }
+}
+
+function collectStats(model) {
+  let tris = 0;
+  let verts = 0;
+  let meshes = 0;
+  let skinned = 0;
+  let bones = 0;
+  let morphCount = 0;
+  const materials = new Set();
+  const textures = new Set();
+  model.traverse((o) => {
+    if (o.isBone) bones++;
+    if (!o.isMesh) return;
+    meshes++;
+    if (o.isSkinnedMesh) skinned++;
+    const g = o.geometry;
+    if (g) {
+      verts += g.attributes.position ? g.attributes.position.count : 0;
+      tris += g.index ? g.index.count / 3 : (g.attributes.position ? g.attributes.position.count / 3 : 0);
+    }
+    if (o.morphTargetDictionary) morphCount += Object.keys(o.morphTargetDictionary).length;
+    const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    for (const m of mats) {
+      if (!m) continue;
+      materials.add(m.uuid);
+      for (const v of Object.values(m)) if (v && v.isTexture) textures.add(v.uuid);
+    }
+  });
+  const meta = state.vrm?.meta;
+  return {
+    meshes, skinned, bones, tris: Math.round(tris), verts, morphCount,
+    materials: materials.size, textures: textures.size,
+    vrmVersion: meta ? (meta.metaVersion === '0' ? 'VRM 0.x' : 'VRM 1.0') : '—',
+    vrmName: meta ? (meta.title || meta.name || '—') : '—',
+  };
+}
+
+function frameModel() {
+  const box = new THREE.Box3().setFromObject(state.model);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const dist = (size.y * 1.25) / (2 * Math.tan((camera.fov * Math.PI / 180) / 2));
+  controls.target.copy(center);
+  camera.position.set(center.x, center.y + size.y * 0.02, center.z + dist);
+  camera.near = Math.max(0.01, dist * 0.01);
+  camera.far = dist * 20;
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+// --------------------------------------------------------- 面部数值下发 ----
+
+function applyFace() {
+  const manager = state.vrm?.expressionManager;
+  if (manager) {
+    // VRM：预设缺哪个就不动哪个，避免 setValue 抛错
+    for (const name of PRESET_ALL) {
+      if (state.exprCaps.get(name) !== 'vrm') continue;
+      manager.setValue(name, state.values[name] || 0);
+    }
+    return;
+  }
+  // 普通 GLB：重置全部形态键后按近似表叠加，量级与 VRM 预设接近
+  if (!state.morphMeshes.length) return;
+  for (const mm of state.morphMeshes) mm.inf.fill(0);
+  for (const name of PRESET_ALL) {
+    const value = state.values[name] || 0;
+    if (!value) continue;
+    for (const [morph, gain] of MORPH_FALLBACK[name] || []) {
+      for (const mm of state.morphMeshes) {
+        const idx = mm.dict[morph];
+        if (idx === undefined) continue;
+        mm.inf[idx] = Math.max(mm.inf[idx], Math.min(1, value * gain));
+      }
+    }
+  }
+}
+
+function applyLook(dt) {
+  const vrm = state.vrm;
+  if (state.look.auto) {
+    state.look.t += dt;
+    const yaw = Math.sin(state.look.t * 1.1);
+    const pitch = Math.sin(state.look.t * 0.7) * 0.5;
+    lookTarget.position.set(Math.sin(yaw) * 1.2, headHeight() + pitch * 0.25, 3 * Math.cos(yaw));
+  } else {
+    lookTarget.position.set(state.look.yaw * 1.4, headHeight() + state.look.pitch * 0.35, 2.4);
+  }
+  if (vrm?.lookAt) return;   // VRM 自己处理
+  // 普通 GLB：没有 lookAt，改成转动头部（有颈骨连颈一起带一点）
+  const head = state.boneFound.get('head')?.node;
+  if (!head) return;
+  if (!head.userData.__baseQuat) head.userData.__baseQuat = head.quaternion.clone();
+  const base = head.userData.__baseQuat;
+  const euler = new THREE.Euler(-state.look.pitch * 0.18, state.look.yaw * 0.32, 0, 'YXZ');
+  head.quaternion.copy(base).multiply(new THREE.Quaternion().setFromEuler(euler));
+}
+
+function headHeight() {
+  const head = state.boneFound.get('head')?.node;
+  if (head) {
+    const v = head.getWorldPosition(new THREE.Vector3());
+    return v.y + 0.12;
+  }
+  return state.stats ? 1.5 : 1.5;
+}
+
+// ----------------------------------------------------------------- 渲染 ----
+
+let lastT = performance.now();
+let frames = 0;
+let fpsAcc = 0;
+
+function tick() {
+  requestAnimationFrame(tick);
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+
+  if (state.model) {
+    if (state.vrm) {
+      state.vrm.update(dt);
+      if (state.vrm.lookAt) state.vrm.lookAt.autoUpdate = true;
+    }
+    applyFace();
+    applyLook(dt);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+
+  state.drawCalls = renderer.info.render.calls;
+  state.trisDrawn = renderer.info.render.triangles;
+
+  frames++;
+  fpsAcc += dt;
+  if (fpsAcc >= 0.5) {
+    state.fps = frames / fpsAcc;
+    frames = 0;
+    fpsAcc = 0;
+    updatePerfUI();
+    updateChecklist();
+  }
+}
+
+function resize() {
+  const w = canvas.clientWidth || 1;
+  const h = canvas.clientHeight || 1;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(canvas);
+resize();
+
+// ------------------------------------------------------------- 界面渲染 ----
+
+function boneChip(spec, found) {
+  const el = document.createElement('span');
+  el.className = 'bone ' + (found ? 'yes' : 'no');
+  el.innerHTML = `<b>${found ? '✓' : '✗'}</b> ${spec}` +
+    (found ? `<i>${found.name}</i>` : '');
+  el.title = found ? `${spec} → ${found.name}（${found.via === 'humanoid' ? 'VRM Humanoid' : '按骨名识别'}）`
+    : `${spec} 缺失`;
+  return el;
+}
+
+function updateBoneUI() {
+  const host = $('boneGroups');
+  host.innerHTML = '';
+
+  const block = (title, specs) => {
+    const h = document.createElement('div');
+    h.className = 'sub';
+    h.style.margin = '8px 0 4px';
+    const hit = specs.filter((s) => state.boneFound.has(s)).length;
+    h.innerHTML = `${title} <b style="color:${hit === specs.length ? 'var(--ok)' : 'var(--warn)'}">${hit}/${specs.length}</b>`;
+    const wrap = document.createElement('div');
+    wrap.className = 'bones';
+    for (const spec of specs) wrap.append(boneChip(spec, state.boneFound.get(spec)));
+    host.append(h, wrap);
+  };
+
+  if (!state.model) {
+    host.innerHTML = '<div class="note">载入模型后显示。</div>';
+    return;
+  }
+  block('必需 15 根', REQUIRED_SPECS);
+  block('躯干/头脸可选', OPTIONAL_SPECS);
+  block('左手手指 15 根', FINGER_SPECS.slice(0, 15).map((f) => f.spec));
+  block('右手手指 15 根', FINGER_SPECS.slice(15).map((f) => f.spec));
+}
+
+function updateStatsUI() {
+  const s = state.stats;
+  const host = $('stats');
+  if (!s) { host.innerHTML = '<dt>状态</dt><dd>未载入</dd>'; return; }
+  const rows = [
+    ['格式', s.vrmVersion],
+    ['名称', s.vrmName],
+    ['三角面', s.tris.toLocaleString()],
+    ['顶点', s.verts.toLocaleString()],
+    ['网格 / 蒙皮', `${s.meshes} / ${s.skinned}`],
+    ['材质', String(s.materials)],
+    ['贴图', String(s.textures)],
+    ['骨骼', String(s.bones)],
+    ['形态键', String(s.morphCount)],
+    ['draw call', String(state.drawCalls)],
+    ['本帧三角面', state.trisDrawn.toLocaleString()],
+    ['帧率', state.fps ? state.fps.toFixed(1) + ' fps' : '—'],
+  ];
+  host.innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+}
+
+function updatePerfUI() {
+  const s = state.stats;
+  if (!s) return;
+  const host = $('stats');
+  const fpsEls = host.querySelectorAll('dd');
+  if (fpsEls.length >= 12) {
+    fpsEls[9].textContent = String(state.drawCalls);
+    fpsEls[10].textContent = state.trisDrawn.toLocaleString();
+    fpsEls[11].textContent = state.fps.toFixed(1) + ' fps';
+    fpsEls[11].style.color = state.fps < BUDGET.fps ? 'var(--bad)' : 'var(--ok)';
+  }
+}
+
+function updateMouthNote() {
+  const note = $('mouthNote');
+  if (!state.model) { note.textContent = '载入后显示每个口型的可用性。'; return; }
+  const rows = PRESET_ALL.map((n) => {
+    const cap = state.exprCaps.get(n) || 'none';
+    const label = cap === 'vrm' ? 'VRM 预设' : cap === 'morph' ? '形态键降级' : '缺失';
+    const cls = cap === 'vrm' ? 'vrm' : cap === 'morph' ? 'morph' : 'none';
+    return `${n}<span class="tag ${cls}">${label}</span>`;
+  });
+  note.innerHTML = rows.join(' · ');
+}
+
+function updateLookNote() {
+  const note = $('lookNote');
+  if (!state.model) { note.textContent = '—'; return; }
+  if (state.vrm?.lookAt) { note.textContent = 'VRM lookAt 可用（角度 + 视线目标）'; return; }
+  const head = state.boneFound.get('head');
+  note.textContent = head
+    ? `无 VRM lookAt，降级为转动头部骨（${head.name}）`
+    : '既无 lookAt 也无头骨，视线不可测';
+}
+
+// ------------------------------------------------------------ 验证清单 ----
+
+const CHECKS = [
+  {
+    id: 'load', title: '模型加载成功',
+    detail: '文件能解析，场景里有可见网格',
+    auto: () => state.model && state.stats && state.stats.meshes > 0
+      ? ['pass', `${state.source.split('/').pop()} · ${state.stats.meshes} 个网格`]
+      : ['fail', '未载入或网格为空'],
+  },
+  {
+    id: 'vrm', title: '是合规 VRM（不是普通 GLB）',
+    detail: '导出的文件应带 VRM 扩展，否则表情/lookAt 都拿不到',
+    auto: () => state.vrm ? ['pass', state.stats?.vrmVersion || 'VRM']
+      : ['warn', '普通 GLB，仅能验证几何与骨架'],
+  },
+  {
+    id: 'required', title: 'Humanoid 必需 15 根骨骼齐全',
+    detail: '缺一根 VRM 就判定为不合法',
+    auto: () => {
+      if (!state.model) return ['wait', '待测'];
+      const miss = REQUIRED_SPECS.filter((s) => !state.boneFound.has(s));
+      return miss.length ? ['fail', `缺 ${miss.length}：${miss.join(', ')}`]
+        : ['pass', '15 / 15'];
+    },
+  },
+  {
+    id: 'fingers', title: '手指骨 30 根齐全（Little 而非 Pinky）',
+    detail: 'MetaHuman 的 pinky_01..03 必须落到 VRM 的 Little 三段',
+    auto: () => {
+      if (!state.model) return ['wait', '待测'];
+      const miss = FINGER_SPECS.filter((f) => !state.boneFound.has(f.spec)).map((f) => f.spec);
+      if (miss.length) return ['fail', `缺 ${miss.length}：${miss.slice(0, 4).join(', ')}…`];
+      const pinky = [...state.bones.keys()].filter((n) => /pinky/.test(n) && !/toe/.test(n));
+      return pinky.length
+        ? ['warn', '30 / 30，但仍有 pinky 命名（CC/MetaHuman 原生名，VRM 应为 Little）']
+        : ['pass', '30 / 30，命名符合规范'];
+    },
+  },
+  {
+    id: 'blink', title: '眨眼可用',
+    detail: 'blink 预设或 Eye_Blink 形态键；点「眨一次」应闭合',
+    auto: () => {
+      if (!state.model) return ['wait', '待测'];
+      const cap = state.exprCaps.get('blink');
+      return cap === 'vrm' ? ['pass', 'VRM blink']
+        : cap === 'morph' ? ['warn', '形态键降级（非 VRM 预设）']
+          : ['fail', '不可用'];
+    },
+  },
+  {
+    id: 'viseme', title: '五个口型 aa / ih / ou / ee / oh 可用',
+    detail: 'TTS 嘴型的前提，缺一个就会有音没形',
+    auto: () => {
+      if (!state.model) return ['wait', '待测'];
+      const miss = PRESET_VISEMES.filter((n) => state.exprCaps.get(n) === 'none');
+      const morphOnly = PRESET_VISEMES.filter((n) => state.exprCaps.get(n) === 'morph');
+      if (miss.length) return ['fail', `缺 ${miss.join(', ')}`];
+      return morphOnly.length ? ['warn', `5 个可用，其中 ${morphOnly.length} 个靠形态键降级`]
+        : ['pass', '5 / 5 VRM 预设'];
+    },
+  },
+  {
+    id: 'emotion', title: '四个基础表情 happy / angry / sad / relaxed 可用',
+    detail: '情绪机（EXPR / VRM_FACE_TARGETS）直接依赖这四个',
+    auto: () => {
+      if (!state.model) return ['wait', '待测'];
+      const miss = PRESET_EMOTIONS.filter((n) => state.exprCaps.get(n) === 'none');
+      const morphOnly = PRESET_EMOTIONS.filter((n) => state.exprCaps.get(n) === 'morph');
+      if (miss.length) return ['fail', `缺 ${miss.join(', ')}`];
+      return morphOnly.length ? ['warn', `4 个可用，其中 ${morphOnly.length} 个靠形态键降级`]
+        : ['pass', '4 / 4 VRM 预设'];
+    },
+  },
+  {
+    id: 'lookat', title: 'lookAt 视线可用',
+    detail: '需要 VRM lookAt 或左右眼球骨，否则只能动头',
+    auto: () => {
+      if (!state.model) return ['wait', '待测'];
+      if (state.vrm?.lookAt) return ['pass', 'VRM lookAt'];
+      const eyes = ['leftEye', 'rightEye'].filter((s) => state.boneFound.has(s));
+      return eyes.length === 2 ? ['warn', '两只眼球骨在，但无 lookAt（需要自己驱动）']
+        : ['fail', '缺眼球骨且无 lookAt'];
+    },
+  },
+  {
+    id: 'tris', title: `三角面 ≤ ${BUDGET.tris.toLocaleString()}`,
+    detail: '手机端上限，超过就要减面或做 LOD',
+    auto: () => {
+      if (!state.stats) return ['wait', '待测'];
+      return state.stats.tris <= BUDGET.tris
+        ? ['pass', state.stats.tris.toLocaleString()]
+        : ['fail', `${state.stats.tris.toLocaleString()} 超预算`];
+    },
+  },
+  {
+    id: 'materials', title: `材质数 ≤ ${BUDGET.materials}`,
+    detail: '材质越多批次越散，换装和表情贴图也越贵',
+    auto: () => {
+      if (!state.stats) return ['wait', '待测'];
+      return state.stats.materials <= BUDGET.materials
+        ? ['pass', String(state.stats.materials)]
+        : ['warn', `${state.stats.materials} 个偏多`];
+    },
+  },
+  {
+    id: 'drawcalls', title: `draw call ≤ ${BUDGET.drawCalls}`,
+    detail: '每帧实际提交的批次数',
+    auto: () => {
+      if (!state.model || !state.drawCalls) return ['wait', '待测'];
+      return state.drawCalls <= BUDGET.drawCalls
+        ? ['pass', String(state.drawCalls)]
+        : ['warn', `${state.drawCalls} 偏高`];
+    },
+  },
+  {
+    id: 'fps', title: `实时帧率 ≥ ${BUDGET.fps} fps`,
+    detail: '本机浏览器实测，只作参考，真机要再跑一遍',
+    auto: () => {
+      if (!state.model || !state.fps) return ['wait', '待测'];
+      return state.fps >= BUDGET.fps
+        ? ['pass', `${state.fps.toFixed(1)} fps`]
+        : ['fail', `${state.fps.toFixed(1)} fps`];
+    },
+  },
+  {
+    id: 'visual', title: '目测无破面 / 穿插 / 反光异常',
+    detail: '手动看：眨眼时眼皮、张嘴时牙齿口腔、转身时头发和裙摆',
+    auto: () => ['wait', '人工目测'],
+  },
+];
+
+const checkUI = new Map();
+
+function buildChecklist() {
+  const host = $('checklist');
+  host.innerHTML = '';
+  for (const item of CHECKS) {
+    const row = document.createElement('label');
+    row.className = 'check';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    const text = document.createElement('div');
+    text.className = 't';
+    const em = document.createElement('em');
+    em.textContent = item.detail;
+    text.innerHTML = `<b>${item.title}</b>`;
+    text.append(em);
+    const status = document.createElement('span');
+    status.className = 'st wait';
+    status.textContent = '待测';
+    row.append(box, text, status);
+    host.append(row);
+    checkUI.set(item.id, { box, status, em });
+    box.addEventListener('change', updateCheckSummary);
+  }
+  updateCheckSummary();
+}
+
+function updateChecklist() {
+  const LABEL = { pass: '通过', warn: '降级', fail: '不通过', wait: '待测' };
+  for (const item of CHECKS) {
+    const ui = checkUI.get(item.id);
+    if (!ui) continue;
+    // 人工项（无 auto 结果）不覆盖状态
+    if (!item.auto) continue;
+    const [level, detail] = item.auto();
+    ui.status.className = 'st ' + level;
+    ui.status.textContent = LABEL[level] || '待测';
+    ui.status.title = detail || '';
+    // 实测值放在说明行，避免徽标被截断
+    ui.em.textContent = level === 'wait' ? item.detail : `${item.detail} · 实测：${detail}`;
+  }
+  updateCheckSummary();
+}
+
+function updateCheckSummary() {
+  const total = CHECKS.length;
+  const done = [...checkUI.values()].filter((u) => u.box.checked).length;
+  $('checkSum').textContent = `${done} / ${total}`;
+}
+
+// ------------------------------------------------------------------ 入口 ----
+
+function loadURL(url) {
+  msg('载入中…');
+  progress(0.02);
+  loader.load(url, (gltf) => {
+    progress(1);
+    clearModel();
+    attach(gltf, url);
+    updateChecklist();
+  }, (e) => {
+    if (e.total) progress(e.loaded / e.total);
+    else progress(0.5);
+  }, (err) => {
+    progress(0);
+    console.error('[vrm-test] load failed', url, err);
+    msg(`载入失败：${err?.message || err}（检查路径、meshopt 解码与网络）`);
+  });
+}
+
+function loadBuffer(buffer, label) {
+  msg('解析中…');
+  loader.parse(buffer, '', (gltf) => {
+    progress(1);
+    clearModel();
+    attach(gltf, label);
+    updateChecklist();
+  }, (err) => {
+    progress(0);
+    console.error('[vrm-test] parse failed', err);
+    msg(`解析失败：${err?.message || err}`);
+  });
+}
+
+$('btnBuiltin').addEventListener('click', () => loadURL(BUILTIN_URL));
+$('btnPick').addEventListener('click', () => $('file').click());
+$('btnUnload').addEventListener('click', () => {
+  clearModel();
+  updateBoneUI();
+  updateStatsUI();
+  updateChecklist();
+});
+$('file').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  loadBuffer(await file.arrayBuffer(), file.name);
+  e.target.value = '';
+});
+
+const stage = $('stage');
+for (const ev of ['dragenter', 'dragover']) {
+  stage.addEventListener(ev, (e) => {
+    e.preventDefault();
+    $('drop').classList.add('on');
+  });
+}
+for (const ev of ['dragleave', 'drop']) {
+  stage.addEventListener(ev, (e) => {
+    e.preventDefault();
+    if (ev === 'dragleave' && e.relatedTarget) return;
+    $('drop').classList.remove('on');
+  });
+}
+stage.addEventListener('drop', async (e) => {
+  const file = e.dataTransfer?.files?.[0];
+  if (!file) return;
+  loadBuffer(await file.arrayBuffer(), file.name);
+});
+
+buildChecklist();
+updateBoneUI();
+updateStatsUI();
+updateChecklist();
+tick();
+
+// 调试出口：控制台里可以直接看状态、改阈值、手动改表情值，或按 URL 载入模型
+window.__vrmTest = { state, renderer, scene, camera, controls, THREE, loadURL };
+</script>
+</body>
+</html>
