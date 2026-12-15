@@ -1,0 +1,36 @@
+
+VRM inspect · wanwan.vrm
+────────────────────────────────────────────────────────────────
+PASS  GLB container                  31.5 MB, glTF 2.0, BIN chunk present
+PASS  VRM spec version               1.0 (expected 1.0)
+PASS  extensionsUsed                 KHR_materials_clearcoat, KHR_materials_specular, KHR_materials_ior, KHR_materials_sheen, VRMC_vrm, VRMC_springBone
+PASS  meta.name                      林晚 · 晚晚
+PASS  meta.authors                   Lukiey Team (girlfriend project)
+PASS  meta licence                   https://vrm.dev/licenses/1.0/
+PASS  meta.thirdPartyLicenses        CC0-1.0: MakeHuman base mesh/rig/shape targets, MPFB, skin (onlytheghosts), sweater (MargaretToigo), shoes (Ma…
+PASS  humanoid required bones        55 bones mapped incl. all required
+PASS  humanoid optional bones        chest/neck/fingers/eyes/jaw all mapped
+PASS  humanoid hierarchy             bones assembled into a valid skeleton
+PASS  humanoid bones inside skin     all 55 bones are skin joints
+PASS  expressions (aa/ih/ou/ee/oh/blink) 18 presets: aa, angry, blink, blinkLeft, blinkRight, ee, happy, ih, lookDown, lookLeft, lookRight, lookUp, neutral, oh, ou, relaxed, sad, surprised
+PASS  expression morph bindings      10 morph target binds resolved
+PASS  viseme coverage                every vowel viseme is bound
+PASS  triangle budget                194,396 tris (target 80k–300k)
+PASS  morph targets                  10 morph targets across 16 primitives
+PASS  model height                   1.607 m (Y -0.006 … 1.601), width 1.34 m
+PASS  ground contact                 lowest point at -0.006 m
+PASS  skinned meshes                 16 of 16 meshes are skinned
+PASS  texture resolution             9 textures, max 2048px, 9 at 2K+
+INFO  texture inventory              skin_normal_2k 2048x2048, skin_diffuse_2k 2048x2048, skin_roughness_2k 2048x2048, jeans_light_2k 2048x2048, hair_black_2k 2048x2048, sweater_normal_2k 2048x2048, sweater_cream_2k 2048x2048, shoes_white_2k 2048x2048, eye_iris_2k 2048x2048
+PASS  materials                      11 materials (BLEND:1, OPAQUE:9, MASK:1)
+PASS  spring bones                   4 spring chains
+PASS  rest pose (T-pose)             left arm dir x=1.00 y=0.00 z=-0.00
+PASS  mouth interior                 teeth yes, tongue yes
+PASS  hair alpha mode                MASK (cutoff 0.4)
+PASS  lookAt                         bone
+PASS  three-vrm runtime load         VRM 1 "林晚 · 晚晚" loaded, 55 humanoid bones
+PASS  three-vrm humanoid nodes       hips raw + head normalized node resolvable
+PASS  three-vrm expressions          18 expressions: aa, angry, blink, blinkLeft, blinkRight, ee, happy, ih, lookDown, lookLeft, lookRight, lookUp, neutral, oh, ou, relaxed, sad, surprised
+PASS  expression drive test          drove aa, ih, ou, ee, oh, blink without errors
+────────────────────────────────────────────────────────────────
+OK · 30 passed, 0 warnings, 0 failures

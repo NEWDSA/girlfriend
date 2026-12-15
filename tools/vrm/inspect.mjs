@@ -278,6 +278,74 @@ async function structuralAudit(buf) {
   check(springs.length > 0 ? 'pass' : 'warn', 'spring bones',
     springs.length ? `${springs.length} spring chains` : 'none (hair/cloth will not sway)');
 
+  // ---- rest pose: T-pose bind (arms horizontal) --------------------------------
+  function nodeWorld() {
+    const nodes = json.nodes ?? [];
+    const parent = new Array(nodes.length).fill(-1);
+    nodes.forEach((n, i) => (n.children ?? []).forEach((c) => (parent[c] = i)));
+    const cache = new Map();
+    const local = (i) => {
+      const n = nodes[i];
+      const t = n.translation ?? [0, 0, 0];
+      const r = n.rotation ?? [0, 0, 0, 1];
+      const s = n.scale ?? [1, 1, 1];
+      const [x, y, z, w] = r;
+      const m = [
+        (1 - 2 * (y * y + z * z)) * s[0], 2 * (x * y + z * w) * s[0], 2 * (x * z - y * w) * s[0], 0,
+        2 * (x * y - z * w) * s[1], (1 - 2 * (x * x + z * z)) * s[1], 2 * (y * z + x * w) * s[1], 0,
+        2 * (x * z + y * w) * s[2], 2 * (y * z - x * w) * s[2], (1 - 2 * (x * x + y * y)) * s[2], 0,
+        t[0], t[1], t[2], 1,
+      ];
+      return m;
+    };
+    const mul = (a, b) => {
+      const o = new Array(16).fill(0);
+      for (let c = 0; c < 4; c++)
+        for (let r2 = 0; r2 < 4; r2++)
+          o[c * 4 + r2] = a[r2] * b[c * 4] + a[4 + r2] * b[c * 4 + 1] + a[8 + r2] * b[c * 4 + 2] + a[12 + r2] * b[c * 4 + 3];
+      return o;
+    };
+    const world = (i) => {
+      if (cache.has(i)) return cache.get(i);
+      const m = parent[i] >= 0 ? mul(world(parent[i]), local(i)) : local(i);
+      cache.set(i, m);
+      return m;
+    };
+    return { world, nodes };
+  }
+  const hb2 = vrm.humanoid?.humanBones ?? {};
+  const armKey = hb2.leftUpperArm?.node ?? hb2.leftUpperArm;
+  const foreKey = hb2.leftLowerArm?.node ?? hb2.leftLowerArm;
+  const handKey = hb2.leftHand?.node ?? hb2.leftHand;
+  if (armKey != null && foreKey != null && handKey != null) {
+    const { world } = nodeWorld();
+    const pos = (i) => [world(i)[12], world(i)[13], world(i)[14]];
+    const a = pos(armKey);
+    const b = pos(handKey);
+    const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const len = Math.hypot(...d) || 1;
+    const dir = d.map((v) => v / len);
+    const armOut = Math.abs(dir[0]);
+    const armDrop = Math.abs(dir[1]);
+    check(armOut > 0.9 && armDrop < 0.25 ? 'pass' : 'warn', 'rest pose (T-pose)',
+      `left arm dir x=${dir[0].toFixed(2)} y=${dir[1].toFixed(2)} z=${dir[2].toFixed(2)}`);
+  }
+
+  // ---- mouth interior ---------------------------------------------------------
+  const meshNames = (json.meshes ?? []).map((m) => m.name ?? '');
+  const hasTeeth = meshNames.some((n) => /teeth/i.test(n));
+  const hasTongue = meshNames.some((n) => /tongue/i.test(n));
+  check(hasTeeth && hasTongue ? 'pass' : 'warn', 'mouth interior',
+    `teeth ${hasTeeth ? 'yes' : 'no'}, tongue ${hasTongue ? 'yes' : 'no'}`);
+
+  // ---- hair transparency handling ---------------------------------------------
+  const hairMat = (json.materials ?? []).find((m) => /hair/i.test(m.name ?? ''));
+  if (hairMat) {
+    const mode = hairMat.alphaMode ?? 'OPAQUE';
+    check(mode === 'MASK' ? 'pass' : 'warn', 'hair alpha mode',
+      `${mode}${mode === 'MASK' ? ` (cutoff ${hairMat.alphaCutoff ?? 0.5})` : ' — BLEND causes sorting artefacts'}`);
+  }
+
   // ---- look at
   check(vrm.lookAt ? 'pass' : 'warn', 'lookAt', vrm.lookAt ? `${vrm.lookAt.type}` : 'not configured');
 
