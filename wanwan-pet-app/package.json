@@ -9,7 +9,8 @@
     "dist:win": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win",
     "android:sync": "powershell -ExecutionPolicy Bypass -File build.ps1 android-sync",
     "android:apk": "powershell -ExecutionPolicy Bypass -File build.ps1 android-apk",
-    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js"
+    "inspect": "node tools/vrm/inspect.mjs",
+    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/vrm-inspect.test.js"
   },
   "keywords": [],
   "author": "",

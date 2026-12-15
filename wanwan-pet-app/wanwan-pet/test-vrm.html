@@ -664,6 +664,13 @@ function detectExpressionCaps() {
 }
 
 function collectStats(model) {
+  // MToon 的贴图是原型上的 getter，遍历自有属性拿不到，必须按已知键名取
+  const TEXTURE_KEYS = [
+    'map', 'normalMap', 'bumpMap', 'emissiveMap', 'alphaMap', 'aoMap',
+    'roughnessMap', 'metalnessMap', 'lightMap', 'specularMap', 'displacementMap',
+    'gradientMap', 'matcapTexture', 'shadeMultiplyTexture', 'shadingShiftTexture',
+    'rimMultiplyTexture', 'outlineWidthMultiplyTexture', 'uvAnimationMaskTexture',
+  ];
   let tris = 0;
   let verts = 0;
   let meshes = 0;
@@ -687,7 +694,10 @@ function collectStats(model) {
     for (const m of mats) {
       if (!m) continue;
       materials.add(m.uuid);
-      for (const v of Object.values(m)) if (v && v.isTexture) textures.add(v.uuid);
+      for (const key of TEXTURE_KEYS) {
+        const tex = m[key];
+        if (tex && tex.isTexture) textures.add(tex.uuid);
+      }
     }
   });
   const meta = state.vrm?.meta;
@@ -864,28 +874,29 @@ function updateStatsUI() {
     ['三角面', s.tris.toLocaleString()],
     ['顶点', s.verts.toLocaleString()],
     ['网格 / 蒙皮', `${s.meshes} / ${s.skinned}`],
-    ['材质', String(s.materials)],
-    ['贴图', String(s.textures)],
+    ['材质 / 贴图', `${s.materials} / ${s.textures}`],
     ['骨骼', String(s.bones)],
     ['形态键', String(s.morphCount)],
-    ['draw call', String(state.drawCalls)],
-    ['本帧三角面', state.trisDrawn.toLocaleString()],
-    ['帧率', state.fps ? state.fps.toFixed(1) + ' fps' : '—'],
+    ['draw call', String(state.drawCalls), 'perf-draw'],
+    ['本帧三角面', state.trisDrawn.toLocaleString(), 'perf-tris'],
+    ['帧率', state.fps ? state.fps.toFixed(1) + ' fps' : '—', 'perf-fps'],
   ];
-  host.innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  host.innerHTML = rows
+    .map(([k, v, cls]) => `<dt>${k}</dt><dd${cls ? ` class="${cls}"` : ''}>${v}</dd>`)
+    .join('');
 }
 
 function updatePerfUI() {
-  const s = state.stats;
-  if (!s) return;
+  if (!state.stats) return;
   const host = $('stats');
-  const fpsEls = host.querySelectorAll('dd');
-  if (fpsEls.length >= 12) {
-    fpsEls[9].textContent = String(state.drawCalls);
-    fpsEls[10].textContent = state.trisDrawn.toLocaleString();
-    fpsEls[11].textContent = state.fps.toFixed(1) + ' fps';
-    fpsEls[11].style.color = state.fps < BUDGET.fps ? 'var(--bad)' : 'var(--ok)';
-  }
+  const draw = host.querySelector('dd.perf-draw');
+  const tris = host.querySelector('dd.perf-tris');
+  const fps = host.querySelector('dd.perf-fps');
+  if (!draw || !tris || !fps) return;
+  draw.textContent = String(state.drawCalls);
+  tris.textContent = state.trisDrawn.toLocaleString();
+  fps.textContent = state.fps.toFixed(1) + ' fps';
+  fps.style.color = state.fps < BUDGET.fps ? 'var(--bad)' : 'var(--ok)';
 }
 
 function updateMouthNote() {

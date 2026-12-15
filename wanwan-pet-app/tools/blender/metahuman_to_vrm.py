@@ -606,6 +606,34 @@ def report_arkit_coverage(mesh_obj):
 # ------------------------------------------------------------------ 入口 ----
 
 
+def export_gate(armature=None):
+    """导出前自检：必需 15 根是否齐全、手指是否 30 根。
+
+    只打印结论，不改动任何东西；导出完再用 tools/vrm/inspect.mjs 复查产物。
+    """
+    armature = armature or find_armature()
+    if armature is None:
+        return None
+    coverage = bone_coverage(armature)
+    have = {spec for spec, bone in coverage.items() if bone is not None}
+    missing_required = [b for b in VRM_REQUIRED_BONES if b not in have]
+    fingers = [b for b in METAHUMAN_TO_VRM if any(
+        f in b for f in ("Thumb", "Index", "Middle", "Ring", "Little"))]
+    finger_hit = len([b for b in fingers if b in have])
+
+    _log("-" * 66)
+    _log("[导出前自检]")
+    _log("  必需 15 根 : {}/15 {}".format(15 - len(missing_required),
+                                       "✓" if not missing_required else "✗ 缺 " + "、".join(missing_required)))
+    _log("  手指 30 根 : {}/30 {}".format(finger_hit, "✓" if finger_hit >= 28 else "✗"))
+    if missing_required:
+        _log("  ⛔ 先补齐必需骨再导出，否则播放器会判为非法 VRM。")
+    _log("  下一步：VRM 插件里检查 Humanoid / Expression 绑定 → 导出 → 复查产物：")
+    _log("    node tools/vrm/inspect.mjs <导出的.vrm>      # 在 wanwan-pet-app 目录下跑")
+    _log("    或起 http://localhost:8080/test-vrm.html    # 看画面与实时帧率")
+    return {"missingRequired": missing_required, "fingers": finger_hit}
+
+
 def main():
     _log("=" * 66)
     _log("MetaHuman → VRM 映射：DRY_RUN={}  RENAME_MODE={}  EXPRESSIONS={}".format(
@@ -621,6 +649,7 @@ def main():
 
     if armature is not None:
         rename_bones_to_vrm(armature, mode=RENAME_MODE, dry_run=DRY_RUN)
+        export_gate(armature)
     else:
         _log("[骨骼] 未选中骨架，跳过。")
 
