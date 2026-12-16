@@ -1,0 +1,91 @@
+林晚 · 晚晚 — VRM v6 校验记录
+================================================================
+校验环境：Node v22 + three@0.180.0 + @pixiv/three-vrm@3.6.1，
+无头 Chromium（SwiftShader WebGL），与 App 运行时同一套加载链路。
+本轮模型文件：wanwan.vrm，36.3 MB。
+
+一、结构校验 · verify_vrm.py（离线解析 GLB）
+────────────────────────────────────────────────────────────────
+PASS  GLB container                      36.2 MB, glTF 2.0, BIN chunk present
+PASS  VRM spec version                   1.0
+PASS  extensionsUsed                     KHR_materials_clearcoat, KHR_materials_specular,
+                                         KHR_materials_ior, KHR_materials_sheen,
+                                         VRMC_vrm, VRMC_springBone
+PASS  meta.name                          林晚 · 晚晚
+PASS  meta.authors                       Lukiey Team (girlfriend project)
+PASS  meta licence                       https://vrm.dev/licenses/1.0/
+PASS  meta.thirdPartyLicenses            CC0-1.0: MakeHuman base mesh/rig/shape targets, MPFB,
+                                         skin (onlytheghosts), sweater (MargaretToigo), shoes (Ma…)
+PASS  humanoid required bones            55 bones mapped
+PASS  humanoid optional bones            fingers 30, eyes 2, jaw True
+PASS  humanoid bones inside skin         all 55 bones are skin joints (skin has 203)
+PASS  expressions (aa/ih/ou/ee/oh/blink) 18 presets: aa, angry, blink, blinkLeft, blinkRight,
+                                         ee, happy, ih, lookDown, lookLeft, lookRight,
+                                         lookUp, neutral, oh, ou, relaxed, sad, surprised
+PASS  expression morph bindings          10 morph target binds
+PASS  triangle budget                   295,692 tris (target 80k–300k)
+PASS  morph targets                     10 morph targets across 29 primitives
+PASS  model height                      1.595 m (Y -0.004 … 1.591), width 1.453 m
+PASS  ground contact                    lowest point -0.004 m
+PASS  skinned meshes                    25 of 25 meshes are skinned
+PASS  texture resolution                10 textures, max 2048px
+                                         hair_strand 2048 / hair_cap 256 / skin_normal 2048 /
+                                         skin_diffuse 2048 / skin_roughness 2048 / jeans 2048 /
+                                         sweater_normal 2048 / sweater_cream 2048 /
+                                         eye_iris 2048 / shoes_white 2048
+PASS  materials                         17 materials (BLEND:2, OPAQUE:14, MASK:1)
+PASS  spring bones                      8 chains, 6 colliders, 1 groups
+PASS  spring joint nodes valid          all joints reference existing nodes
+PASS  lookAt                            bone
+PASS  hair alpha mode                   MASK (cutoff 0.36)
+PASS  mouth interior                    teeth yes, tongue yes
+PASS  hair lateral extent               max |x| = 0.174 m（v5 为 0.257 m）
+────────────────────────────────────────────────────────────────
+OK · 25 passed, 0 warnings, 0 failures
+
+二、运行时加载与表情驱动（three-vrm）
+────────────────────────────────────────────────────────────────
+PASS  three-vrm runtime load            VRM 1 "林晚 · 晚晚" loaded, 55 humanoid bones
+PASS  expression drive test             blink / aa / oh / happy 各驱动到 1.0 并渲染留档
+                                        （renders/09..12）
+
+三、SpringBone 实跑（head 转头 34° → 保持 → 回正 → 自由衰减，60 fps）
+────────────────────────────────────────────────────────────────
+{
+  "hairBones": 42,
+  "probe": "hair3_3",
+  "maxDispMm": 135.1,
+  "settleFrame": 11,
+  "settleSec": 0.18
+}
+说明：探针取发骨中离中轴最远的末端骨；静置 60 帧 → 12 帧转 34° → 保持 36 帧 →
+12 帧回正 → 240 帧衰减。最大位移 135.1 mm，回正后约 0.18 s 收敛到 <1 mm，
+无持续抖动（无 NaN、无爆炸）。
+
+四、渲染留档（renders/）
+────────────────────────────────────────────────────────────────
+01-full.png        自然站姿全身（正面）
+02-bust.png        半身（头发体量 / 服装）
+03-face.png        面部近景
+04-face-34.png     面部 3/4 视角
+05-side.png        侧面（鼻唇侧影 / 头发前后轮廓）
+06-back.png        背面（头发覆盖 / 裤型）
+07-hand.png        手部近景
+08-feet.png        鞋部近景
+09-expr-blink.png  眨眼 1.0
+10-expr-aa.png     口型 aa 1.0
+11-expr-oh.png     口型 oh 1.0
+12-expr-happy.png  表情 happy 1.0
+
+渲染参数：three.js WebGL，ACES tone mapping（exposure 0.92），
+RoomEnvironment IBL（intensity 0.42）+ 主光 1.45 / 补光 0.55 / 轮廓光 0.9，
+900×1150。与 v5 的 Blender 渲染机位不完全一致，跨版本对比请看指标而非像素。
+
+五、与 v5 的量化对比
+────────────────────────────────────────────────────────────────
+指标                v5          v6          说明
+头发最大横向外扩    0.257 m     0.174 m     肩部「翼状」扇形消失
+三角面              294,796     295,692     仍在上限内
+文件大小            39.3 MB     36.3 MB     发丝贴图体积下降
+弹簧链/关节         8 / 40      8 / 42      发链关节数不变，探针骨 +2
+表情                18          18          unchanged
