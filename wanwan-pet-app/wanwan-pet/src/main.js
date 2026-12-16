@@ -1290,9 +1290,16 @@ function onSheetPop() {
   closeSheet();
 }
 function openSheet(title, html, cls = '') {
+  const s = $('#sheet');
+  // 已在打开状态时切换内容（如「更多」→ 某个设置分区）：保留 .on，避免抽屉先滑出再滑入的抖动
+  const wasOpen = !s.hidden && s.classList.contains('on');
+  // 换内容时先摘掉上一页留下的返回键，需要二级页的调用方随后会自己挂上
+  const staleBack = document.querySelector('.sheet-head .sheet-back');
+  if (staleBack) staleBack.remove();
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
-  $('#sheet').className = 'sheet ' + cls;
+  $('#sheetBody').scrollTop = 0;
+  s.className = 'sheet ' + cls + (wasOpen ? ' on' : '');
   $('#sheet').hidden = false;
   $('#sheetBackdrop').hidden = false;
   requestAnimationFrame(() => {
@@ -1313,7 +1320,8 @@ function openSheet(title, html, cls = '') {
   document.body.classList.toggle('more-open', hidePetForMore);
   document.body.classList.add('sheet-open');
   document.body.classList.remove('full-open');
-  if (cls.includes('chat-sheet') && !DESKTOP_APP) document.body.classList.add('chat-open');
+  // 从聊天页直接跳到设置等其它弹层时，要同时摘掉 chat-open，否则顶栏保持隐藏、人物保持半透明
+  document.body.classList.toggle('chat-open', cls.includes('chat-sheet') && !DESKTOP_APP);
   syncTelegramChatVisible(true);
   if (cls.includes('full-sheet')) {
     document.body.classList.add('full-open');
@@ -1552,7 +1560,7 @@ function _wireChatCommon() {
         toast('换成 ' + activeModelName() + ' 了');
       };
     });
-    $('#modelPicker [data-pick-manage]').onclick = () => { picker.hidden = true; openSettings(); };
+    $('#modelPicker [data-pick-manage]').onclick = () => { picker.hidden = true; openSettings('ai'); };
   };
 
   // ---- ＋功能面板 ----
@@ -2734,8 +2742,6 @@ function syncComposer() {
 
 function plusLabels() {
   const m = $('#plusModelName'); if (m) m.textContent = '模型 · ' + activeModelName();
-  const a = $('#plusAvatarName'); if (a) a.textContent = '形象 · ' + (avatarMode === '2d' ? '2D 插画' : '3D 模型');
-  const v = $('#plusVoiceName'); if (v) v.textContent = '语音播报 · ' + (voiceOn ? '开' : '关');
 }
 
 // 微信风格简洁线性图标（stroke 描边，跟随文字颜色）
@@ -2760,6 +2766,14 @@ const ICON = {
   chevronL: `<svg ${SVG_ATTR}><path d="m15 6-6 6 6 6"/></svg>`,
   chevronR: `<svg ${SVG_ATTR}><path d="m9 6 6 6-6 6"/></svg>`,
   download: `<svg ${SVG_ATTR}><path d="M12 3.4v11.2"/><path d="m7.6 10.4 4.4 4.4 4.4-4.4"/><path d="M4.2 17v2a1.6 1.6 0 0 0 1.6 1.6h12.4A1.6 1.6 0 0 0 19.8 19v-2"/></svg>`,
+  bell: `<svg ${SVG_ATTR}><path d="M18 8a6 6 0 1 0-12 0c0 6-2 7-2 7h16s-2-1-2-7"/><path d="M10.3 20.5a2 2 0 0 0 3.4 0"/></svg>`,
+  music: `<svg ${SVG_ATTR}><path d="M9 18V6.4l9-1.6v11"/><circle cx="6.6" cy="18" r="2.6"/><circle cx="15.6" cy="15.8" r="2.6"/></svg>`,
+  box: `<svg ${SVG_ATTR}><path d="M3.6 8.2 12 4l8.4 4.2v7.6L12 20l-8.4-4.2z"/><path d="M3.6 8.2 12 12.4l8.4-4.2M12 12.4V20"/></svg>`,
+  window: `<svg ${SVG_ATTR}><rect x="3.4" y="4.6" width="17.2" height="14.8" rx="2.4"/><path d="M3.4 9.2h17.2"/></svg>`,
+  gear: `<svg ${SVG_ATTR}><circle cx="12" cy="12" r="3.1"/><path d="M19.1 14.3a7.7 7.7 0 0 0 0-4.6l1.8-1.3-1.9-3.3-2.1.8a7.5 7.5 0 0 0-3.9-2.3L12.7 1.4h-1.4l-.3 2.2a7.5 7.5 0 0 0-3.9 2.3l-2.1-.8L3.1 8.4l1.8 1.3a7.7 7.7 0 0 0 0 4.6l-1.8 1.3 1.9 3.3 2.1-.8a7.5 7.5 0 0 0 3.9 2.3l.3 2.2h1.4l.3-2.2a7.5 7.5 0 0 0 3.9-2.3l2.1.8 1.9-3.3z"/></svg>`,
+  heart: `<svg ${SVG_ATTR}><path d="M12 20.2S3.8 15.4 3.8 9.6a4.4 4.4 0 0 1 8.2-2.3 4.4 4.4 0 0 1 8.2 2.3c0 5.8-8.2 10.6-8.2 10.6z"/></svg>`,
+  link: `<svg ${SVG_ATTR}><path d="M10.2 13.8a3.6 3.6 0 0 0 5.1 0l2.6-2.6a3.6 3.6 0 0 0-5.1-5.1L11.4 7.5"/><path d="M13.8 10.2a3.6 3.6 0 0 0-5.1 0l-2.6 2.6a3.6 3.6 0 0 0 5.1 5.1l1.4-1.4"/></svg>`,
+  sun: `<svg ${SVG_ATTR}><circle cx="12" cy="12" r="4.2"/><path d="M12 2.8v2M12 19.2v2M2.8 12h2M19.2 12h2M5.4 5.4 6.9 6.9M17.1 17.1l1.5 1.5M18.6 5.4 17.1 6.9M6.9 17.1 5.4 18.6"/></svg>`,
 };
 
 const EMOJIS = ['😀','😂','🥰','😍','😘','🤗','😊','😉','😌','🤔','😏','😳','🥺','😢','😭','😤','😡','🙄','😅','🤣','🙂','😇','🤩','😜','🤭','😬','😮','🙃','😎','🥳','😋','🤤','👍','👏','🙏','💪','❤️','💔','💕','🌹','🎂','🎉','✨','🔥','💯','🍚','☕','🌙','⭐','🐱','🐶','🌸','🍉','🧸'];
@@ -2800,11 +2814,9 @@ function openChat() {
         <button type="button" data-plus="album"><i>${ICON.album}</i><span>相册</span></button>
         <button type="button" data-plus="video"><i>${ICON.video}</i><span>视频</span></button>
         <button type="button" data-plus="file"><i>${ICON.file}</i><span>文件</span></button>
+        <button type="button" data-plus="location"><i>${ICON.location}</i><span>位置</span></button>
         <button type="button" data-plus="call"><i>${ICON.phone}</i><span>通话</span></button>
         <button type="button" data-plus="model"><i>${ICON.chip}</i><span id="plusModelName">模型</span></button>
-        <button type="button" data-plus="avatar"><i>${ICON.person}</i><span id="plusAvatarName">形象</span></button>
-        <button type="button" data-plus="voice"><i>${ICON.speaker}</i><span id="plusVoiceName">语音播报</span></button>
-        <button type="button" data-plus="location"><i>${ICON.location}</i><span>位置</span></button>
       </div>
       <div class="emoji-panel" id="emojiPanel" hidden></div>
       <div class="voice-float" id="voiceFloat" hidden><b>正在听…</b><span>松开发送，上滑取消</span></div>
@@ -2906,7 +2918,7 @@ function openChat() {
           toast('换成 ' + activeModelName() + ' 了');
         };
       });
-      $('#modelPicker [data-pick-manage]').onclick = () => { picker.hidden = true; openSettings(); };
+      $('#modelPicker [data-pick-manage]').onclick = () => { picker.hidden = true; openSettings('ai'); };
     };
 
     $$('#plusPanel [data-plus]').forEach(b => {
@@ -2931,11 +2943,7 @@ function openChat() {
         else if (k === 'video') addAttachments('video');
         else if (k === 'file') addAttachments('file');
         else if (k === 'call') startCallFlow();
-        else if (k === 'avatar') { setAvatarMode(avatarMode === '2d' ? '3d' : '2d'); plusLabels(); }
-        else if (k === 'voice') {
-          voiceOn = !voiceOn; store.set('voice', voiceOn); plusLabels();
-          toast(voiceOn ? '她会开口说话了' : '语音已关');
-        } else if (k === 'location') {
+        else if (k === 'location') {
           shareLocation();
         }
       };
@@ -3062,9 +3070,9 @@ async function addAttachments(kind) {
 async function startCallFlow() {
   if (!nvoice.nativeVoiceAvailable()) { toast('通话功能目前只在安卓端可用'); return; }
   const st = nvoice.voiceStatus();
-  if (!st.ttsReady || !st.asrReady) { toast('先下载离线语音模型（设置 → 离线语音）'); openSettings(); return; }
+  if (!st.ttsReady || !st.asrReady) { toast('先下载离线语音模型（设置 → 语音与通话）'); openSettings('voice'); return; }
   const cfg = brain.getCallConfig();
-  if (!cfg) { toast('还没配 AI 模型，通话需要她有个脑子'); openSettings(); return; }
+  if (!cfg) { toast('还没配 AI 模型，通话需要她有个脑子'); openSettings('ai'); return; }
   const r = nvoice.startCall(cfg);
   if (!r.ok) toast(r.error === 'need-record-audio-permission' ? '请先允许麦克风权限' : '发起通话失败：' + (r.error || ''));
 }
@@ -3401,11 +3409,14 @@ function openSchedule() {
         <button class="ghost" id="usageGuardPerm">使用情况权限</button>
       </div>
     </div>` : ''}
-    <div class="sheet-actions">
+    <div class="sheet-actions wrap">
       <button class="ghost" id="addRemind">＋ 添加提醒</button>
       <button class="ghost" id="resetRemind">恢复默认</button>
       <button class="ghost" id="testRemind">试一条提醒</button>
       <button class="ghost" id="notifyBtn">${isCapApp ? '系统通知设置' : '开启系统通知'}</button>
+    </div>
+    <div class="sheet-actions">
+      <button class="ghost" id="clearCache">清空今天的提醒状态</button>
     </div>
     <p class="sheet-foot">${isCapApp
       ? '安卓 App 的提醒由系统调度，应用关掉也会到点提醒。通知权限在首次启动时申请，被关掉了可以在这里去系统设置里打开。'
@@ -3556,6 +3567,7 @@ function openSchedule() {
       toast(p === 'granted' ? '系统通知已开启' : '没有拿到通知权限');
     } catch { toast('当前环境不支持（需要 HTTPS）'); }
   };
+  $('#clearCache').onclick = () => { store.set('fired', {}); toast('已清空今天的提醒记录'); };
   // 使用时长守护：配置全在原生 SharedPreferences，主 App / 浮窗 / 服务共用同一份
   if (nativeBridge && nativeBridge.usageGuardStatus) {
     const U = {
@@ -4310,13 +4322,11 @@ function bindGlobalControls() {
     el.onclick = fire;
     el.addEventListener('touchend', fire, { passive: false });
   };
-  bind('#bellBtn', () => openSchedule());
   bind('#moreBtn', () => openMore());
   // dock 按钮：回到弹窗式
   bind('#chatBtn', () => openChat());
   bind('#fitBtn', () => openOutfits());
   bind('#feedBtn', () => feed());
-  bind('#miniBtn', () => setMini(true));
   bind('#backBtn', () => setMini(false));
 }
 
@@ -4859,13 +4869,18 @@ function memListHtml() {
   ).join('') + '</ul>';
 }
 
-function openSettings() {
+function openSettings(section = 'ai') {
   const ttsCfg = getTtsConfig();
   const imgApiCfg = store.get('imgApi', {});
   const q = v => (v || '').replace(/"/g, '&quot;');
   openSheet('设置', `
+    <section class="set-pane" data-pane="voice">
     <div class="set-block">
       <b>语音与通话</b>
+      <div class="switch-row">
+        <div><b>提示音</b><span>提醒和互动时的小小的声音。</span></div>
+        <label class="switch"><input type="checkbox" id="soundSwitch" ${soundOn ? 'checked' : ''}><i></i></label>
+      </div>
       <div class="switch-row">
         <div><b>女声语音</b><span>回复和提醒时，她会开口说话。</span></div>
         <label class="switch"><input type="checkbox" id="voiceSwitch" ${voiceOn ? 'checked' : ''}><i></i></label>
@@ -4920,6 +4935,8 @@ function openSettings() {
         <label class="switch"><input type="checkbox" id="voiceMsgSwitch" ${store.get('voiceMsg', false) ? 'checked' : ''}><i></i></label>
       </div>
     </div>
+    </section>
+    <section class="set-pane" data-pane="look">
     <div class="set-block">
       <b>形象与换装</b>
       <div class="switch-row">
@@ -4956,6 +4973,8 @@ function openSettings() {
         <p class="sheet-sub">放一个 manifest JSON（outfits/scenes 两组图片），她会从里面挑新衣服、新场景发给你确认。格式见 packs/example.json。</p>
       </div>
     </div>
+    </section>
+    <section class="set-pane" data-pane="ui">
     <div class="set-block">
       <b>界面与背景</b>
       <p class="sheet-sub">调整应用窗口的透明度和房间背景，都保存在本机。</p>
@@ -4975,8 +4994,13 @@ function openSettings() {
         </div>
         <input type="file" id="lookImgFile" accept="image/*" hidden>
       </div>
-      <div class="sheet-actions"><button class="ghost" id="lookReset">恢复默认外观</button></div>
+      <div class="sheet-actions">
+        <button class="ghost" id="lookReset">恢复默认外观</button>
+        <button class="ghost" id="resetPos">把她放回原位</button>
+      </div>
     </div>
+    </section>
+    <section class="set-pane" data-pane="weather">
     <div class="set-block">
       <b>天气与场景</b>
       <b class="set-subtitle">天气 · 让她的动作跟着气温变</b>
@@ -5008,6 +5032,8 @@ function openSettings() {
       </div>
       <div class="chip-row" id="sceneChips">${SCENES.map(s => `<button class="chip-toggle${s.id === scene ? ' on' : ''}" data-scene="${s.id}">${s.cn}</button>`).join('')}</div>
     </div>
+    </section>
+    <section class="set-pane" data-pane="ai">
     <div class="set-block">
       <b>AI 模型</b>
       <p class="sheet-sub">可添加多个 OpenAI 兼容接口（DeepSeek、Moonshot、智谱、PocketPal、MNN、Ollama 都行），聊天里随时切换。本地小模型允许空 Key，只做短文字聊天与故障兜底，不接收图片、文件、知识库向量或工具任务。都不配就用本地规则回复，不联网。</p>
@@ -5054,6 +5080,25 @@ function openSettings() {
         <p class="sheet-sub">OpenAI 兼容的 /images/generations 接口。服装包没有合适衣服时她用来现画；留空则只能从服装包里挑。</p>
       </div>
     </div>
+    </section>
+    <section class="set-pane" data-pane="behavior">
+    <div class="set-block">
+      <b>互动与主动</b>
+      <div class="switch-row">
+        <div><b>她主动惦记你</b><span>每 30~60 分钟她可能主动发消息、发语音、发自拍，偶尔还会打电话。</span></div>
+        <label class="switch"><input type="checkbox" id="heartbeatSwitch" ${store.get('heartbeat', true) ? 'checked' : ''}><i></i></label>
+      </div>
+      <div class="switch-row">
+        <div><b>自主学习</b><span>允许晚晚把聊天和网页里有价值的内容自己存进知识库。关掉后她只能查看、清理，不能再添加；你在知识库里手动添加不受影响。</span></div>
+        <label class="switch"><input type="checkbox" id="kbAutoSwitch" ${kbAutoLearnEnabled() ? 'checked' : ''}><i></i></label>
+      </div>
+      <div class="switch-row">
+        <div><b>写小游戏</b><span>允许晚晚用 send_file 给你写 HTML5 小游戏。写一个要输出几千 token，聊天里也容易顺嘴触发；关着她就不会写，也不会主动提。</span></div>
+        <label class="switch"><input type="checkbox" id="gameWriteSwitch" ${gameWriteEnabled() ? 'checked' : ''}><i></i></label>
+      </div>
+    </div>
+    </section>
+    <section class="set-pane" data-pane="connect">
     <div class="set-block" id="telegramSettings">
       <b>Telegram Bot 同步</b>
       <p class="sheet-sub">在 Telegram 找 @BotFather 创建 Bot，把 Token 粘贴到这里。只同步你本人私聊发给 Bot 的文字和她由这些消息产生的回复；群聊、图片、语音和文件暂不接入。</p>
@@ -5074,13 +5119,8 @@ function openSettings() {
       <p class="sheet-sub tg-status" id="tgStatus">正在读取 Telegram 状态…</p>
       <p class="sheet-sub">配对码 10 分钟有效。向你的 Bot 私聊发送显示的 <b>/start 配对码</b>，绑定后其他账号的消息会被忽略。Token、绑定和 offset 均保存在本机；更换 Token 后需重新配对。</p>
     </div>
-    <div class="set-block">
-      <b>主动互动</b>
-      <div class="switch-row">
-        <div><b>她主动惦记你</b><span>每 30~60 分钟她可能主动发消息、发语音、发自拍，偶尔还会打电话。</span></div>
-        <label class="switch"><input type="checkbox" id="heartbeatSwitch" ${store.get('heartbeat', true) ? 'checked' : ''}><i></i></label>
-      </div>
-    </div>
+    </section>
+    <section class="set-pane" data-pane="device">
     <div class="set-block">
       <b>桌面宠物</b>
       <p class="sheet-sub" id="desktopHint"></p>
@@ -5106,6 +5146,8 @@ function openSettings() {
         <label class="switch"><input type="checkbox" id="sysOpsSwitch" ${sysOpsEnabled() ? 'checked' : ''}><i></i></label>
       </div>
     </div>
+    </section>
+    <section class="set-pane" data-pane="memory">
     <div class="set-block">
       <b>记忆与知识库</b>
       <b class="set-subtitle">她记得的事</b>
@@ -5127,8 +5169,34 @@ function openSettings() {
         <div class="sheet-actions"><button class="ghost" id="kbTextSave">存入知识库</button></div>
       </div>
     </div>
+    </section>
   `, 'settings-sheet full-sheet');
 
+  setSheetBack(() => openMore());
+  showSettingsPane(section);
+  // 从「更多」收进设置页的三个开关：提示音 → 语音与通话；自主学习 / 写小游戏 → 互动与主动
+  $('#soundSwitch').onchange = e => {
+    soundOn = e.target.checked; store.set('sound', soundOn);
+    weather.setSound(soundOn);
+    toast(soundOn ? '声音已开' : '声音已关');
+  };
+  $('#kbAutoSwitch').onchange = e => {
+    store.set('kbAutoLearn', e.target.checked);
+    toast(e.target.checked ? '自主学习已开启，她可以自己积累知识了' : '自主学习已关闭，她不能再自己添加知识了');
+  };
+  $('#gameWriteSwitch').onchange = e => {
+    store.set('gameWrite', e.target.checked);
+    // 立即把开关状态同步给安卓后台，后台语音/通知的人设提示词也会随之增减写游戏段落
+    syncNativePersona();
+    toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭，写游戏相关的提示词也已省掉');
+  };
+  $('#resetPos').onclick = () => {
+    store.set('pos', { dx: 0, dy: 0 });
+    petPos.dx = 0; petPos.dy = 0;
+    $('#pet').style.setProperty('--dx', '0px');
+    $('#pet').style.setProperty('--dy', '0px');
+    toast('回到原位了');
+  };
   bindModelList();
   bindTelegramSettings();
   const saveRouting = () => {
@@ -5798,60 +5866,113 @@ async function renderKbList() {
   });
 }
 
+// ---------- 功能中心（原「更多」）：按使用频率分组，入口收敛成一张列表 ----------
+const SETTINGS_PANES = [
+  { id: 'voice', name: '语音与通话', icon: 'speaker', sub: () => `${voiceOn ? '语音开' : '语音关'} · ${ttsEngineName()}` },
+  { id: 'look', name: '形象与换装', icon: 'person', sub: () => (avatarMode === '2d' ? '2D 插画 · 换装在这里' : '3D 模型 · 换装在这里') },
+  { id: 'ui', name: '界面与背景', icon: 'album', sub: () => {
+    const l = store.get('look', {});
+    return `透明度 ${l.opacity ?? 100}%${l.img ? ' · 自定义背景' : ''}`;
+  } },
+  { id: 'weather', name: '天气与场景', icon: 'sun', sub: () => `${autoScene ? '跟随天气' : '固定场景'} · ${(SCENES.find(s => s.id === scene) || {}).cn || '晴'}` },
+  { id: 'ai', name: 'AI 模型', icon: 'chip', sub: () => (brain.anyModelReady() ? activeModelName() : '未配置 · 本地规则回复') },
+  { id: 'behavior', name: '互动与主动', icon: 'heart', sub: () => (store.get('heartbeat', true) ? '她会主动找你' : '她不会主动找你') },
+  { id: 'memory', name: '记忆与知识库', icon: 'broom', sub: () => `${brain.getMem().length} 条记忆` },
+  { id: 'device', name: '桌面、浮窗与权限', icon: 'window', sub: () => deviceLabel() },
+  { id: 'connect', name: '连接与同步', icon: 'link', sub: () => (tgSnapshot && tgSnapshot.configured ? 'Telegram 已配置' : 'Telegram 未配置') },
+];
+
+const TTS_ENGINE_CN = { system: '系统语音', azure: 'Azure', edge: 'Edge', volc: '火山引擎', native: '离线女声', neural: '端侧神经' };
+function ttsEngineName() { return TTS_ENGINE_CN[getTtsConfig().engine] || '系统语音'; }
+
+// 设置页只显示当前分区，其余分区留在 DOM 里（隐藏），这样各分区的绑定代码无需拆分
+function showSettingsPane(id) {
+  const pane = SETTINGS_PANES.find(p => p.id === id) || SETTINGS_PANES[0];
+  $$('#sheetBody .set-pane').forEach(el => { el.hidden = el.dataset.pane !== pane.id; });
+  $('#sheetTitle').textContent = pane.name;
+  $('#sheetBody').scrollTop = 0;
+}
+
+// 二级页页头返回键：closeSheet 会重建页头，返回键随之消失，不需要额外清理
+function setSheetBack(fn) {
+  const head = $('.sheet-head');
+  if (!head) return;
+  let btn = head.querySelector('.sheet-back');
+  if (!fn) { if (btn) btn.remove(); return; }
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.className = 'sheet-back';
+    btn.setAttribute('aria-label', '返回上一级');
+    btn.innerHTML = ICON.chevronL;
+    head.insertBefore(btn, head.firstChild);
+  }
+  btn.onclick = fn;
+}
+
+function menuRow(act, icon, title, sub) {
+  return `<button class="menu-row" data-act="${act}">
+    <i class="menu-ico">${ICON[icon] || ICON.plus}</i>
+    <span class="menu-txt"><b>${esc(title)}</b><span>${esc(sub)}</span></span>
+    <i class="menu-chev">${ICON.chevronR}</i>
+  </button>`;
+}
+
+function nextReminderText() {
+  if (!store.get('remindOn', true)) return '每日提醒已关闭';
+  const list = upcoming();
+  const ones = ONE_SHOTS.length;
+  const base = list.length ? `下一条 ${list[0].t} · ${list[0].title}` : '今天没有更多提醒';
+  return ones ? `${base} · 还有 ${ones} 个一次性提醒` : base;
+}
+
+function mediaMenuText() {
+  if (!mediaWatch.watchEnabled()) return '未开启 · 一起听歌、看剧';
+  const cur = mediaWatch.currentMediaState();
+  if (cur && cur.active && cur.media && cur.media.state === 'playing') return `正在听《${cur.media.title}》`;
+  return '已开启 · 现在没在播放';
+}
+
+function creationsMenuText() {
+  const n = creations.listCreations().length;
+  return n ? `${n} 件她自己写的小东西` : '还空着';
+}
+
 function openMore() {
+  const quick = [
+    menuRow('remind', 'bell', '提醒与时间表', nextReminderText()),
+    menuRow('media', 'music', '陪伴 · 听歌看剧', mediaMenuText()),
+    menuRow('creations', 'box', '晚晚的柜子', creationsMenuText()),
+  ];
+  if (!DESKTOP_APP) quick.push(menuRow('mini', 'window', '小窗模式', '收起成小窗，只留「今天」'));
   openSheet('更多', `
-    <div class="switch-row">
-      <div><b>提示音</b><span>提醒和互动时的小小的声音。</span></div>
-      <label class="switch"><input type="checkbox" id="soundSwitch" ${soundOn ? 'checked' : ''}><i></i></label>
+    <div class="menu-group">
+      <p class="menu-group-title">常用</p>
+      <div class="menu-card">${quick.join('')}</div>
     </div>
-    <div class="switch-row">
-      <div><b>自主学习</b><span>允许晚晚把聊天和网页里有价值的内容自己存进知识库。关掉后她只能查看、清理，不能再添加；你在设置里手动添加不受影响。</span></div>
-      <label class="switch"><input type="checkbox" id="kbAutoSwitch" ${kbAutoLearnEnabled() ? 'checked' : ''}><i></i></label>
+    <div class="menu-group">
+      <p class="menu-group-title">设置</p>
+      <div class="menu-card">${SETTINGS_PANES.map(p => menuRow('set:' + p.id, p.icon, p.name, p.sub())).join('')}</div>
     </div>
-    <div class="switch-row">
-      <div><b>写小游戏</b><span>允许晚晚用 send_file 给你写 HTML5 小游戏。写一个要输出几千 token，聊天里也容易顺嘴触发；关着她就不会写，也不会主动提。</span></div>
-      <label class="switch"><input type="checkbox" id="gameWriteSwitch" ${gameWriteEnabled() ? 'checked' : ''}><i></i></label>
-    </div>
-    <div class="sheet-actions col">
-      <button class="ghost" id="openSettings">设置 · 模型 / 知识库 / 语音 / 外观 / 记忆 / 桌面模式</button>
-      <button class="ghost" id="openMedia">陪伴 · 一起听歌 / 看剧</button>
-      <button class="ghost" id="openCreations">📦 晚晚的柜子 · 她自己写的小游戏/故事</button>
-      <button class="ghost" id="resetPos">把她放回原位</button>
-      <button class="ghost" id="clearCache">清空今天的提醒状态</button>
-    </div>
-    <div class="about">
-      <b>关于晚晚</b>
-      <p>22 岁的插画师，住在你的手机里。会换衣服、会闹脾气，也会准时叫你下班睡觉。</p>
-      <p class="tiny">3D 模式下：滚轮 / 双指捏合缩放，Shift+拖拽 / 双指横拖转身，双击复位视角。</p>
-      <p class="tiny">3D 形象 "Alina Ip, realistic Asian woman (Animated)" by Jungle Jim，Sketchfab，CC BY 4.0；本地渲染。2D 插画为 AI 生成。默认本地规则回复；在设置里填入你自己的 AI 接口后才会联网，对话只发往你填的接口。</p>
-    </div>
+    <details class="about-fold">
+      <summary>关于晚晚</summary>
+      <div class="about">
+        <p>22 岁的插画师，住在你的手机里。会换衣服、会闹脾气，也会准时叫你下班睡觉。</p>
+        <p class="tiny">3D 模式下：滚轮 / 双指捏合缩放，Shift+拖拽 / 双指横拖转身，双击复位视角。</p>
+        <p class="tiny">3D 形象 "Alina Ip, realistic Asian woman (Animated)" by Jungle Jim，Sketchfab，CC BY 4.0；本地渲染。2D 插画为 AI 生成。默认本地规则回复；在设置里填入你自己的 AI 接口后才会联网，对话只发往你填的接口。</p>
+      </div>
+    </details>
   `, 'more-sheet');
-  $('#soundSwitch').onchange = e => {
-    soundOn = e.target.checked; store.set('sound', soundOn);
-    weather.setSound(soundOn);
-    toast(soundOn ? '声音已开' : '声音已关');
-  };
-  $('#kbAutoSwitch').onchange = e => {
-    store.set('kbAutoLearn', e.target.checked);
-    toast(e.target.checked ? '自主学习已开启，她可以自己积累知识了' : '自主学习已关闭，她不能再自己添加知识了');
-  };
-  $('#gameWriteSwitch').onchange = e => {
-    store.set('gameWrite', e.target.checked);
-    // 立即把开关状态同步给安卓后台，后台语音/通知的人设提示词也会随之增减写游戏段落
-    syncNativePersona();
-    toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭，写游戏相关的提示词也已省掉');
-  };
-  $('#openSettings').onclick = openSettings;
-  $('#openMedia').onclick = openMediaSheet;
-  $('#openCreations').onclick = () => creations.openCreationsSheet(openSheet);
-  $('#resetPos').onclick = () => {
-    store.set('pos', { dx: 0, dy: 0 });
-    petPos.dx = 0; petPos.dy = 0;
-    $('#pet').style.setProperty('--dx', '0px');
-    $('#pet').style.setProperty('--dy', '0px');
-    toast('回到原位了');
-  };
-  $('#clearCache').onclick = () => { store.set('fired', {}); toast('已清空今天的提醒记录'); };
+
+  $$('#sheetBody .menu-row').forEach(b => {
+    b.onclick = () => {
+      const act = b.dataset.act || '';
+      if (act.startsWith('set:')) { openSettings(act.slice(4)); return; }
+      if (act === 'remind') { openSchedule(); return; }
+      if (act === 'media') { openMediaSheet(); return; }
+      if (act === 'creations') { creations.openCreationsSheet(openSheet); return; }
+      if (act === 'mini') { closeSheet(); setMini(true); }
+    };
+  });
 }
 
 boot().then(takePendingChat);
