@@ -70,6 +70,7 @@ public class CallActivity extends Activity {
     private volatile boolean connected = false;
     private volatile boolean ended = false;
     private volatile boolean endingCall = false;
+    private volatile boolean farewellActive = false;
     private long connectAt = 0;
     private volatile long lastUserAt = 0;     // 最近一次确认听到用户说话
     private volatile long nextProactiveAt = 0;
@@ -84,6 +85,7 @@ public class CallActivity extends Activity {
     private static final long SILENCE_HANGUP_MS = 180_000L; // 连续沉默 3 分钟自动挂断
     private static final long MAX_CALL_MS = 30 * 60_000L;   // 最长通话 30 分钟
     private Runnable silenceCheckRunnable;
+    private Runnable farewellCheckRunnable;
 
     private TextView statusTv, timerTv;
     private Button acceptBtn;
@@ -316,10 +318,15 @@ public class CallActivity extends Activity {
         try {
             engine = new CallEngine(this, new CallEngine.Listener() {
                 @Override public void onUserPartial(String text) {
-                    // 不显示字幕；partial 仅用于打断检测，最终识别到达后才重置“无人应答”计时。
+                    // 明确的“挂电话”不必等 endpoint；挽留/否定表达由 CallCommands 排除。
+                    if (CallCommands.isHangup(text)) runOnUiThread(() -> requestHangup(text));
                 }
                 @Override public void onUserFinal(String text) {
-                    onHeard(text);
+                    if (CallCommands.isHangup(text)) {
+                        runOnUiThread(() -> requestHangup(text));
+                    } else {
+                        onHeard(text);
+                    }
                 }
                 @Override public void onBargeIn() {
                     turn.incrementAndGet();
@@ -830,11 +837,56 @@ public class CallActivity extends Activity {
     }
 
     // ---------- 挂断 ----------
+    /** 用户明确说“挂电话”：不让 LLM 再决定是否执行，也不等它把这轮话说完。 */
+    private void requestHangup(String heardText) {
+        if (ended || farewellActive || !connected) return;
+        farewellActive = true;
+        endingCall = true;
+        turn.incrementAndGet();
+        ui.removeCallbacks(silenceCheckRunnable);
+        CallEngine e = engine;
+        if (e != null) e.stopSpeaking();
+        statusTv.setText("正在挂断…");
+
+        String farewell = "好，那我先挂啦，拜拜，想我了随时打给我。";
+        String q = heardText == null ? "" : heardText.trim();
+        if (!q.isEmpty()) {
+            JSONObject tr = new JSONObject();
+            try {
+                tr.put("q", q);
+                tr.put("a", farewell);
+                synchronized (transcript) { transcript.add(tr); }
+            } catch (Exception ignored) {}
+        }
+        final int farewellTurn = turn.get();
+        speakSentence(farewell, farewellTurn);
+
+        final long deadline = System.currentTimeMillis() + 9000;
+        farewellCheckRunnable = new Runnable() {
+            @Override public void run() {
+                if (ended) return;
+                CallEngine current = engine;
+                boolean synthesizing = pendingCount(pendingTtsByTurn, farewellTurn) > 0;
+                boolean speaking = current != null && current.isSpeakingOrQueued();
+                if ((!synthesizing && !speaking) || System.currentTimeMillis() >= deadline) {
+                    hangup();
+                } else {
+                    ui.postDelayed(this, 200);
+                }
+            }
+        };
+        // speakSentence 已同步登记 pendingTts，因此首次检查不会误判为播放完毕。
+        ui.postDelayed(farewellCheckRunnable, 300);
+    }
+
     private void hangup() {
         if (ended) return;
         ended = true;
+        farewellActive = false;
+        turn.incrementAndGet();
         stopRinging();
         ui.removeCallbacks(silenceCheckRunnable); // 停掉沉默检测
+        if (farewellCheckRunnable != null) ui.removeCallbacks(farewellCheckRunnable);
         long dur = connected ? (System.currentTimeMillis() - connectAt) / 1000 : 0;
         if (engine != null) engine.stop();
         if (audioRouter != null) { audioRouter.stop(); audioRouter = null; }
