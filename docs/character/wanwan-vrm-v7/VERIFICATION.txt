@@ -1,0 +1,104 @@
+林晚 · 晚晚 VRM v7 —— 校验记录
+================================
+模型: docs/character/wanwan-vrm-v7/wanwan.vrm
+md5 : fd051aeb0cbe7641a36890f06a8639c8
+大小: 44,961,984 bytes (42.9 MiB / 44.96 MB)
+同步: wanwan-pet-app/wanwan-pet/assets3d/wanwan.vrm (md5 一致)
+
+一、结构校验  tools/verify_vrm.py（离线解析 GLB，25 项）
+--------------------------------------------------------
+PASS  GLB container                      44.9 MB, glTF 2.0, BIN chunk present
+PASS  VRM spec version                   1.0
+PASS  extensionsUsed                     KHR_materials_clearcoat, KHR_materials_specular,
+                                         KHR_materials_ior, KHR_materials_sheen, VRMC_vrm, VRMC_springBone
+PASS  meta.name                          林晚 · 晚晚
+PASS  meta.authors                       Lukiey Team (girlfriend project)
+PASS  meta licence                       https://vrm.dev/licenses/1.0/
+PASS  meta.thirdPartyLicenses            CC0-1.0: MakeHuman base mesh/rig/shape targets, MPFB, skin …
+PASS  humanoid required bones            55 bones mapped
+PASS  humanoid optional bones            fingers 30, eyes 2, jaw True
+PASS  humanoid bones inside skin         all 55 bones are skin joints (skin has 203)
+PASS  expressions (aa/ih/ou/ee/oh/blink) 18 presets: aa, angry, blink, blinkLeft, blinkRight, ee,
+                                         happy, ih, lookDown, lookLeft, lookRight, lookUp,
+                                         neutral, oh, ou, relaxed, sad, surprised
+PASS  expression morph bindings          10 morph target binds
+PASS  triangle budget                    278,024 tris (target 80k–300k)
+PASS  morph targets                      10 morph targets across 29 primitives
+PASS  model height                       1.591 m (Y -0.004 … 1.587), width 1.453 m
+PASS  ground contact                     lowest point -0.004 m
+PASS  skinned meshes                     25 of 25 meshes are skinned
+PASS  texture resolution                 11 textures, hair_strand_2k 2048, hair_cap_2k 256,
+                                         skin_normal_2k 2048, skin_diffuse_2k 2048, skin_roughness_2k 2048,
+                                         jeans_light_2k 2048, sweater_normal_2k 2048, sweater_cream_2k 2048,
+                                         eye_iris_2k 2048, shoes_white_2k 2048, jeans_normal_2k 2048
+PASS  materials                          17 materials (BLEND:2, OPAQUE:14, MASK:1)
+PASS  spring bones                       8 chains, 6 colliders, 1 groups
+PASS  spring joint nodes valid           all joints reference existing nodes
+PASS  lookAt                             bone
+PASS  hair alpha mode                    MASK (cutoff 0.45)
+PASS  mouth interior                     teeth yes, tongue yes
+PASS  hair lateral extent                max |x| = 0.168 m（v5 为 0.257）
+----------------------------------------------------------------------
+OK · 25 passed, 0 warnings, 0 failures
+
+二、仓库自带运行时审计  tools/vrm/inspect.mjs
+--------------------------------------------------------
+OK · 26 passed, 1 warnings, 0 failures
+WARN  three-vrm runtime  modules not installed: Cannot find package 'three'
+      （该脚本需仓库内 npm i；本轮用第四节同等的 puppeteer + three-vrm 运行时验证替代）
+
+三、网格构成（实测三角面）
+--------------------------------------------------------
+Hair                              105,316
+Human (身体/手/头)                 67,988   (v6: 26,756)
+Human.mindfront_eyebrows_08        16,884   (v6: 28,716，改为几何毛发)
+Human.mindfront_eyelashes_02       25,488
+Human.elvs_jeans_straight_leg      22,832   (+ 2048² 法线贴图)
+Human.toigo_fisherman_sweater      16,656
+ShoeL / ShoeR                       5,616 ×2
+SoleL / SoleR                         576 ×2
+ToeCapL / ToeCapR                     872 ×2
+EyeL / EyeR                         2,976 ×2
+CorneaL / CorneaR                   1,840 ×2
+IrisL / IrisR                         528 ×2
+TeethUpper / TeethLower             1,200 ×2
+GumUpper / GumLower                   520 ×2
+Tongue / OralCavity                   624 ×2
+HairCap                             1,016
+--------------------------------------------------------
+合计                              278,024   (v6: 295,692)
+
+四、运行时验证（three.js 0.180 + @pixiv/three-vrm 3.6.1，无头 Chromium）
+--------------------------------------------------------
+- 加载: VRM 1.0 正确解析，25 个 skinned mesh 全部绑定骨架，无 shader/attribute 报错
+- 表情: aa / happy / blink 驱动正常，10 个 morph target 与 18 个 preset 绑定完好
+  （renders/13-expr-aa.png、14-expr-happy.png）
+- 弹簧: springTest() —— 头发 42 根骨，探针 hair3_3 最远端，
+        头部转 34° 时最大位移 135.1 mm，回正后 11 帧（0.18 s）收敛
+        （与 v6 完全一致，说明新头发的权重仍落在原 8 条弹簧链上）
+- 姿态: natural（手臂自然下垂）全套视图渲染无穿模异常
+
+五、渲染清单  renders/
+--------------------------------------------------------
+01-front.png          正面全身
+02-bust.png           半身
+03-face.png           面部特写
+04-side.png           正侧面全身
+05-back.png           背面
+06-front34.png        3/4 正面全身
+07-crown.png          冠部俯视特写（发旋、发际线）
+08-brow.png           眉眼特写（几何眉毛）
+09-profile-nohair.png 侧面轮廓（隐藏长发，看鼻唇颏）
+10-jeans.png          牛仔裤褶皱近景
+11-shoes.png          鞋部近景
+12-hand.png           手部特写（T-pose，右手中指骨取景）
+12b-hand-back.png     手背特写
+13-expr-aa.png        表情 aa
+14-expr-happy.png     表情 happy
+
+六、自检结论
+--------------------------------------------------------
+清单 5 项均有可复现的几何/贴图改动，且每项都已出图对照；
+结构校验 25/25、运行时表情与弹簧均通过；
+仍存在的差距见 README §3（手部扁平低模、头发近景面片边界、鼻翼略宽、
+无真实 SSS、文件 44.96 MB）。
