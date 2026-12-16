@@ -5,7 +5,7 @@ import * as brain from './brain.js';
 import * as life from './life.js';
 import { getTtsConfig, setTtsConfig, testTts, speakText, initTts, neuralAvailable, neuralVoices, nativeEngineReady, speakNative } from './tts.js';
 import * as nvoice from './native-voice.js';
-import { notify, wakePet, openWebPage, isElectron, isCapApp, isPhoneApp, isOverlayWeb, nativeBridge, enterDesktopPet, setDesktopMode, showMainWindow, getDesktopMode, onPetState, androidOverlay, androidOverlayState, migrateAndroidOverlayState, androidServiceStart, setOverlayFocus } from './platform.js';
+import { notify, wakePet, openWebPage, isElectron, isCapApp, isPhoneApp, isOverlayWeb, nativeBridge, enterDesktopPet, setDesktopMode, showMainWindow, getDesktopMode, onPetState, desktopLoginItem, androidOverlay, androidOverlayState, migrateAndroidOverlayState, androidServiceStart, setOverlayFocus } from './platform.js';
 import { sysOpsEnabled, setSysOpsEnabled, setSystemUi, deviceLabel, setUiToolHandler, setPcAlarmCb, kbAutoLearnEnabled, gameWriteEnabled } from './system.js';
 import { pickFiles, imageAttachment, videoAttachment, fileAttachment, readFileText, FILE_ACCEPT } from './attach.js';
 import * as kb from './kb.js';
@@ -16,6 +16,7 @@ import * as mediaWatch from './media-watch.js';
 import * as creations from './creations.js';
 import * as gameVerify from './game-verify.js';
 import * as telegram from './telegram.js';
+import * as skills from './skills.js';
 import * as link from './link.js';
 import * as linkMedia from './link-media.js';
 import * as linkViewer from './link-viewer.js';
@@ -34,6 +35,9 @@ function syncNativePersona() {
   // 悬浮窗可能是独立 WebView，不能用它自己的 localStorage 覆盖主界面的记忆快照
   if (isOverlayWeb || !nativeBridge) return;
   try {
+    if (nativeBridge.setBackgroundVoicePreference) {
+      nativeBridge.setBackgroundVoicePreference(!!store.get('bgVoiceOn', false));
+    }
     const cfg = brain.getApi();
     if (nativeBridge.setAiConfigJson) {
       // 新接口一次同步主备两份配置；无可用配置时传 null，原生层必须清掉旧地址。
@@ -909,11 +913,11 @@ function persistChat() {
     const old = chatLog.splice(0, trimmed);
     // 自主学习关闭后，旧聊天记录不再自动归档进知识库（直接随裁剪丢弃，与入库失败时的行为一致）
     if (kbAutoLearnEnabled()) {
-      const cfg = brain.getBigApi() || brain.getApi();
+      const cfg = brain.getEmbeddingApi();
       const chatCategory = kb.resolveCategory('chat');
       kb.addDoc(`聊天记录-${new Date().getMonth() + 1}月${new Date().getDate()}日`,
         old.map(m => (m.who === 'me' ? '他：' : '晚晚：') + m.text).join('\n'),
-        cfg.embedModel ? cfg : null,
+        cfg,
         { categoryId: chatCategory?.id || '', source: 'chat' }).catch(() => {});
     }
   }
@@ -1293,6 +1297,11 @@ let _chatCleanup = null;
 // 全屏页内部的多级返回（如知识库：详情 → 列表 → 设置）。返回 true 表示已在页内消化。
 let _sheetBackHandler = null;
 function onSheetPop() {
+  // 远程画面全屏时，系统返回/手势先退出沉浸模式，不关闭正在传输的会话。
+  if (linkViewer.handleLinkViewerBack()) {
+    if (!DESKTOP_APP && sheetHistoryPushed) history.pushState({ wwSheet: 1 }, '');
+    return;
+  }
   if (_sheetBackHandler) {
     let handled = false;
     try { handled = _sheetBackHandler() === true; } catch {}
@@ -1566,14 +1575,12 @@ function _wireChatCommon() {
   const renderPicker = () => {
     const list = brain.getProfiles();
     picker.innerHTML = (list.length
-      ? list.map(p => `<button data-pick="${p.id}" class="${p.id === (brain.getRouting().mode === 'auto' && p.local ? brain.getRouting().smallId : brain.getActiveId()) ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
+      ? list.map(p => `<button data-pick="${p.id}" class="${p.id === (brain.getActiveId()) ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
       : '<p class="picker-empty">还没配模型，现在用的是本地规则回复。</p>')
       + '<button data-pick-manage>管理模型…</button>';
     $$('#modelPicker [data-pick]').forEach(b => {
       b.onclick = () => {
-        const picked = brain.getProfiles().find(p => p.id === b.dataset.pick);
-        if (brain.getRouting().mode === 'auto' && picked && picked.local) brain.setRouting({ smallId: picked.id });
-        else brain.setActiveId(b.dataset.pick);
+        brain.setActiveId(b.dataset.pick);
         syncNativePersona();
         $('#chatNet').textContent = brain.anyModelReady() ? 'AI 在线' : '本地';
         plusLabels();
@@ -1608,9 +1615,9 @@ function _wireChatCommon() {
         return;
       }
       $('#plusPanel').hidden = true;
-      const caps = brain.capabilitiesApi().caps || {};
+      const caps = brain.getApi().caps || {};
       const need = k === 'camera' || k === 'album' ? 'image' : k === 'video' ? 'video' : k === 'file' ? 'file' : '';
-      if (need && (!brain.profileReady(brain.capabilitiesApi()) || !caps[need])) {
+      if (need && (!brain.profileReady(brain.getApi()) || !caps[need])) {
         toast(need === 'image' ? '当前模型不支持图片' : need === 'video' ? '当前模型不支持视频' : '当前模型不支持文件');
         return;
       }
@@ -1632,7 +1639,7 @@ function _wireChatCommon() {
   // ---- 语音输入：🎙 切换 按住说话/键盘 ----
   let voiceMode = false, holding = false, downY = 0;
   $('#voiceModeBtn').onclick = () => {
-    if (!nvoice.voiceInputAvailable()) { toast('语音输入目前只在安卓端可用'); return; }
+    if (!nvoice.voiceInputAvailable()) { toast('此环境暂不支持语音输入'); return; }
     voiceMode = !voiceMode;
     inp.hidden = voiceMode;
     hold.hidden = !voiceMode;
@@ -1652,6 +1659,8 @@ function _wireChatCommon() {
     const r = nvoice.startVoiceInput();
     if (!r.ok) {
       toast(r.error === 'need-record-audio-permission' ? '请先允许麦克风权限'
+        : r.error === 'no-microphone' ? '没检测到可用的麦克风'
+        : r.error === 'no-speech-api' ? '语音识别在这个环境里不可用'
         : r.error === 'model-not-ready' ? '先下载离线语音模型（设置 → 离线语音）'
         : r.error === 'in-call' ? '通话中不能用语音输入' : '语音输入启动失败');
       return;
@@ -1672,7 +1681,14 @@ function _wireChatCommon() {
   hold.addEventListener('pointercancel', () => endHold(true));
   nvoice.onVoiceInputEvent((type, text) => {
     if (type === 'partial') { if (!vFloat.hidden) vFloat.querySelector('b').textContent = text || '正在听…'; }
-    else {
+    else if (type === 'error') {
+      holding = false; hold.classList.remove('on', 'cancel'); vFloat.hidden = true;
+      const err = String(text || '');
+      toast(err === 'need-record-audio-permission' ? '请先允许麦克风权限'
+        : err === 'no-microphone' ? '没检测到可用的麦克风'
+        : err === 'no-speech' ? '没听清，再说一遍？'
+        : '语音识别出错了');
+    } else {
       vFloat.hidden = true;
       const t = String(text || '').trim();
       if (t) { inp.value = t; send(t); inp.value = ''; syncComposer(); }
@@ -2732,18 +2748,16 @@ let pendingAtts = [];
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 function activeModelName() {
-  const r = brain.getRouting();
-  const id = r.mode === 'auto' ? r.smallId : brain.getActiveId();
-  const p = brain.getProfiles().find(x => x.id === id || x.id === brain.getActiveId());
-  return p ? (p.name || p.model) : '本地';
+  const p = brain.getApi();
+  return p && p.model ? (p.name || p.model) : '本地';
 }
 
 // 附件能力变化时同步「＋」面板里 拍照/相册/视频/文件 的可用状态
 function syncAttBar() {
-  const capCfg = brain.capabilitiesApi();
+  const capCfg = brain.getApi();
   const caps = capCfg.caps || {};
   const ready = brain.profileReady(capCfg);
-  const show = { image: ready && !!caps.image, video: ready && !!caps.video, file: ready && !!caps.file };
+  const show = { image: ready && !!caps.image, video: ready && !!(caps.video && caps.image), file: ready && !!caps.file };
   $$('#plusPanel [data-plus]').forEach(b => {
     const k = b.dataset.plus;
     const need = k === 'camera' || k === 'album' ? 'image' : k === 'video' ? 'video' : k === 'file' ? 'file' : '';
@@ -2921,14 +2935,12 @@ function openChat() {
     var renderPicker = () => {
       var list = brain.getProfiles();
       picker.innerHTML = (list.length
-        ? list.map(p => `<button data-pick="${p.id}" class="${p.id === (brain.getRouting().mode === 'auto' && p.local ? brain.getRouting().smallId : brain.getActiveId()) ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
+        ? list.map(p => `<button data-pick="${p.id}" class="${p.id === (brain.getActiveId()) ? 'on' : ''}"><b>${esc(p.name || p.model)}</b><span>${esc(p.model)}</span></button>`).join('')
         : '<p class="picker-empty">还没配模型，现在用的是本地规则回复。</p>')
         + '<button data-pick-manage>管理模型…</button>';
       $$('#modelPicker [data-pick]').forEach(b => {
         b.onclick = () => {
-          const picked = brain.getProfiles().find(p => p.id === b.dataset.pick);
-        if (brain.getRouting().mode === 'auto' && picked && picked.local) brain.setRouting({ smallId: picked.id });
-        else brain.setActiveId(b.dataset.pick);
+          brain.setActiveId(b.dataset.pick);
         syncNativePersona();
           $('#chatNet').textContent = brain.anyModelReady() ? 'AI 在线' : '本地';
           plusLabels();
@@ -2950,10 +2962,11 @@ function openChat() {
           return;
         }
         $('#plusPanel').hidden = true;
-        var capCfg = brain.capabilitiesApi();
+        var capCfg = brain.getApi();
         var caps = capCfg.caps || {};
         var need = k === 'camera' || k === 'album' ? 'image' : k === 'video' ? 'video' : k === 'file' ? 'file' : '';
-        if (need && (!brain.profileReady(capCfg) || !caps[need])) {
+        const capOk = need === 'video' ? (caps.video && caps.image) : caps[need];
+        if (need && (!brain.profileReady(capCfg) || !capOk)) {
           toast(need === 'image' ? '当前模型不支持图片' : need === 'video' ? '当前模型不支持视频' : '当前模型不支持文件');
           return;
         }
@@ -2974,7 +2987,7 @@ function openChat() {
 
     var voiceMode = false, holding = false, downY = 0;
     $('#voiceModeBtn').onclick = () => {
-      if (!nvoice.voiceInputAvailable()) { toast('语音输入目前只在安卓端可用'); return; }
+      if (!nvoice.voiceInputAvailable()) { toast('此环境暂不支持语音输入'); return; }
       voiceMode = !voiceMode;
       inp.hidden = voiceMode;
       hold.hidden = !voiceMode;
@@ -2994,6 +3007,8 @@ function openChat() {
       var r = nvoice.startVoiceInput();
       if (!r.ok) {
         toast(r.error === 'need-record-audio-permission' ? '请先允许麦克风权限'
+          : r.error === 'no-microphone' ? '没检测到可用的麦克风'
+          : r.error === 'no-speech-api' ? '语音识别在这个环境里不可用'
           : r.error === 'model-not-ready' ? '先下载离线语音模型（设置 → 离线语音）'
           : r.error === 'in-call' ? '通话中不能用语音输入' : '语音输入启动失败');
         return;
@@ -3014,7 +3029,14 @@ function openChat() {
     hold.addEventListener('pointercancel', () => endHold(true));
     nvoice.onVoiceInputEvent((type, text) => {
       if (type === 'partial') { if (!vFloat.hidden) vFloat.querySelector('b').textContent = text || '正在听…'; }
-      else {
+      else if (type === 'error') {
+        holding = false; hold.classList.remove('on', 'cancel'); vFloat.hidden = true;
+        var err = String(text || '');
+        toast(err === 'need-record-audio-permission' ? '请先允许麦克风权限'
+          : err === 'no-microphone' ? '没检测到可用的麦克风'
+          : err === 'no-speech' ? '没听清，再说一遍？'
+          : '语音识别出错了');
+      } else {
         vFloat.hidden = true;
         var t = String(text || '').trim();
         if (t) { inp.value = t; send(t); inp.value = ''; syncComposer(); }
@@ -3202,10 +3224,13 @@ async function sendToHer(text, atts = []) {
   const quote = _pendingQuote ? { ..._pendingQuote } : null;
   _pendingQuote = null; renderQuoteBar();
   addMsg(text, 'me', true, meta, quote ? { quote } : {});
-  if (atts.length && !brain.profileReady(brain.capabilitiesApi())) toast('本地模式看不了附件，去设置里配一个支持附件的大模型吧');
+  if (atts.length && !brain.canHandleAttachments(brain.getApi(), atts)) {
+    toast('当前模型未启用这类附件能力，可在设置 → AI 模型 → 编辑模型里开启或换模型');
+  }
   setLocalChatBusy(true);
-  const learned = brain.learnFromUser(text);
-  const lr = localCommand(text, {
+  const skillCommand = skills.findSkillByCommand(text);
+  const learned = skillCommand?.skill ? 0 : brain.learnFromUser(text);
+  const lr = skillCommand?.skill ? null : localCommand(text, {
     hasAtts: atts.length > 0,
     openOutfits: () => setTimeout(openOutfits, 400),
     openFeed: () => setTimeout(feed, 400),
@@ -3248,8 +3273,9 @@ async function sendToHer(text, atts = []) {
     say(r.t, r.e, 5200);
   }
   pop();
+  if (r.truncated) toast('本地模型回复被截断；请调大 PocketPal 上下文/输出上限，或减少历史消息');
   if (learned) toast('她记住了 ' + learned + ' 件关于你的事');
-  brain.learnFromChat(chatLog).then(n => {
+  if (!skillCommand?.skill) brain.learnFromChat(chatLog).then(n => {
     if (n) toast('她记住了 ' + n + ' 件关于你的事');
     syncNativePersona();
   });
@@ -4733,8 +4759,8 @@ async function boot() {
       const cats = kb.listCategories();
       const requestedCategory = String(args.category || '').trim();
       const resolved = requestedCategory ? kb.resolveCategory(requestedCategory, cats) : { id: '', name: '未分类' };
-      const cfg = brain.getBigApi() || brain.getApi();
-      const r = await kb.addDoc(note ? `${title}（${note}）` : title, content, brain.profileReady(cfg) ? cfg : null,
+      const cfg = brain.getEmbeddingApi();
+      const r = await kb.addDoc(note ? `${title}（${note}）` : title, content, cfg,
         { categoryId: resolved?.id || '', source: 'ai' });
       if (!r.ok) return JSON.stringify({ ok: false, error: 'kb-add-failed', note: r.msg || '存进知识库失败了' });
       const parts = [`已存进知识库「${title}」`, `分类：${kb.categoryName(r.categoryId, cats)}`];
@@ -4966,7 +4992,7 @@ function promptCenterInnerHtml() {
     <div class="prompt-scenes">
       ${scenes.map(s => `<label class="prompt-scene"><input type="checkbox" data-prompt-scene="${s.id}" ${cfg.scenes[s.id] ? 'checked' : ''}><span>${s.label}</span></label>`).join('')}
     </div>
-    <p class="sheet-sub">关闭某个场景后，追加规则不会进入该场景；高级核心覆盖仍对所有这些场景生效。本地小模型只会保留精简核心和最多 1200 字追加规则。</p>
+    <p class="sheet-sub">关闭某个场景后，追加规则不会进入该场景；高级核心覆盖仍对所有这些场景生效。开启“精简人设与上下文”的模型只会保留精简核心和最多 1200 字追加规则；工具调用请求会保留完整工具协议。</p>
     <details class="prompt-advanced" id="pAdvanced" ${cfg.advanced ? 'open' : ''}>
       <summary>高级：覆盖默认核心人设</summary>
       <div class="switch-row prompt-core-switch">
@@ -5078,6 +5104,149 @@ function bindPromptCenter() {
   };
 }
 
+function skillsCenterInnerHtml() {
+  const list = skills.listSkills();
+  const enabled = list.filter(s => s.enabled).length;
+  return `
+    <b>Skills 技能包</b>
+    <p class="sheet-sub">导入兼容 SKILL.md 的指令型技能。平时只把名称和简介交给她，匹配任务或输入 /技能名 时才读取完整正文；第一期不会执行技能附带的脚本。</p>
+    <p class="sheet-sub" id="skillsStatus">已安装 ${list.length} 个，启用 ${enabled} 个。正文保存在本机 IndexedDB，最多 60000 字。</p>
+    <div class="skill-list" id="skillList">
+      ${list.length ? list.map(s => `
+        <div class="skill-row ${s.enabled ? 'on' : ''}" data-skill-id="${esc(s.id)}">
+          <label class="switch skill-switch"><input type="checkbox" data-skill-toggle="${esc(s.id)}" ${s.enabled ? 'checked' : ''} aria-label="启用 ${esc(s.name)}"><i></i></label>
+          <div class="skill-info">
+            <b>/${esc(s.name)}</b>
+            <span>${esc(s.description || '未提供简介')}</span>
+          </div>
+          <div class="skill-ops">
+            <button type="button" data-skill-use="${esc(s.id)}" ${s.enabled ? '' : 'disabled'}>使用</button>
+            <button type="button" data-skill-edit="${esc(s.id)}">编辑</button>
+            <button type="button" class="danger" data-skill-del="${esc(s.id)}">删除</button>
+          </div>
+        </div>`).join('') : '<p class="skill-empty">还没有技能。可以导入 SKILL.md，或新建一个“点表整理规范”之类的常用流程。</p>'}
+    </div>
+    <div class="sheet-actions">
+      <button class="solid" id="skillImport" type="button">导入 SKILL.md</button>
+      <button class="ghost" id="skillCreate" type="button">新建技能</button>
+    </div>
+    <input type="file" id="skillFiles" accept=".md,.markdown,text/markdown,text/plain" multiple hidden>
+    <div class="skill-editor" id="skillEditor" hidden>
+      <b class="set-subtitle" id="skillEditorTitle">编辑技能</b>
+      <label class="field"><span>SKILL.md 全文</span><textarea class="prompt-text skill-markdown" id="skillMarkdown" rows="16" maxlength="${skills.BODY_MAX + 4000}" placeholder="---&#10;name: mes-plc-points&#10;description: 按模板整理 MES/PLC 交互点表时使用&#10;---&#10;&#10;# 操作规范&#10;1. 严格按模板顺序……">${esc('')}</textarea></label>
+      <p class="sheet-sub">名称建议使用小写字母、数字和连字符，也支持中文与斜杠命令。description 写清“什么时候使用”，有助于她自动匹配。</p>
+      <div class="sheet-actions">
+        <button class="solid" id="skillSave" type="button">保存技能</button>
+        <button class="ghost" id="skillCancel" type="button">取消</button>
+      </div>
+    </div>
+  `;
+}
+
+function bindSkillsCenter() {
+  const status = msg => { const el = $('#skillsStatus'); if (el) el.textContent = msg; };
+  const refresh = () => {
+    const card = $('#skillsCenterCard');
+    if (!card) return;
+    card.innerHTML = skillsCenterInnerHtml();
+    bindSkillsCenter();
+  };
+  $$('#skillList [data-skill-toggle]').forEach(el => {
+    el.onchange = async () => {
+      try {
+        await skills.setSkillEnabled(el.dataset.skillToggle, el.checked);
+        toast(el.checked ? '技能已启用' : '技能已停用');
+        refresh();
+      } catch (e) { toast(e.message); refresh(); }
+    };
+  });
+  $$('#skillList [data-skill-edit]').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        const record = await skills.getSkillBody(btn.dataset.skillEdit);
+        if (!record) throw new Error('正文不存在');
+        const editor = $('#skillEditor');
+        editor.hidden = false;
+        editor.dataset.editing = record.id;
+        $('#skillEditorTitle').textContent = `编辑 /${record.name}`;
+        $('#skillMarkdown').value = `---\nname: ${record.name}\ndescription: ${record.description}\n---\n\n${record.body}`;
+        editor.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      } catch (e) { toast(e.message); }
+    };
+  });
+  $$('#skillList [data-skill-del]').forEach(btn => {
+    btn.onclick = async () => {
+      const meta = skills.listSkills().find(s => s.id === btn.dataset.skillDel);
+      if (!meta) return;
+      if (!confirm(`删除技能「/${meta.name}」？正文和设置会一起删除，此操作不能撤销。`)) return;
+      try {
+        await skills.deleteSkill(meta.id);
+        toast('技能已删除');
+        refresh();
+      } catch (e) { toast(e.message || '删除失败'); }
+    };
+  });
+  $$('#skillList [data-skill-use]').forEach(btn => {
+    btn.onclick = () => {
+      const meta = skills.listSkills().find(s => s.id === btn.dataset.skillUse);
+      if (!meta || !meta.enabled) return;
+      // 不能先 closeSheet 再立刻 openChat：旧弹层 280ms 后的清理会清空新聊天 DOM。
+      openChat();
+      setTimeout(() => {
+        const inp = $('#chatInput');
+        if (!inp) return;
+        inp.value = `/${meta.name} `;
+        inp.focus();
+        try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch {}
+        syncComposer();
+      }, 350);
+    };
+  });
+  $('#skillImport').onclick = () => $('#skillFiles').click();
+  $('#skillFiles').onchange = async ev => {
+    const files = [...(ev.target.files || [])];
+    if (!files.length) return;
+    let ok = 0;
+    const errors = [];
+    for (const file of files) {
+      try {
+        if (file.size > 250000) throw new Error('文件超过 250KB');
+        const text = await file.text();
+        await skills.saveSkill(text, { fallbackName: file.name.replace(/\.md$/i, ''), source: file.name });
+        ok++;
+      } catch (e) { errors.push(`${file.name}：${e.message || e}`); }
+    }
+    ev.target.value = '';
+    if (ok) toast(`已导入 ${ok} 个技能${errors.length ? `，${errors.length} 个失败` : ''}`);
+    else toast('导入失败：' + (errors[0] || '没有文件'));
+    if (errors.length) status(errors.join('；').slice(0, 500));
+    refresh();
+  };
+  $('#skillCreate').onclick = () => {
+    const editor = $('#skillEditor');
+    editor.hidden = false;
+    delete editor.dataset.editing;
+    $('#skillEditorTitle').textContent = '新建技能';
+    $('#skillMarkdown').value = '';
+    editor.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    $('#skillMarkdown').focus();
+  };
+  $('#skillCancel').onclick = () => {
+    $('#skillEditor').hidden = true;
+    $('#skillMarkdown').value = '';
+    delete $('#skillEditor').dataset.editing;
+  };
+  $('#skillSave').onclick = async () => {
+    try {
+      const editor = $('#skillEditor');
+      const id = editor.dataset.editing || null;
+      const record = await skills.saveSkill($('#skillMarkdown').value, { id });
+      toast(`已保存 /${record.name}`);
+      refresh();
+    } catch (e) { toast(e.message || '技能保存失败'); }
+  };
+}
+
 function memListHtml() {
   const mem = brain.getMem();
   if (!mem.length) return '<p class="sheet-foot">她还没记下关于你的事。聊天时说说你自己，或者讲"记住……"。</p>';
@@ -5086,11 +5255,111 @@ function memListHtml() {
   ).join('') + '</ul>';
 }
 
+function bindStartupSettings() {
+  const sw = $('#startupSwitch');
+  const status = $('#startupStatus');
+  if (sw && isElectron) {
+    let busy = false;
+    const renderState = st => {
+      if (!st || !st.ok) {
+        sw.checked = false;
+        if (status) status.textContent = '暂时读取不到系统登录项，仍可尝试切换；也可以在任务管理器 → 启动应用里管理。';
+        return;
+      }
+      sw.checked = !!st.openAtLogin;
+      if (!status) return;
+      if (st.registered && st.startupApproved === false) {
+        status.textContent = '启动项已注册，但被 Windows 或任务管理器禁用了；请在任务管理器 → 启动应用中允许“晚晚”。';
+      } else if (st.openAtLogin) {
+        status.textContent = '已开启。可在任务管理器 → 启动应用或 Windows 设置 → 应用 → 启动中停用。';
+      } else {
+        status.textContent = '当前未随 Windows 登录启动。修改后会写入当前用户的登录项，不需要管理员权限。';
+      }
+    };
+    desktopLoginItem('get').then(renderState).catch(() => renderState(null));
+    sw.onchange = async () => {
+      if (busy) return;
+      busy = true;
+      sw.disabled = true;
+      const want = sw.checked;
+      try {
+        const st = await desktopLoginItem(want ? 'set' : 'clear');
+        renderState(st);
+        if (!st || !st.ok) {
+          sw.checked = !want;
+          toast('开机启动设置失败，请检查系统启动项权限');
+        } else if (want && !st.openAtLogin && st.registered && st.startupApproved === false) {
+          toast('已注册，但系统启动项处于禁用状态');
+        } else {
+          toast(want ? '已设置开机自动运行' : '已取消开机自动运行');
+        }
+      } catch {
+        sw.checked = !want;
+        toast('开机启动设置失败');
+      } finally {
+        busy = false;
+        sw.disabled = false;
+      }
+    };
+  }
+  const bootSw = $('#bootRestoreSwitch');
+  if (bootSw) {
+    bootSw.onchange = () => {
+      let saved = false;
+      try { saved = nativeBridge.setBootRestoreEnabled(bootSw.checked); } catch {}
+      if (!saved) {
+        bootSw.checked = !bootSw.checked;
+        toast('保存失败，请稍后重试');
+        return;
+      }
+      toast(bootSw.checked ? '重启后会按原开关恢复后台服务' : '重启后不自动恢复后台服务；提醒仍会重新安排');
+    };
+  }
+  const autoBtn = $('#bootAutoStartBtn');
+  if (autoBtn) autoBtn.onclick = () => {
+    let opened = false;
+    try { opened = !!nativeBridge.openAutoStartSettings(); } catch {}
+    toast(opened ? '已打开系统设置页，请找到晚晚并允许自启动、后台运行' : '打不开厂商自启动页，请手动到应用管理里设置');
+  };
+  const batteryBtn = $('#bootBatteryBtn');
+  if (batteryBtn) batteryBtn.onclick = () => {
+    try { nativeBridge.openSettings('battery-optimization'); } catch {}
+  };
+  const detailsBtn = $('#bootAppDetailsBtn');
+  if (detailsBtn) detailsBtn.onclick = () => {
+    try { nativeBridge.openSettings('app-details'); } catch {}
+  };
+}
+
 function openSettings() {
   const ttsCfg = getTtsConfig();
   const imgApiCfg = store.get('imgApi', {});
   const q = v => (v || '').replace(/"/g, '&quot;');
+  const startupSupported = isElectron || (isCapApp && nativeBridge && nativeBridge.bootRestoreEnabled);
   openSheet('设置', `
+    ${startupSupported ? `
+    <div class="set-block" id="startupSettings">
+      <b>开机自动运行</b>
+      ${isElectron ? `
+      <div class="switch-row">
+        <div><b>登录 Windows 后启动晚晚</b><span id="startupHint">开机后安静驻留托盘，不主动弹出窗口；桌面模式下会恢复桌宠。</span></div>
+        <label class="switch"><input type="checkbox" id="startupSwitch"><i></i></label>
+      </div>
+      <p class="sheet-sub" id="startupStatus">正在读取系统登录项…</p>
+      ` : `
+      <div class="switch-row">
+        <div><b>重启后恢复后台服务</b><span>按原开关恢复设备互联、Telegram、悬浮桌宠和使用守护；提醒闹钟始终会重新安排。后台语音受安卓麦克风限制，会发通知让你点开恢复。</span></div>
+        <label class="switch"><input type="checkbox" id="bootRestoreSwitch" ${nativeBridge.bootRestoreEnabled() ? 'checked' : ''}><i></i></label>
+      </div>
+      <p class="sheet-sub">手机厂商还可能单独拦截“自启动”和“后台运行”。如果重启后没有反应，请允许晚晚自启动，并把省电策略改为无限制；不要在最近任务里手动划掉或强行停止。</p>
+      <div class="sheet-actions">
+        <button class="ghost" id="bootAutoStartBtn">允许自启动 / 后台运行</button>
+        <button class="ghost" id="bootBatteryBtn">电池优化设置</button>
+        <button class="ghost" id="bootAppDetailsBtn">应用详情</button>
+      </div>
+      <p class="sheet-sub">厂商页面可能因系统版本不同而不存在；打不开时请在「设置 → 应用管理 → 晚晚」里检查自启动、耗电管理和后台弹出界面。</p>
+      `}
+    </div>` : ''}
     <div class="set-block">
       <b>语音与通话</b>
       <div class="switch-row">
@@ -5238,44 +5507,59 @@ function openSettings() {
     <div class="set-block" id="promptCenterCard">
       ${promptCenterInnerHtml()}
     </div>
+    <div class="set-block" id="skillsCenterCard">
+      ${skillsCenterInnerHtml()}
+    </div>
     <div class="set-block">
       <b>AI 模型</b>
-      <p class="sheet-sub">可添加多个 OpenAI 兼容接口（DeepSeek、Moonshot、智谱、PocketPal、MNN、Ollama 都行），聊天里随时切换。本地小模型允许空 Key，只做短文字聊天与故障兜底，不接收图片、文件、知识库向量或工具任务。都不配就用本地规则回复，不联网。</p>
+      <p class="sheet-sub">添加 OpenAI 兼容接口（DeepSeek、智谱、PocketPal、Ollama 等），点“使用”切换。聊天、通话和后台共用当前模型；未配置时使用本地规则回复。</p>
       <div id="modelList">${modelListHtml()}</div>
-      <b class="set-subtitle">自动分工与费用</b>
-      <label class="field"><span>聊天模式</span><select id="mRouteMode">
-        <option value="manual" ${brain.getRouting().mode !== 'auto' ? 'selected' : ''}>手动使用当前模型 / 原故障备用</option>
-        <option value="auto" ${brain.getRouting().mode === 'auto' ? 'selected' : ''}>自动：小模型日常聊天，大模型处理复杂任务</option>
-      </select></label>
-      <label class="field"><span>日常小模型（本地）</span><select id="mSmallModel">${smallModelOptionsHtml()}</select></label>
-      <label class="field"><span>每月付费对话请求上限（0 = 不限）</span><input id="mPaidLimit" type="number" min="0" step="10" inputmode="numeric" value="${brain.getRouting().paidLimit}" placeholder="如 300"></label>
-      <p class="sheet-sub" id="mUsage">${paidUsageText()}</p>
-      <p class="sheet-sub">短聊、问候和媒体陪伴优先本地；图片/文件、搜索/网页、设备操作、知识库、写游戏、长文及复杂分析走当前云端大模型。这里的“次数”是请求轮次，不是 Token 或金额；同一轮工具续答、连接重试不重复计数，但首次失败的请求也可能已被计入；向量和生图不计入。实际账单以模型服务商为准，国外 API 还需把汇率、网络与代理成本算进去。</p>
-      <label class="field"><span>故障备用模型（手动模式）</span><select id="mFallback">${fallbackOptionsHtml()}</select></label>
-      <p class="sheet-sub">主模型连接失败、超时、429 或服务端错误时，第一轮回复自动尝试备用模型；已执行工具后不切换，避免重复操作。主模型本身选为本地时不再继续转移。</p>
       <div class="sheet-actions"><button class="ghost" id="modelAdd">添加模型</button></div>
       <div id="modelForm" hidden>
-        <label class="field"><span>名称</span><input id="mName" placeholder="如：智谱 GLM-4V（可不填，默认用模型名）"></label>
-        <label class="field"><span>接口地址</span><input id="mBase" placeholder="https://open.bigmodel.cn/api/paas/v4"></label>
-        <label class="field"><span>API Key</span><input id="mKey" type="password" placeholder="sk-…"></label>
-        <label class="field"><span>模型</span><input id="mModel" placeholder="glm-4v-plus"></label>
+        <label class="field"><span>名称</span><input id="mName" placeholder="如：家里的模型（可不填）"></label>
+        <label class="field"><span>接口地址</span><input id="mBase" placeholder="https://api.example.com/v1"></label>
+        <label class="field"><span>API Key</span><input id="mKey" type="password" placeholder="sk-…（本地服务可留空）"></label>
+        <label class="field"><span>模型 ID</span><input id="mModel" placeholder="填写服务商提供的模型名称"></label>
         <div class="switch-row model-local-row">
-          <div><b>本地小模型</b><span>允许 Key 留空；仅短文字、最近 6 条上下文，禁用工具和附件。</span></div>
+          <div><b>本地部署 / 自托管</b><span>允许 Key 留空，且不计入云端请求额度。</span></div>
           <label class="switch"><input type="checkbox" id="mLocal"><i></i></label>
         </div>
-        <div class="caps-row">
-          <span>支持的能力</span>
-          <label><input type="checkbox" id="mCapImage"> 图片</label>
-          <label><input type="checkbox" id="mCapVideo"> 视频</label>
-          <label><input type="checkbox" id="mCapFile"> 文件</label>
-        </div>
-        <label class="field"><span>向量模型（可选）</span><input id="mEmbed" placeholder="如 embedding-3 / text-embedding-3-small / bge-m3"></label>
-        <p class="sheet-sub">视频会抽成画面帧发给支持图片的模型；文件在本地提取文字后发出。填了向量模型，知识库用语义检索；不填或接口不支持时自动用本地关键词检索。</p>
+        <details class="prompt-advanced model-advanced">
+          <summary>模型能力与高级参数</summary>
+          <div class="caps-row">
+            <span>这个模型实际支持</span>
+            <label><input type="checkbox" id="mCapTools"> 工具调用</label>
+            <label><input type="checkbox" id="mCapImage"> 图片</label>
+            <label><input type="checkbox" id="mCapVideo"> 视频</label>
+            <label><input type="checkbox" id="mCapFile"> 文件</label>
+            <label><input type="checkbox" id="mCapMemory"> 记忆整理</label>
+          </div>
+          <label class="field"><span>向量模型（可选）</span><input id="mEmbed" placeholder="如 embedding-3 / bge-m3"></label>
+          <p class="sheet-sub">能力开关按模型和服务的实际情况填写。视频会抽帧；文件会先提取文字。向量模型留空或不可用时，知识库改用关键词检索。</p>
+          <div class="switch-row">
+            <div><b>精简人设与上下文</b><span>只保留核心人设和近期消息；PocketPal 上下文为 2048 时建议开启，最好在 PocketPal 调到 4096。</span></div>
+            <label class="switch"><input type="checkbox" id="mCompact"><i></i></label>
+          </div>
+          <div class="switch-row">
+            <div><b>关闭思考模式</b><span>发送 enable_thinking=false、reasoning_format=auto 和 /no_think；避免思考占满回复额度。</span></div>
+            <label class="switch"><input type="checkbox" id="mNoThink"><i></i></label>
+          </div>
+          <label class="field"><span>保留最近消息条数（0 = 不截断）</span><input id="mHistory" type="number" min="0" max="100" step="1" inputmode="numeric"></label>
+          <label class="field"><span>普通回复 Token 上限（0 = 跟随场景）</span><input id="mMaxTokens" type="number" min="0" max="32000" step="16" inputmode="numeric"></label>
+        </details>
         <div class="sheet-actions">
           <button class="solid" id="mSave">保存并测试</button>
           <button class="ghost" id="mCancel">取消</button>
         </div>
       </div>
+      <details class="prompt-advanced model-advanced">
+        <summary>故障备用与费用上限</summary>
+        <label class="field"><span>故障备用模型</span><select id="mFallback">${fallbackOptionsHtml()}</select></label>
+        <p class="sheet-sub">当前模型连接失败、超时、429 或服务端错误时，首轮回复可尝试备用模型；已执行工具后不切换，避免重复操作。</p>
+        <label class="field"><span>每月云端对话请求上限（0 = 不限）</span><input id="mPaidLimit" type="number" min="0" step="10" inputmode="numeric" value="${brain.getPaidLimit()}" placeholder="如 300"></label>
+        <p class="sheet-sub" id="mUsage">${paidUsageText()}</p>
+        <p class="sheet-sub">次数按对话请求轮次记录，不是 Token 或金额；同一轮工具续答不重复计数。实际费用以模型服务商账单为准。</p>
+      </details>
       <b class="set-subtitle">文生图接口（可选）</b>
       <div class="field">
         <input id="imgApiBase" type="url" placeholder="base，如 https://api.example.com/v1" value="${q(String(imgApiCfg.base || ''))}">
@@ -5354,25 +5638,15 @@ function openSettings() {
   `, 'settings-sheet full-sheet');
 
   bindPromptCenter();
+  bindSkillsCenter();
   bindModelList();
   bindTelegramSettings();
-  const saveRouting = () => {
-    brain.setRouting({ mode: $('#mRouteMode').value, smallId: $('#mSmallModel').value, paidLimit: $('#mPaidLimit').value });
+  bindStartupSettings();
+  $('#mPaidLimit').onchange = () => {
+    brain.setPaidLimit($('#mPaidLimit').value);
     syncNativePersona();
     $('#mUsage').textContent = paidUsageText();
-    $('#modelList').innerHTML = modelListHtml();
-    bindModelList();
-    syncAttBar();
   };
-  $('#mRouteMode').onchange = () => {
-    if ($('#mRouteMode').value === 'auto' && !$('#mSmallModel').value && $('#mSmallModel').options.length > 1) {
-      $('#mSmallModel').selectedIndex = 1;
-    }
-    saveRouting();
-    toast($('#mRouteMode').value === 'auto' ? '已开启大小模型自动分工' : '已切回手动选模');
-  };
-  $('#mSmallModel').onchange = () => { saveRouting(); toast('日常小模型已保存'); };
-  $('#mPaidLimit').onchange = saveRouting;
   $('#mFallback').onchange = () => {
     brain.setFallbackId($('#mFallback').value);
     syncNativePersona();
@@ -5385,23 +5659,25 @@ function openSettings() {
   $('#mLocal').onchange = () => {
     const local = $('#mLocal').checked;
     $('#mKey').placeholder = local ? '本地服务通常留空' : 'sk-…';
-    if (local) {
-      $('#mCapImage').checked = false;
-      $('#mCapVideo').checked = false;
-      $('#mCapFile').checked = false;
-      $('#mEmbed').value = '';
+    // 新建本地配置时给保守的上下文默认值；之后仍可在高级选项里按实际资源调整。
+    if (local && !$('#modelForm').dataset.editing) {
+      $('#mCompact').checked = true;
+      $('#mNoThink').checked = true;
+      $('#mHistory').value = 6;
+      $('#mMaxTokens').value = 512;
     }
-    ['#mCapImage', '#mCapVideo', '#mCapFile'].forEach(s => { $(s).disabled = local; });
-    $('#mEmbed').disabled = local;
-    capsTouched = true;
   };
-  ['#mCapImage', '#mCapVideo', '#mCapFile'].forEach(s => { $(s).onchange = () => { capsTouched = true; }; });
+  ['#mCapTools', '#mCapImage', '#mCapVideo', '#mCapFile', '#mCapMemory'].forEach(s => {
+    $(s).onchange = () => { capsTouched = true; };
+  });
   $('#mModel').onchange = () => {
     if (capsTouched) return;
     const g = brain.guessCaps($('#mModel').value);
+    $('#mCapTools').checked = g.tools;
     $('#mCapImage').checked = g.image;
     $('#mCapVideo').checked = g.video;
     $('#mCapFile').checked = g.file;
+    $('#mCapMemory').checked = g.memory;
   };
   $('#mSave').onclick = async () => {
     const p = {
@@ -5411,8 +5687,18 @@ function openSettings() {
       key: $('#mKey').value.trim(),
       model: $('#mModel').value.trim(),
       local: $('#mLocal').checked,
-      caps: { image: $('#mCapImage').checked, video: $('#mCapVideo').checked, file: $('#mCapFile').checked },
+      caps: {
+        tools: $('#mCapTools').checked,
+        image: $('#mCapImage').checked,
+        video: $('#mCapVideo').checked,
+        file: $('#mCapFile').checked,
+        memory: $('#mCapMemory').checked,
+      },
       embedModel: $('#mEmbed').value.trim(),
+      compact: $('#mCompact').checked,
+      disableThinking: $('#mNoThink').checked,
+      historyLimit: Math.max(0, Math.min(100, parseInt($('#mHistory').value, 10) || 0)),
+      maxTokens: Math.max(0, Math.min(32000, parseInt($('#mMaxTokens').value, 10) || 0)),
     };
     if (!p.base || !p.model) return toast('接口地址和模型要填');
     const saved = brain.upsertProfile(p);
@@ -5421,8 +5707,6 @@ function openSettings() {
     $('#modelList').innerHTML = modelListHtml();
     bindModelList();
     refreshFallbackSelect();
-    $('#mSmallModel').innerHTML = smallModelOptionsHtml();
-    $('#mSmallModel').value = brain.getRouting().smallId;
     toast('正在连接…');
     const r = await brain.testApi(saved);
     toast(r.msg);
@@ -5862,17 +6146,9 @@ function bindMem() {
   });
 }
 
-function smallModelOptionsHtml() {
-  const selected = brain.getRouting().smallId;
-  const list = brain.getProfiles().filter(p => p.local && brain.profileReady(p));
-  return '<option value="">不指定（自动模式退回当前大模型）</option>' + list.map(p =>
-    `<option value="${esc(p.id)}"${p.id === selected ? ' selected' : ''}>${esc(p.name || p.model)}</option>`
-  ).join('');
-}
-
 function paidUsageText() {
   const u = brain.getPaidUsage();
-  const limit = brain.getRouting().paidLimit;
+  const limit = brain.getPaidLimit();
   const month = u.month ? u.month.replace('-', ' 年 ') + ' 月' : '本月';
   return `${month}付费对话已记录 ${u.count} 次` + (limit ? ` / 上限 ${limit} 次` : '（未设次数上限）') + '。此计数用于控制调用频率，不等于实际扣费。';
 }
@@ -5899,16 +6175,12 @@ function modelListHtml() {
   if (!list.length) return '<p class="sheet-foot">还没配模型，她现在用本地规则回复。</p>';
   const active = brain.getActiveId();
   const fallback = brain.getFallbackId();
-  const routing = brain.getRouting();
-  const small = routing.smallId;
-  const auto = routing.mode === 'auto';
-  const badge = { image: '图片', video: '视频', file: '文件' };
   return '<ul class="model-list">' + list.map(p => `
     <li class="${p.id === active ? 'active' : ''}">
       <div class="m-info">
         <b>${esc(p.name || p.model)}</b>
         <span>${esc(p.model)}</span>
-        <em class="m-badges">${auto && p.id === small ? '<i>日常聊天</i>' : ''}${auto && !p.local && p.id === active ? '<i>复杂任务</i>' : ''}${p.local ? '<i>本地短聊</i>' : ''}${p.id === fallback ? '<i>故障备用</i>' : ''}${['image', 'video', 'file'].filter(k => !p.local && p.caps && p.caps[k]).map(k => `<i>${badge[k]}</i>`).join('')}</em>
+        <em class="m-badges">${p.local ? '<i>本地部署</i>' : ''}${p.id === fallback ? '<i>故障备用</i>' : ''}</em>
       </div>
       <div class="m-ops">
         ${p.id === active ? '<span class="m-using">使用中</span>' : `<button data-use="${p.id}">使用</button>`}
@@ -5930,13 +6202,18 @@ function openModelForm(p) {
   $('#mModel').value = p ? (p.model || '') : '';
   $('#mLocal').checked = !!(p && p.local);
   $('#mKey').placeholder = p && p.local ? '本地服务通常留空' : 'sk-…';
-  const caps = p ? (p.caps || {}) : { image: false, video: false, file: true };
+  const guessed = brain.guessCaps(p ? p.model : '');
+  const caps = p ? (p.caps || {}) : guessed;
+  $('#mCapTools').checked = caps.tools !== false;
   $('#mCapImage').checked = !!caps.image;
   $('#mCapVideo').checked = !!caps.video;
-  $('#mCapFile').checked = !!caps.file;
+  $('#mCapFile').checked = caps.file !== false;
+  $('#mCapMemory').checked = caps.memory !== false;
   $('#mEmbed').value = p ? (p.embedModel || '') : '';
-  ['#mCapImage', '#mCapVideo', '#mCapFile'].forEach(s => { $(s).disabled = !!(p && p.local); });
-  $('#mEmbed').disabled = !!(p && p.local);
+  $('#mCompact').checked = p ? !!p.compact : false;
+  $('#mNoThink').checked = p ? !!p.disableThinking : false;
+  $('#mHistory').value = p ? (p.historyLimit || 0) : 0;
+  $('#mMaxTokens').value = p ? (p.maxTokens || 0) : 0;
   $('#modelForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -5965,8 +6242,6 @@ function bindModelList() {
       brain.delProfile(p.id);
       syncNativePersona();
       refreshFallbackSelect();
-      $('#mSmallModel').innerHTML = smallModelOptionsHtml();
-      $('#mSmallModel').value = brain.getRouting().smallId;
       refresh();
       toast('已删除');
     };
@@ -5989,8 +6264,7 @@ const KB_ALL = 'all';
 const KB_NONE = 'uncategorized';
 
 function kbCfg() {
-  const cfg = brain.getBigApi() || brain.getApi();
-  return brain.profileReady(cfg) ? cfg : null;
+  return brain.getEmbeddingApi();
 }
 
 function kbDate(ts) {
@@ -6489,11 +6763,13 @@ function renderKbCategories() {
   });
 }
 
-// ---------- 设备互联（第一阶段：配对 + 双向任务；远控画面后续接入） ----------
+// ---------- 设备互联（配对 + 任务 + 文件/媒体 + 投屏 + 远程触控） ----------
 let linkSnapshot = null;
 let linkPanelOpen = false;
 let linkBusy = false;
 let linkUnsubDesktop = null;
+let linkUnsubMirror = null;
+let linkUnsubPcScreen = null;
 let linkUnsubPhone = null;
 let linkPendingPromptBusy = false;
 let linkMediaState = null;
@@ -6507,6 +6783,15 @@ let linkPresentation = null;
 let linkContinuity = null;
 let linkLocalMediaState = null;
 let linkPresentationSession = { active: false, file: null, page: 1, pages: 0, leader: false, deviceId: '' };
+let linkMirrorViewer = null;
+let linkMirrorDevice = '';
+let linkMirrorStarting = false;
+let linkMirrorGeneration = 0;
+let linkPcViewer = null;
+let linkPcDevice = '';
+let linkPcStarting = false;
+let linkPcGeneration = 0;
+let linkPcScreen = null;
 
 function linkFmtTime(ms) {
   const n = Math.max(0, Math.round(Number(ms) / 1000) || 0);
@@ -6522,6 +6807,350 @@ function linkMediaCardHtml() {
     <div class="link-media-controls"><button data-media="previous" aria-label="上一首">⏮</button><button data-media="play-pause" class="main" aria-label="播放或暂停">${m.state === 'playing' ? '⏸' : '▶'}</button><button data-media="next" aria-label="下一首">⏭</button></div>
   </div>
   <p class="sheet-sub">这里只能同步系统公开的标题、进度和播放控制，不能直接搬运任意 App 的画面、声音或 DRM 内容。要实际接续播放，请选择本地视频、音乐或图片。</p>`;
+}
+
+function linkMirrorSession(deviceId = '') {
+  const list = linkSnapshot?.mirrors || [];
+  if (deviceId) return list.find(m => m.deviceId === deviceId) || null;
+  return list.find(m => m.deviceId === linkMirrorDevice) || null;
+}
+
+function linkMirrorStateText(m) {
+  if (!m) return '未开始';
+  if (m.state === 'waiting') return '等待手机屏幕录制授权';
+  if (m.state === 'streaming') return `正在传输 · ${m.width || '?'}×${m.height || '?'}`;
+  if (m.state === 'error') return m.error || '投屏失败';
+  if (m.state === 'stopped') return '已停止';
+  return '准备中';
+}
+
+function linkMirrorCardHtml() {
+  if (!isElectron) {
+    const active = !!(linkSnapshot?.mirrorActive ?? link.phoneMirrorActive());
+    const c = linkSnapshot
+      ? { enabled: !!linkSnapshot.controlEnabled, connected: !!linkSnapshot.controlConnected }
+      : link.phoneControlStatus();
+    return `<div class="link-mirror-row">
+      <div class="link-mirror-info"><b>${active ? '正在向电脑投屏' : '未在投屏'}</b><span>${active ? '屏幕画面正在经设备连接上传，可随时停止。' : '也可以在电脑的“设备互联”页发起投屏，手机会弹出系统授权。'}</span></div>
+      ${active ? '<button class="ghost mini" id="linkMirrorStopPhone">停止投屏</button>' : ''}
+    </div>
+    <div class="link-control-row">
+      <span>${c.connected ? '电脑远程触控已连接' : c.enabled ? '无障碍已授权，等待系统连接' : '远程触控未开启'}</span>
+      <button class="ghost mini" id="linkPhoneControlSettings">${c.connected ? '查看无障碍设置' : '开启远程触控'}</button>
+    </div>`;
+  }
+  const devices = (linkSnapshot?.devices || []).filter(d => d.online);
+  const target = targetDeviceId() || linkMirrorDevice;
+  const m = linkMirrorSession(target);
+  const c = linkDeviceControl(target);
+  const running = m && (m.state === 'waiting' || m.state === 'streaming');
+  return `<div class="link-mirror-row">
+    <div class="link-mirror-info"><b>${esc(linkMirrorStateText(m))}</b><span>${m?.frames ? `${m.frames} 帧已接收 · ${linkMedia.formatBytes(m.bytes || 0)}` : '需要手机在线，并在手机上确认屏幕录制授权。'}</span></div>
+    <div class="link-mirror-actions">
+      ${running
+        ? '<button class="ghost mini" id="linkMirrorStop">停止</button><button class="solid mini" id="linkMirrorWatch">打开画面</button>'
+        : `<button class="solid mini" id="linkMirrorStart" ${devices.length ? '' : 'disabled'}>${linkMirrorStarting ? '正在请求…' : '开始投屏'}</button>`}
+    </div>
+  </div>
+  <div class="link-control-row">
+    <span>${c.connected ? '远程触控已就绪，可在画面中点击、滑动和输入' : c.enabled ? '手机无障碍已授权，等待服务连接' : '远程触控需在手机无障碍设置中单独开启'}</span>
+    <button class="ghost mini" id="linkControlSettings" ${target ? '' : 'disabled'}>${c.connected ? '重新打开设置' : '在手机上开启'}</button>
+  </div>`;
+}
+
+function linkPcScreens() {
+  return Array.isArray(linkSnapshot?.pcScreens) ? linkSnapshot.pcScreens : [];
+}
+
+function currentPcScreen(deviceId = '') {
+  const list = linkPcScreens();
+  if (deviceId) return list.find(s => s.deviceId === deviceId) || (linkPcScreen?.deviceId === deviceId ? linkPcScreen : null);
+  return list[0] || linkPcScreen;
+}
+
+function linkPcStateText(s) {
+  if (!s) return '未开启';
+  if (s.removed) return '已结束';
+  if (s.state === 'starting') return '正在采集电脑画面';
+  if (s.state === 'streaming') return `手机正在操控电脑 · ${s.width || '?'}×${s.height || '?'}`;
+  if (s.state === 'error') return s.error || '电脑画面采集异常';
+  return '准备中';
+}
+
+function linkPcControlCardHtml() {
+  if (isElectron) {
+    const s = currentPcScreen(targetDeviceId());
+    const active = s && !s.removed && ['starting', 'streaming'].includes(s.state);
+    return `<div class="link-mirror-row link-pc-host-row">
+      <div class="link-mirror-info"><b>${esc(linkPcStateText(s))}</b><span>${active ? '手机可以查看并控制这台电脑；断开连接或点击右侧按钮会立即结束。' : '手机端可发起“远程操控电脑”，无需在电脑上开启无障碍或安装额外驱动。'}</span></div>
+      ${s && !s.removed ? '<div class="link-mirror-actions"><button class="ghost mini" id="linkPcHostStop">立即停止</button></div>' : ''}
+    </div>`;
+  }
+  const active = !!(linkPcScreen && !linkPcScreen.removed && ['starting', 'streaming'].includes(linkPcScreen.state));
+  return `<div class="link-mirror-row">
+    <div class="link-mirror-info"><b>${active ? '电脑远程控制已开启' : '远程操控电脑'}</b><span>${active ? `${esc(linkPcStateText(linkPcScreen))}，可随时断开。` : '查看电脑屏幕，用手机点按、拖拽、输入文字和发送快捷键。电脑端会显示会话并可强制停止。'}</span></div>
+    <div class="link-mirror-actions">
+      ${active
+        ? '<button class="ghost mini" id="linkPcStopPhone">断开</button><button class="solid mini" id="linkPcWatchPhone">打开画面</button>'
+        : `<button class="solid mini" id="linkPcStartPhone" ${linkPcStarting ? 'disabled' : ''}>${linkPcStarting ? '正在连接…' : '开始操控电脑'}</button>`}
+    </div>
+  </div>`;
+}
+
+function renderLinkPcCard() {
+  const card = $('#linkPcControlCard');
+  if (!card) return;
+  card.innerHTML = linkPcControlCardHtml();
+  const start = $('#linkPcStartPhone');
+  if (start) start.onclick = startPhonePcControl;
+  const stop = $('#linkPcStopPhone');
+  if (stop) stop.onclick = () => stopPhonePcControl();
+  const watch = $('#linkPcWatchPhone');
+  if (watch) watch.onclick = () => {
+    if (linkPcScreen?.streamUrl) openPhonePcViewer(linkPcScreen);
+    else toast('电脑画面还在准备中');
+  };
+  const hostStop = $('#linkPcHostStop');
+  if (hostStop) hostStop.onclick = async () => {
+    const deviceId = currentPcScreen(targetDeviceId())?.deviceId || targetDeviceId();
+    if (!deviceId) return;
+    await link.desktopLink('pc-stop', { deviceId });
+    linkSnapshot = await link.desktopLink('status');
+    renderLinkPanel();
+  };
+}
+
+function renderLinkMirrorCard() {
+  const card = $('#linkMirrorCard');
+  if (!card) return;
+  card.innerHTML = linkMirrorCardHtml();
+  const start = $('#linkMirrorStart');
+  if (start) start.onclick = startLinkMirror;
+  const stop = $('#linkMirrorStop');
+  if (stop) stop.onclick = stopLinkMirror;
+  const watch = $('#linkMirrorWatch');
+  if (watch) watch.onclick = () => {
+    const m = linkMirrorSession(targetDeviceId()) || linkMirrorSession();
+    openLinkMirrorViewer(m);
+  };
+  const stopPhone = $('#linkMirrorStopPhone');
+  if (stopPhone) stopPhone.onclick = () => {
+    link.phoneMirrorStop();
+    toast('已停止手机投屏');
+    setTimeout(renderLinkMirrorCard, 400);
+  };
+  const controlSettings = $('#linkControlSettings');
+  if (controlSettings) controlSettings.onclick = () => openPhoneControlSettings(targetDeviceId() || linkMirrorDevice);
+  const phoneControlSettings = $('#linkPhoneControlSettings');
+  if (phoneControlSettings) phoneControlSettings.onclick = () => {
+    if (!link.phoneOpenAccessibilitySettings()) toast('无法打开系统设置，请手动进入：设置 → 无障碍 → 已下载的应用 → 晚晚 → 远程触控');
+    else toast('在列表中找到“晚晚”，开启“远程触控”后返回');
+    setTimeout(renderLinkMirrorCard, 1500);
+  };
+}
+
+async function startLinkMirror() {
+  const deviceId = targetDeviceId();
+  if (!deviceId) return toast('请先选择在线手机');
+  if (linkMirrorStarting) return;
+  linkMirrorStarting = true;
+  renderLinkMirrorCard();
+  const r = await link.desktopLink('send', {
+    deviceId, action: 'phone.mirrorStart', args: { fps: 30, maxWidth: 1920, quality: 70, transport: 'auto' },
+  });
+  linkMirrorStarting = false;
+  if (!r.ok && r.error !== 'timeout') {
+    toast(r.message || r.error || '投屏启动失败', 8000);
+    linkSnapshot = await link.desktopLink('status');
+    renderLinkPanel();
+    return;
+  }
+  linkMirrorDevice = deviceId;
+  toast(r.message || '已请求投屏，请在手机上确认屏幕录制授权', 7000);
+  linkSnapshot = await link.desktopLink('status');
+  renderLinkPanel();
+  openLinkMirrorViewer(linkMirrorSession(deviceId));
+}
+
+async function sendMirrorStop(deviceId) {
+  if (!deviceId) return;
+  try {
+    const r = await link.desktopLink('send', { deviceId, action: 'phone.mirrorStop', args: {} });
+    if (!r.ok && r.error !== 'device-offline') toast(r.message || '停止失败');
+  } catch {}
+}
+
+async function stopLinkMirror() {
+  const deviceId = linkMirrorDevice || targetDeviceId();
+  const viewer = linkMirrorViewer;
+  linkMirrorGeneration++;
+  linkMirrorViewer = null;
+  linkMirrorDevice = '';
+  if (viewer) {
+    // 代际已递增，close 钩子会识别为非当前实例而跳过停止；这里统一发送一次。
+    try { viewer.close(); } catch {}
+  }
+  await sendMirrorStop(deviceId);
+  if (isElectron) {
+    linkSnapshot = await link.desktopLink('status');
+    if (linkPanelOpen) renderLinkPanel();
+  }
+}
+
+function openLinkMirrorViewer(session) {
+  if (!session?.streamUrl) return toast('投屏还未就绪，请先开始投屏');
+  const deviceId = session.deviceId || linkMirrorDevice;
+  const generation = ++linkMirrorGeneration;
+  if (linkMirrorViewer) {
+    // 主动替换查看器属于同一轮投屏的内部切换，不能让旧 onClose 停掉新会话。
+    const oldViewer = linkMirrorViewer;
+    linkMirrorViewer = null;
+    try { oldViewer.close(); } catch {}
+  }
+  linkMirrorDevice = deviceId;
+  linkMirrorViewer = linkViewer.openMirrorViewer(session, {
+    deviceId,
+    control: linkDeviceControl(deviceId),
+    onControl: (action, args) => link.desktopControl(deviceId, action, args),
+    onEnableControl: () => openPhoneControlSettings(deviceId),
+    onClose: () => {
+      // 旧查看器被新查看器替换时，generation 已变化；只有当前实例的用户关闭才停投。
+      if (generation !== linkMirrorGeneration) return;
+      linkMirrorViewer = null;
+      linkMirrorDevice = '';
+      linkMirrorGeneration++;
+      sendMirrorStop(deviceId);
+      if (isElectron) link.desktopLink('status').then(s => {
+        linkSnapshot = s;
+        if (linkPanelOpen) renderLinkPanel();
+      });
+    },
+  });
+  const current = linkMirrorSession(deviceId);
+  if (current) linkMirrorViewer.update(current);
+}
+
+function syncMirrorViewer() {
+  if (!linkMirrorViewer) return;
+  const m = linkMirrorSession(linkMirrorDevice);
+  if (m) linkMirrorViewer.update(m);
+  linkMirrorViewer.updateControl(linkDeviceControl(linkMirrorDevice));
+}
+
+async function startPhonePcControl() {
+  if (!isPhoneAppLike() || linkPcStarting) return;
+  const status = link.phoneStatus();
+  if (!status.connected) return toast('请先连接电脑并完成配对');
+  linkPcStarting = true;
+  renderLinkPcCard();
+  try {
+    const r = await link.sendPhoneTask('desktop.pcControlStart', { fps: 30, maxWidth: 1920, quality: 72, transport: 'auto' });
+    if (!r.ok) {
+      toast(r.message || '无法开启电脑远程控制', 8000);
+      return;
+    }
+    toast('电脑已接受控制请求，正在接入画面…');
+  } finally {
+    linkPcStarting = false;
+    if (linkPanelOpen) renderLinkPcCard();
+  }
+}
+
+function isPhoneAppLike() {
+  return !isElectron && link.linkSupported;
+}
+
+async function sendPcStopSilently() {
+  if (!isPhoneAppLike()) return;
+  try { await link.sendPhoneTask('desktop.pcControlStop', {}); } catch {}
+}
+
+async function stopPhonePcControl() {
+  const viewer = linkPcViewer;
+  linkPcViewer = null;
+  linkPcDevice = '';
+  linkPcScreen = null;
+  linkPcGeneration++;
+  if (viewer) { try { viewer.close(); } catch {} }
+  await sendPcStopSilently();
+  if (linkPanelOpen) renderLinkPcCard();
+}
+
+function openPhonePcViewer(session) {
+  if (!session?.streamUrl) return toast('电脑画面还未就绪');
+  const generation = ++linkPcGeneration;
+  const old = linkPcViewer;
+  linkPcViewer = null;
+  if (old) { try { old.close(); } catch {} }
+  const deviceId = session.deviceId || linkPcDevice || '';
+  linkPcDevice = deviceId;
+  linkPcScreen = session;
+  _sheetBackHandler = () => {
+    if (!linkViewer.linkViewerOpen()) return false;
+    linkViewer.closeLinkViewer();
+    return true;
+  };
+  linkPcViewer = linkViewer.openPcDesktopViewer(session, {
+    deviceId,
+    onControl: (requestId, action, args) => link.sendPcControl(requestId, action, args),
+    onQuality: async preset => {
+      const r = await link.sendPhoneTask('desktop.pcControlStart', preset);
+      if (r?.ok && linkPcScreen) linkPcScreen = { ...linkPcScreen, ...preset };
+      return r;
+    },
+    onClose: () => {
+      if (generation !== linkPcGeneration) return;
+      linkPcViewer = null;
+      linkPcDevice = '';
+      linkPcScreen = null;
+      linkPcGeneration++;
+      sendPcStopSilently();
+      if (linkPanelOpen) renderLinkPcCard();
+    },
+  });
+}
+
+function handlePcScreenMessage(msg) {
+  const state = msg?.state || msg;
+  if (!state || !state.deviceId) return;
+  if (state.removed) {
+    const list = linkPcScreens().filter(s => s.deviceId !== state.deviceId);
+    if (linkSnapshot) linkSnapshot = { ...linkSnapshot, pcScreens: list };
+    if (linkPcScreen?.deviceId === state.deviceId || linkPcViewer) {
+      const viewer = linkPcViewer;
+      linkPcScreen = { ...(linkPcScreen || {}), ...state };
+      linkPcViewer = null;
+      linkPcDevice = '';
+      linkPcGeneration++;
+      // 远端会话已经移除；这里只关闭本地画面，关闭钩子因代际变化不会重复发停止任务。
+      if (viewer) { try { viewer.close(); } catch {} }
+      linkPcScreen = null;
+    }
+  } else {
+    const list = linkPcScreens().slice();
+    const idx = list.findIndex(s => s.deviceId === state.deviceId);
+    if (idx >= 0) list[idx] = { ...list[idx], ...state };
+    else list.push(state);
+    if (linkSnapshot) linkSnapshot = { ...linkSnapshot, pcScreens: list };
+    if (!isElectron && (!linkPcScreen || linkPcScreen.deviceId === state.deviceId)) {
+      linkPcScreen = { ...(linkPcScreen || {}), ...state };
+      if (!linkPcViewer && linkPcScreen.streamUrl && linkPcScreen.state !== 'error') openPhonePcViewer(linkPcScreen);
+      else linkPcViewer?.update(linkPcScreen);
+    }
+  }
+  if (linkPanelOpen) renderLinkPcCard();
+}
+
+function linkDeviceControl(deviceId) {
+  const d = (linkSnapshot?.devices || []).find(x => x.id === deviceId);
+  return d?.control || { enabled: false, connected: false };
+}
+
+async function openPhoneControlSettings(deviceId) {
+  if (!deviceId) return;
+  toast('正在打开手机无障碍设置，请找到“晚晚”并启用“远程触控”', 7000);
+  const r = await link.desktopLink('send', { deviceId, action: 'phone.openControlSettings', args: {} });
+  if (!r.ok) toast(r.message || r.error || '无法打开手机无障碍设置', 7000);
 }
 
 function linkOffersHtml() {
@@ -6884,6 +7513,8 @@ function bindLinkMediaEvents() {
       row.path = msg.path;
       saveLinkReceived();
       renderLinkMediaPanel();
+    } else if (msg.type === 'pc-screen') {
+      handlePcScreenMessage(msg);
     } else if (msg.type === 'relay') {
       const event = isElectron ? msg : msg;
       const kind = event.kind;
@@ -6897,6 +7528,8 @@ function bindLinkMediaEvents() {
           linkPresentation.page = payload.page;
           window.dispatchEvent(new CustomEvent('ww-link-page', { detail: payload.page }));
         }
+      } else if (kind === 'pc-screen') {
+        handlePcScreenMessage(payload);
       } else if (kind === 'media-sync') {
         if (payload.type === 'start' && (payload.file?.url || payload.file?.path)) {
           linkContinuity = { active: true, leader: false, deviceId: event.deviceId || targetDeviceId(), sessionId: payload.sessionId };
@@ -6952,6 +7585,8 @@ function linkHistoryRows() {
   const actionName = a => ({
     'desktop.openUrl': '电脑打开网页', 'desktop.openBrowser': '电脑打开浏览器', 'desktop.notify': '电脑通知',
     'phone.openUrl': '手机打开网页', 'phone.notify': '手机通知', 'phone.speak': '手机播报', 'phone.forwardToWanwan': '交给手机晚晚',
+    'phone.mirrorStart': '开启手机投屏', 'phone.mirrorStop': '停止手机投屏',
+    'desktop.pcControlStart': '开启手机控制电脑', 'desktop.pcControlStop': '停止手机控制电脑',
   })[a] || a;
   const statusName = s => ({ completed: '已完成', failed: '失败', timeout: '超时', sent: '等待回应', running: '执行中' })[s] || s;
   return rows.slice(0, 12).map(h => `
@@ -6972,6 +7607,8 @@ function renderLinkPanel() {
     if (sw) sw.checked = on;
     const pairBtn = $('#linkPairCode');
     if (pairBtn) pairBtn.disabled = !on || linkBusy;
+    const portLine = $('#linkDesktopPort');
+    if (portLine) portLine.textContent = `当前服务端口：${s?.port || 47820}${s?.running ? '（运行中）' : '（未启动）'}；手机端必须填写同一个端口。`;
     const codeBox = $('#linkCodeBox');
     if (codeBox) {
       const pairing = s?.pairing;
@@ -6990,6 +7627,7 @@ function renderLinkPanel() {
       const old = target.value;
       target.innerHTML = (s?.devices || []).map(d => `<option value="${esc(d.id)}" ${d.online ? '' : 'disabled'}>${esc(d.name)}${d.online ? '' : '（离线）'}</option>`).join('');
       if (old && [...target.options].some(o => o.value === old)) target.value = old;
+      target.onchange = () => { renderLinkMirrorCard(); renderLinkPcCard(); };
     }
     const hist = $('#linkHistory');
     if (hist) hist.innerHTML = linkHistoryRows();
@@ -7020,6 +7658,9 @@ function renderLinkPanel() {
     const pairBtn = $('#linkPairSubmit');
     if (pairBtn) pairBtn.textContent = unpaired ? '配对并连接' : '重新配对';
   }
+  renderLinkMirrorCard();
+  renderLinkPcCard();
+  syncMirrorViewer();
 }
 
 async function copyLinkText(text, okText) {
@@ -7185,7 +7826,12 @@ function openDeviceLink() {
           ? '<label class="switch"><input type="checkbox" id="linkEnabled"><i></i></label>'
           : '<label class="switch"><input type="checkbox" id="linkPhoneEnabled"><i></i></label>'}
       </div>
-      <div class="link-future"><b>远程画面与 AI 操作</b><span>后续阶段接入。届时可由你或 AI 开启电脑/手机远控画面；不开启画面时，任务结果和提醒以通知显示。</span></div>
+      <b class="set-subtitle">${desktop ? '手机画面投屏' : '双向远程控制'}</b>
+      <div id="linkMirrorCard">${linkMirrorCardHtml()}</div>
+      <p class="sheet-sub">电脑端可查看并操控手机画面。投屏需在手机系统弹窗中允许“屏幕录制”；点击、滑动、返回和文字输入还需单独开启“晚晚远程触控”无障碍服务。画面只经当前局域网传输，不录制、不落盘。</p>
+      <b class="set-subtitle">${desktop ? '手机反向控制电脑' : '远程操控电脑'}</b>
+      <div id="linkPcControlCard">${linkPcControlCardHtml()}</div>
+      <p class="sheet-sub">电脑画面通过同一已配对的设备连接传输到手机，仅显示主屏幕。手机点按对应鼠标左键，长按对应右键，拖动可框选；中文通过 Unicode 输入。电脑端可随时停止，手机断开连接后也会自动结束。</p>
       <b class="set-subtitle">正在播放</b>
       <div id="linkMediaCard">${linkMediaCardHtml()}</div>
       <div class="sheet-actions">
@@ -7209,6 +7855,7 @@ function openDeviceLink() {
         <b class="set-subtitle">1. 手机配对</b>
         <p class="sheet-sub">手机和电脑连同一 Wi-Fi，或都登录同一个 Tailscale。手机填写下方任一电脑地址；首次配对需要 6 位配对码。</p>
         <div class="sheet-actions"><button class="solid" id="linkPairCode">生成 / 刷新配对码</button><button class="ghost" id="linkRefresh">刷新</button></div>
+        <p class="sheet-sub" id="linkDesktopPort"></p>
         <div class="link-code-box" id="linkCodeBox" hidden></div>
         <div class="link-addresses" id="linkAddresses"></div>
         <b class="set-subtitle">2. 已配对手机</b>
@@ -7247,11 +7894,35 @@ function openDeviceLink() {
   if (isElectron) {
     link.desktopLink('status').then(s => { if (linkPanelOpen) { linkSnapshot = s; renderLinkPanel(); } });
     if (!linkUnsubDesktop) linkUnsubDesktop = link.onDesktopUpdate(s => {
-      if (!linkPanelOpen) return;
-      linkSnapshot = s; renderLinkPanel();
+      linkSnapshot = s;
+      if (linkPanelOpen) renderLinkPanel();
+      else if (linkMirrorViewer) linkMirrorViewer.updateControl(linkDeviceControl(linkMirrorDevice));
+    });
+    if (!linkUnsubMirror) linkUnsubMirror = link.onDesktopMirror(m => {
+      if (!m?.deviceId) return;
+      const list = Array.isArray(linkSnapshot?.mirrors) ? [...linkSnapshot.mirrors] : [];
+      const idx = list.findIndex(x => x.deviceId === m.deviceId);
+      if (m.removed) { if (idx >= 0) list.splice(idx, 1); }
+      else if (idx >= 0) list[idx] = { ...list[idx], ...m };
+      else list.push(m);
+      if (linkSnapshot) linkSnapshot = { ...linkSnapshot, mirrors: list };
+      if (linkMirrorViewer && m.deviceId === linkMirrorDevice) linkMirrorViewer.update(m);
+      if (linkPanelOpen) renderLinkMirrorCard();
+    });
+    if (!linkUnsubPcScreen) linkUnsubPcScreen = link.onDesktopPcScreen(session => {
+      handlePcScreenMessage(session);
     });
   } else if (!linkUnsubPhone) {
     linkUnsubPhone = link.onPhoneUpdate(s => {
+      if (s && s.connected === false && linkPcViewer) {
+        const viewer = linkPcViewer;
+        linkPcViewer = null;
+        linkPcDevice = '';
+        linkPcScreen = null;
+        linkPcGeneration++;
+        // 已断线，关闭钩子不再发送停止任务。
+        try { viewer.close(); } catch {}
+      }
       if (!linkPanelOpen) return;
       linkSnapshot = s; renderLinkPanel();
     });
@@ -7279,6 +7950,47 @@ async function consumeLinkPrompt() {
 
 window.__wanwanLinkResume = () => { setTimeout(consumeLinkPrompt, 300); };
 window.__wanwanLinkPrompt = () => { setTimeout(consumeLinkPrompt, 120); };
+window.__wanwanPcControlResult = msg => {
+  linkPcViewer?.handleResult?.(msg);
+};
+
+let codeWorkspaceLoader = null;
+function ensureCodeWorkspace() {
+  if (!DESKTOP_APP) return Promise.reject(new Error('代码工作区仅支持桌面主窗口'));
+  if (window.WanwanCodeWorkspace) return Promise.resolve(window.WanwanCodeWorkspace);
+  if (codeWorkspaceLoader) return codeWorkspaceLoader;
+  codeWorkspaceLoader = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'assets3d/code-workspace.js?v=3';
+    script.async = true;
+    script.onload = () => {
+      if (window.WanwanCodeWorkspace) resolve(window.WanwanCodeWorkspace);
+      else reject(new Error('代码工作区初始化失败'));
+    };
+    script.onerror = () => { codeWorkspaceLoader = null; reject(new Error('代码工作区资源加载失败')); };
+    document.head.appendChild(script);
+  });
+  return codeWorkspaceLoader;
+}
+window.ensureCodeWorkspace = ensureCodeWorkspace;
+window.__wwCodeToast = message => toast(String(message || ''));
+window.__wwCodeSendToChat = text => {
+  if (!document.querySelector('.chat-sheet')) openChat();
+  setTimeout(() => sendToHer(String(text || '')), 320);
+};
+async function openCodeWorkspace() {
+  closeSheet();
+  try {
+    const workspace = await ensureCodeWorkspace();
+    await workspace.show({
+      notify: message => toast(String(message || '')),
+      sendToHer: text => window.__wwCodeSendToChat(text),
+    });
+  } catch (err) {
+    toast(String(err && err.message || err));
+  }
+}
+window.__wwOpenCodeWorkspace = openCodeWorkspace;
 
 function openMore() {
   openSheet('更多', `
@@ -7296,6 +8008,7 @@ function openMore() {
     </div>
     <div class="sheet-actions col">
       <button class="ghost" id="openSettings">设置 · 模型 / 知识库 / 语音 / 外观 / 记忆 / 桌面模式</button>
+      ${DESKTOP_APP ? '<button class="ghost" id="openCodeWorkspace">代码工作区 · 和晚晚一起改项目</button>' : ''}
       <button class="ghost" id="openDeviceLink">设备互联 · 手机 ↔ 电脑</button>
       <button class="ghost" id="openMedia">陪伴 · 一起听歌 / 看剧</button>
       <button class="ghost" id="openCreations">📦 晚晚的柜子 · 她自己写的小游戏/故事</button>
@@ -7325,6 +8038,8 @@ function openMore() {
     toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭，写游戏相关的提示词也已省掉');
   };
   $('#openSettings').onclick = openSettings;
+  const codeBtn = $('#openCodeWorkspace');
+  if (codeBtn) codeBtn.onclick = openCodeWorkspace;
   $('#openDeviceLink').onclick = openDeviceLink;
   $('#openMedia').onclick = openMediaSheet;
   $('#openCreations').onclick = () => creations.openCreationsSheet(openSheet);

@@ -175,6 +175,16 @@ public final class CallEngine {
 
     public boolean isPlaying() { return playing.get(); }
 
+    /** 正在播放或还有已合成句子排队；沉默检测不能在多句回复之间误判为说完。 */
+    public boolean isSpeakingOrQueued() {
+        return playing.get() || !pcmQueue.isEmpty();
+    }
+
+    /** 已有可识别的 partial，通常表示用户正在说话或刚说完，暂不主动抢话。 */
+    public boolean userProbablySpeaking() {
+        return asr.hasPartial();
+    }
+
     public void stop() {
         running.set(false);
         stopSpeaking();

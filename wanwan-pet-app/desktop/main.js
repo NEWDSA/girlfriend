@@ -1,15 +1,25 @@
-const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, ipcMain, screen, shell, clipboard, desktopCapturer, nativeImage, session, net } = require('electron');
+const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, ipcMain, screen, shell, clipboard, desktopCapturer, nativeImage, session, net, dialog } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
 const { exec } = require('child_process');
 const TelegramBot = require('./telegram');
+const { DeviceLinkServer } = require('./link-server');
+const { WindowsPcInput, WindowsScreenCapture } = require('./pc-control');
+const { RtcPcHost } = require('./rtc-host');
+const { CodeProjectStore, CodeError, isBlockedCodeCommand } = require('./code-projects');
+const { runCodeCommand, detectIdes, findIde, launchIde } = require('./code-runtime');
 
 const PAGE = path.join(__dirname, '..', 'wanwan-pet', 'index.html');
 const ICON = path.join(__dirname, '..', 'wanwan-pet', 'assets', 'icon.png');
 const PRELOAD = path.join(__dirname, 'preload.js');
+// 仅自动化/隔离验收使用：避免测试实例读写用户真实配对和聊天数据。
+if (process.env.WW_USER_DATA) {
+  try { app.setPath('userData', path.resolve(process.env.WW_USER_DATA)); } catch {}
+}
 
 const DEFAULT_REMINDERS = [
   { key: 'morning', t: '08:30', title: '早安' },
@@ -38,6 +48,124 @@ function saveRemindersFile() {
 let mainWin = null, petWin = null, tray = null, quitting = false;
 let webWin = null, webView = null, webInitialUrl = '', webInitialTitle = '';
 let petOpacity = 1, petLocked = false;
+let codeStore = null;
+let codeIdeChoice = 'auto';
+
+// 便携版每次运行会解压到新的临时目录，不能直接把 process.execPath 写进登录项；
+// 必须记录用户实际启动的 exe。安装版没有 PORTABLE_EXECUTABLE_FILE，仍用 Electron 路径。
+function loginItemOptions(openAtLogin = false) {
+  const options = { args: ['--ww-autostart'] };
+  const portableExe = String(process.env.PORTABLE_EXECUTABLE_FILE || '').trim();
+  if (portableExe && fs.existsSync(portableExe)) options.path = portableExe;
+  options.openAtLogin = !!openAtLogin;
+  return options;
+}
+
+function loginItemState() {
+  try {
+    const current = loginItemOptions();
+    const st = app.getLoginItemSettings(current);
+    const launchItems = Array.isArray(st.launchItems) ? st.launchItems : [];
+    const expectedPath = path.resolve(current.path || process.execPath).toLowerCase();
+    const item = launchItems.find(x => {
+      const itemPath = String(x.path || '').toLowerCase();
+      const args = Array.isArray(x.args) ? x.args.join(' ') : String(x.args || '');
+      return itemPath === expectedPath && args.includes('--ww-autostart');
+    });
+    // openAtLogin 只表示注册表 Run 项；enabled=false 可能是用户在任务管理器里禁用了。
+    return {
+      ok: true,
+      supported: process.platform === 'win32' || process.platform === 'darwin',
+      openAtLogin: !!(item ? item.enabled !== false && st.openAtLogin : st.openAtLogin),
+      registered: !!st.openAtLogin || !!item,
+      startupApproved: item ? item.enabled !== false : st.enabled !== false,
+      portable: !!process.env.PORTABLE_EXECUTABLE_FILE,
+    };
+  } catch (err) {
+    return { ok: false, supported: false, openAtLogin: false, error: String(err && err.message || err) };
+  }
+}
+
+function setLoginItem(enabled) {
+  const options = loginItemOptions(!!enabled);
+  app.setLoginItemSettings(options);
+  return loginItemState();
+}
+
+const startedByLoginItem = process.argv.includes('--ww-autostart');
+
+function codeStateFile() {
+  return path.join(app.getPath('userData'), 'code-workspace.json');
+}
+
+function initCodeStore() {
+  if (codeStore) return codeStore;
+  const stateFile = codeStateFile();
+  codeStore = new CodeProjectStore({
+    configFile: path.join(app.getPath('userData'), 'code-projects.json'),
+    backupRoot: path.join(app.getPath('userData'), 'code-backups'),
+  });
+  try {
+    const prefs = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    if (prefs && typeof prefs.ide === 'string') codeIdeChoice = prefs.ide;
+  } catch {}
+  return codeStore;
+}
+
+function saveCodePrefs() {
+  try {
+    fs.writeFileSync(codeStateFile(), JSON.stringify({ ide: codeIdeChoice }, null, 2));
+  } catch {}
+}
+
+function codeResult(fn) {
+  try {
+    return { ok: true, ...(fn() || {}) };
+  } catch (err) {
+    if (err instanceof CodeError || (err && err.code)) {
+      return { ok: false, code: err.code, error: err.message, ...(err.details || {}) };
+    }
+    return { ok: false, code: 'code-ipc-failed', error: String(err && err.message || err) };
+  }
+}
+
+function assertMainCodeSender(event) {
+  const w = BrowserWindow.fromWebContents(event.sender);
+  if (!w || w === petWin || (mainWin && w !== mainWin)) {
+    throw new CodeError('forbidden', '只有晚晚主窗口可以使用代码工作区');
+  }
+  const current = w.webContents.getURL();
+  if (!current.startsWith('file:') || !current.includes('wanwan-pet')) {
+    throw new CodeError('forbidden', '不可信的页面不能调用代码工作区');
+  }
+}
+
+function broadcastCodeState(payload) {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('ww-code-update', payload);
+}
+
+async function runConfirmedCodeCommand(project, args) {
+  const command = String(args.command || '').trim();
+  if (!command) return { ok: false, code: 'empty-command', error: '命令不能为空' };
+  if (isBlockedCodeCommand(command)) return { ok: false, code: 'blocked-command', error: '这条命令可能破坏系统或项目，已拦截' };
+  const timeoutMs = Math.max(1000, Math.min(300000, Number(args.timeoutMs) || 120000));
+  const parent = mainWin && !mainWin.isDestroyed() ? mainWin : null;
+  const choice = await dialog.showMessageBox(parent || undefined, {
+    type: 'warning',
+    title: '晚晚想运行项目命令',
+    message: '允许晚晚在已授权项目中执行这条命令吗？',
+    detail: `项目：${project.name}\n目录：${project.path}\n\n${command}\n\n超时：${Math.round(timeoutMs / 1000)} 秒。\n命令不是安全沙箱，批准后它可能访问项目目录之外的文件。`,
+    buttons: ['拒绝', '允许执行'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  if (choice.response !== 1) return { ok: false, code: 'user-denied', error: '用户拒绝了命令', denied: true };
+  broadcastCodeState({ type: 'command-start', projectId: project.id, command, at: Date.now() });
+  const result = await runCodeCommand(command, { cwd: project.path, timeoutMs });
+  broadcastCodeState({ type: 'command', projectId: project.id, command, result, at: Date.now() });
+  return result;
+}
 
 // 桌面模式是常驻状态：去主窗口配置时只把桌宠藏起来，回来时她还在桌面上
 let desktopMode = false;
@@ -147,6 +275,245 @@ const telegram = new TelegramBot({
   session,
   onUpdate: broadcastTelegram,
   notifyReply: notifyTelegramReply,
+});
+
+const pcInputScript = path.join(app.getPath('userData'), 'pc-input.ps1');
+try {
+  // 每次启动更新助手，避免覆盖安装后仍执行旧脚本。UTF-8 BOM 供 Windows PowerShell 5 正确读取。
+  fs.writeFileSync(pcInputScript, '﻿' + fs.readFileSync(path.join(__dirname, 'pc-input.ps1'), 'utf8'), 'utf8');
+} catch {}
+const pcInput = new WindowsPcInput({ scriptFile: pcInputScript });
+const pcCaptureScript = path.join(app.getPath('userData'), 'pc-capture.ps1');
+try {
+  fs.writeFileSync(pcCaptureScript, '﻿' + fs.readFileSync(path.join(__dirname, 'pc-capture.ps1'), 'utf8'), 'utf8');
+} catch {}
+const pcNativeCapture = new WindowsScreenCapture({ scriptFile: pcCaptureScript });
+const deviceLink = new DeviceLinkServer({
+  app, shell, Notification, showMain, pcInput,
+  captureScreen: async ({ maxWidth, quality }) => {
+    if (process.platform === 'win32') {
+      try {
+        return await pcNativeCapture.capture({ maxWidth, quality });
+      } catch (err) {
+        // 原生助手异常只降级本帧；其内部有 15 秒退避，避免每帧重复启动 PowerShell。
+      }
+    }
+    const display = screen.getPrimaryDisplay();
+    const scale = Math.max(1, display.scaleFactor || 1);
+    const sourceWidth = Math.max(1, Math.round(display.size.width * scale));
+    const sourceHeight = Math.max(1, Math.round(display.size.height * scale));
+    const captureWidth = Math.min(maxWidth, sourceWidth);
+    const captureHeight = Math.max(1, Math.round(sourceHeight * captureWidth / sourceWidth));
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: captureWidth, height: captureHeight },
+      fetchWindowIcons: false,
+    });
+    const source = sources.find(s => String(s.display_id || '') === String(display.id)) || sources[0];
+    if (!source || source.thumbnail.isEmpty()) throw new Error('没有可采集的电脑屏幕');
+    const image = source.thumbnail;
+    const size = image.getSize();
+    return { buffer: image.toJPEG(quality), width: size.width, height: size.height };
+  },
+});
+const rtcPcHost = new RtcPcHost({
+  onSignal: (deviceId, envelope) => {
+    if (!deviceLink.receiveDesktopRtcSignal(deviceId, envelope).ok) return;
+    for (const w of [mainWin, petWin]) {
+      if (w && !w.isDestroyed()) w.webContents.send('ww-rtc-signal', { deviceId, ...envelope });
+    }
+  },
+  onState: (deviceId, state) => {
+    for (const w of [mainWin, petWin]) {
+      if (w && !w.isDestroyed()) w.webContents.send('ww-rtc-host-state', { deviceId, ...state });
+    }
+    if (state.type === 'ready') deviceLink.pc.setRtcState(deviceId, 'ready');
+    if (state.type === 'connection') {
+      if (state.state === 'connected') deviceLink.pc.setRtcState(deviceId, 'connected');
+      if (state.state === 'failed' || state.state === 'closed') deviceLink.pc.setRtcState(deviceId, 'failed');
+    }
+    if (state.type === 'closed') deviceLink.pc.setRtcState(deviceId, 'closed');
+    if (state.type === 'error') {
+      deviceLink.pc.setRtcState(deviceId, 'failed');
+      deviceLink.sendEvent(deviceId, 'rtc-signal', {
+        type: 'rtc-signal', sessionId: state.sessionId, direction: 'pc-screen',
+        signal: { type: 'error', message: '电脑屏幕采集或 RTC 连接失败' },
+      });
+    }
+  },
+});
+deviceLink.rtc.on('signal', event => {
+  if (event.direction === 'phone-screen' && event.origin !== 'desktop') {
+    for (const w of [mainWin, petWin]) {
+      if (w && !w.isDestroyed()) {
+        try { w.webContents.send('ww-rtc-signal', event); } catch {}
+      }
+    }
+  }
+  if (event.direction === 'pc-screen' && event.origin === 'phone') {
+    if (event.signal?.type === 'offer') deviceLink.pc.setRtcState(event.deviceId, 'connecting');
+    const pcSession = deviceLink.pc.get(event.deviceId);
+    rtcPcHost.handleSignal(event.deviceId, {
+      ...event,
+      options: pcSession ? { fps: pcSession.fps, maxWidth: pcSession.maxWidth } : {},
+    });
+  }
+});
+deviceLink.rtc.on('close', event => {
+  if (event.direction === 'pc-screen') rtcPcHost.stop(event.deviceId, event.reason);
+  for (const w of [mainWin, petWin]) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send('ww-rtc-close', event); } catch {}
+    }
+  }
+});
+
+const pickedLinkPaths = new Set();
+deviceLink.allowFilePath = p => {
+  const resolved = path.resolve(String(p || ''));
+  return !!resolved && (resolved.startsWith(path.resolve(deviceLink.files.root) + path.sep) || pickedLinkPaths.has(resolved));
+};
+deviceLink.mediaController = async (action, args) => {
+  if (!PS_MEDIA_WATCH) return { ok: false, error: 'media-unavailable' };
+  const pos = Math.max(0, Math.min(24 * 3600 * 1000, Math.round(Number(args.position) || 0)));
+  const script = `param($a,$p)\n& ${JSON.stringify(path.join(__dirname, 'media-watch.ps1'))} -Action $a -PositionMs $p`;
+  const r = await runPs(script, 10000);
+  const state = r.ok ? parseMediaStdout(r.stdout) : null;
+  return { ok: !!(state && state.active), state: state && state.active ? state.media : null, error: state && !state.active ? 'no-active-session' : '' };
+};
+deviceLink.on('relay', event => {
+  for (const w of [mainWin, petWin]) if (w && !w.isDestroyed()) w.webContents.send('ww-link-relay', event);
+});
+deviceLink.on('file-uploaded', file => {
+  for (const w of [mainWin, petWin]) if (w && !w.isDestroyed()) w.webContents.send('ww-link-file-uploaded', file);
+});
+deviceLink.on('file-offer', offer => {
+  if (Notification.isSupported()) {
+    const n = new Notification({ title: '手机发来文件', body: `${offer.name} · 请在晚晚的设备互联页确认接收` });
+    n.on('click', () => showMain());
+    n.show();
+  }
+  for (const w of [mainWin, petWin]) if (w && !w.isDestroyed()) w.webContents.send('ww-link-file-offer', offer);
+});
+deviceLink.on('update', snapshot => {
+  for (const w of [mainWin, petWin]) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send('ww-link-update', snapshot); } catch {}
+    }
+  }
+});
+deviceLink.on('mirror-update', session => {
+  for (const w of [mainWin, petWin]) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send('ww-link-mirror', session); } catch {}
+    }
+  }
+});
+deviceLink.on('pc-update', session => {
+  for (const w of [mainWin, petWin]) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send('ww-link-pc-screen', session); } catch {}
+    }
+  }
+});
+
+ipcMain.handle('ww-link-media', async (event, op, args = {}) => {
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  if (!allowed) return { ok: false, error: 'denied' };
+  try {
+    if (op === 'pick-files') {
+      const result = await dialog.showOpenDialog(mainWin && !mainWin.isDestroyed() ? mainWin : undefined, {
+        title: '选择要接续或发送的内容',
+        properties: ['openFile', 'multiSelections'],
+        filters: [
+          { name: '媒体、PDF 与 PPT', extensions: ['mp4', 'webm', 'mov', 'mkv', 'mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'ppt', 'pptx', 'txt', 'md'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      if (result.canceled) return { ok: true, files: [] };
+      for (const p of result.filePaths) pickedLinkPaths.add(path.resolve(p));
+      return {
+        ok: true,
+        files: result.filePaths.slice(0, 8).map(p => ({ path: p, name: path.basename(p), size: fs.statSync(p).size })),
+      };
+    }
+    if (op === 'convert-ppt') {
+      const input = path.resolve(String(args.input || ''));
+      if (!/\.(pptx?|ppsx?)$/i.test(input) || !fs.existsSync(input)) return { ok: false, error: 'bad-ppt' };
+      const out = path.join(deviceLink.files.converted, `slides-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.pdf`);
+      pickedLinkPaths.add(input);
+      const scriptFile = path.join(__dirname, 'powerpoint-export.ps1').replace(/'/g, "''");
+      const ps = `& '${scriptFile}' -InputPath '${input.replace(/'/g, "''")}' -OutputPath '${out.replace(/'/g, "''")}'`;
+      const r = await runPs(ps, 120000);
+      if (!fs.existsSync(out) || fs.statSync(out).size < 1000) {
+        return { ok: false, error: 'convert-failed', detail: clip(r.stdout || r.stderr, 500) };
+      }
+      return { ok: true, path: out, name: path.basename(input).replace(/\.(pptx?|ppsx?)$/i, '') + '.pdf', size: fs.statSync(out).size };
+    }
+    if (op === 'prepare-view') {
+      if (!deviceLink.server) {
+        const started = await deviceLink.start();
+        if (!started.ok) return { ok: false, error: 'link-start-failed' };
+      }
+      const input = path.resolve(String(args.path || (args.fileId ? deviceLink.files.openPath(String(args.fileId)) : '') || ''));
+      const allowed = input.startsWith(path.resolve(deviceLink.files.root) + path.sep)
+        || (pickedLinkPaths.has(input) && /\.(pdf|mp4|webm|mov|mkv|mp3|m4a|aac|wav|ogg|flac|jpg|jpeg|png|webp|gif)$/i.test(input));
+      if (!allowed || !fs.existsSync(input)) return { ok: false, error: 'file-not-allowed' };
+      const file = deviceLink.files.createDownload('local-viewer', input, args);
+      return { ok: true, file: { ...file, url: `http://127.0.0.1:${deviceLink.state.port}${file.url}` } };
+    }
+    if (op === 'open-local') {
+      const p = path.resolve(String(args.path || ''));
+      const roots = [deviceLink.files.root, app.getPath('downloads'), app.getPath('desktop')];
+      if (!roots.some(root => p.startsWith(path.resolve(root) + path.sep)) && !pickedLinkPaths.has(p)) {
+        return { ok: false, error: 'path-not-allowed' };
+      }
+      const err = await shell.openPath(p);
+      return err ? { ok: false, error: err } : { ok: true };
+    }
+    if (op === 'reveal-file') {
+      const p = path.resolve(String(args.path || ''));
+      if (p.startsWith(path.resolve(deviceLink.files.root) + path.sep)) shell.showItemInFolder(p);
+      return { ok: true };
+    }
+    return { ok: false, error: 'unknown-op' };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+});
+
+ipcMain.handle('ww-link', async (event, op, args = {}) => {
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  if (!allowed) return { ok: false, error: 'denied' };
+  try {
+    switch (String(op || 'status')) {
+      case 'status': return deviceLink.status();
+      case 'start': return await deviceLink.setEnabled(true);
+      case 'stop': return await deviceLink.setEnabled(false);
+      case 'pair-code': return await deviceLink.newPairCode();
+      case 'send': return await deviceLink.sendTask(String(args.deviceId || ''), String(args.action || ''), args.args || {});
+      case 'control': return await deviceLink.sendControl(String(args.deviceId || ''), String(args.action || ''), args.args || {});
+      case 'pc-control': return await deviceLink.pc.perform(String(args.deviceId || ''), String(args.action || ''), args.args || {});
+      case 'rtc-signal': return deviceLink.receiveDesktopRtcSignal(String(args.deviceId || ''), args.msg || {});
+      case 'rtc-stats': {
+        const deviceId = String(args.deviceId || '');
+        for (const w of [mainWin, petWin]) {
+          if (w && !w.isDestroyed()) w.webContents.send('ww-rtc-host-state', { deviceId, type: 'stats', ...(args.stats || {}) });
+        }
+        return { ok: true };
+      }
+      case 'pc-stop': return { ok: deviceLink.pc.stop(String(args.deviceId || ''), 'desktop-stop-requested') };
+      case 'remove': return deviceLink.removeDevice(String(args.deviceId || ''));
+      case 'clear-history': return deviceLink.clearHistory();
+      case 'media-command': return await deviceLink.mediaController?.(String(args.action || 'status'), args.args || {});
+      case 'accept-file': return await deviceLink.acceptIncomingFile(String(args.offerId || ''), args.accepted !== false);
+      case 'offer-file': return await deviceLink.offerFile(String(args.deviceId || ''), args.file || {});
+      case 'send-relay': return deviceLink.sendEvent(String(args.deviceId || ''), 'relay', { kind: String(args.kind || ''), payload: args.payload || {} });
+      default: return { ok: false, error: 'unknown-op' };
+    }
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
 });
 
 ipcMain.handle('ww-telegram', async (event, op, args = {}) => {
@@ -380,6 +747,14 @@ ipcMain.on('ww-pet-mode', (e, on) => { if (on) setDesktopMode(true); else showMa
 ipcMain.on('ww-set-desktop-mode', (e, on) => setDesktopMode(on));
 ipcMain.on('ww-show-main', () => showMain());
 ipcMain.handle('ww-get-desktop-mode', () => desktopMode);
+ipcMain.handle('ww-login-item', (event, op) => {
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  if (!allowed) return { ok: false, error: 'denied' };
+  if (op === 'get') return loginItemState();
+  if (op === 'set') return setLoginItem(true);
+  if (op === 'clear') return setLoginItem(false);
+  return { ok: false, error: 'unknown-op' };
+});
 ipcMain.on('ww-win', (e, op) => {
   const w = BrowserWindow.fromWebContents(e.sender);
   if (!w) return;
@@ -413,7 +788,8 @@ function runCmd(command, timeout = 20000) {
 
 function runPs(script, timeout = 20000) {
   const psFile = path.join(os.tmpdir(), `wanwan-ps-${Date.now()}-${Math.random().toString(36).slice(2)}.ps1`);
-  fs.writeFileSync(psFile, script, 'utf8');
+  // PowerShell 5.1 对无 BOM 的 UTF-8 脚本会按系统 ANSI 读取，中文路径可能乱码。
+  fs.writeFileSync(psFile, '﻿' + script, 'utf8');
   return runCmd(`powershell -NoProfile -ExecutionPolicy Bypass -File "${psFile}"`, timeout).then(r => {
     try { fs.unlinkSync(psFile); } catch {}
     return r;
@@ -754,6 +1130,123 @@ ipcMain.handle('ww-sys', async (e, op, args = {}) => {
   }
 });
 
+// ---------- 代码工作区：所有文件操作都经 CodeProjectStore 的授权根校验 ----------
+ipcMain.handle('ww-code', async (event, op, args = {}) => {
+  try {
+    assertMainCodeSender(event);
+    const store = initCodeStore();
+    args = args && typeof args === 'object' ? args : {};
+    switch (op) {
+      case 'state':
+        return codeResult(() => ({ ...store.listProjects(), ides: detectIdes(), ideChoice: codeIdeChoice, batches: store.listBatches().slice(0, 10) }));
+      case 'pick-directory': {
+        const parent = mainWin && !mainWin.isDestroyed() ? mainWin : BrowserWindow.fromWebContents(event.sender);
+        const result = await dialog.showOpenDialog(parent || undefined, {
+          title: '选择晚晚可以访问的代码项目',
+          buttonLabel: '授权这个项目',
+          properties: ['openDirectory'],
+          defaultPath: args.defaultPath || path.join(__dirname, '..'),
+        });
+        if (result.canceled || !result.filePaths[0]) return { ok: true, canceled: true, ...store.listProjects() };
+        return codeResult(() => ({ project: store.addProject(result.filePaths[0]), ...store.listProjects() }));
+      }
+      case 'add-project':
+        return codeResult(() => ({ project: store.addProject(String(args.path || '')), ...store.listProjects() }));
+      case 'remove-project':
+        return codeResult(() => store.removeProject(String(args.projectId || '')));
+      case 'set-active':
+        return codeResult(() => store.setActive(String(args.projectId || '')));
+      case 'tree':
+        return codeResult(() => store.listDir(args.projectId, args.path));
+      case 'read':
+        return codeResult(() => store.readFile(args.projectId, args.path));
+      case 'write':
+        return codeResult(() => store.writeFile(args.projectId, args.path, String(args.content == null ? '' : args.content), args.expectedHash));
+      case 'search':
+        return codeResult(() => store.search(args.projectId, String(args.query || ''), { regex: !!args.regex, maxResults: args.maxResults }));
+      case 'propose':
+        return codeResult(() => ({ proposal: store.createProposal(args.projectId, Array.isArray(args.changes) ? args.changes : [], String(args.summary || '')) }));
+      case 'proposal':
+        return codeResult(() => ({ proposal: store.getProposal(String(args.id || '')) }));
+      case 'proposals':
+        return codeResult(() => ({ proposals: store.listProposals().slice(0, 30) }));
+      case 'reject-proposal':
+        return codeResult(() => ({ proposal: store.rejectProposal(String(args.id || '')) }));
+      case 'apply-proposal': {
+        const result = codeResult(() => store.applyProposal(String(args.id || '')));
+        if (result.ok) {
+          broadcastCodeState({ type: 'proposal-applied', id: args.id, result, at: Date.now() });
+          result.batches = store.listBatches().slice(0, 10);
+        }
+        return result;
+      }
+      case 'undo': {
+        const result = codeResult(() => store.undoBatch(String(args.batchId || '')));
+        if (result.ok) broadcastCodeState({ type: 'undo', batchId: args.batchId, at: Date.now() });
+        return result;
+      }
+      case 'batches':
+        return codeResult(() => ({ batches: store.listBatches().slice(0, 20) }));
+      case 'run-command': {
+        let project;
+        try {
+          project = store._requireProject(args.projectId);
+          // 命令会启动 shell，确认前再解析一次真实根目录，避免授权后目录被替换成链接。
+          const root = store._projectRoot(project);
+          project = { ...project, path: root };
+        } catch (err) { return { ok: false, code: err.code || 'project-not-found', error: err.message }; }
+        return await runConfirmedCodeCommand(project, args);
+      }
+      case 'open-ide': {
+        const project = store._requireProject(args.projectId);
+        if (args.ide && args.ide !== 'auto') codeIdeChoice = String(args.ide);
+        saveCodePrefs();
+        const ide = findIde(args.ide || codeIdeChoice);
+        if (!ide) return { ok: false, code: 'ide-not-found', error: '没有找到已安装的 IDE' };
+        let filePath = '';
+        let safeRel = '';
+        if (args.filePath) {
+          const file = store.readFile(project.id, args.filePath);
+          safeRel = file.path;
+          filePath = path.join(project.path, ...file.path.split('/'));
+        }
+        if (ide.id === 'system') {
+          // 文件不交给 Windows 默认关联执行：.bat/.cmd/.exe 等可能被直接运行。
+          // 对文件只在资源管理器中选中；项目目录本身仍可安全打开。
+          if (filePath) shell.showItemInFolder(filePath);
+          else {
+            const error = await shell.openPath(project.path);
+            if (error) return { ok: false, code: 'open-failed', error };
+          }
+          return { ok: true, requested: true, ide: ide.name, path: safeRel, revealed: !!filePath };
+        }
+        return await launchIde(ide, project.path, filePath, args.line);
+      }
+      case 'open-folder': {
+        const project = store._requireProject(args.projectId);
+        let target = project.path;
+        if (args.filePath) {
+          const file = store.readFile(project.id, args.filePath);
+          target = path.dirname(path.join(project.path, ...file.path.split('/')));
+        }
+        const error = await shell.openPath(target);
+        return error ? { ok: false, code: 'open-failed', error } : { ok: true };
+      }
+      case 'ide-choice':
+        codeIdeChoice = String(args.ide || 'auto');
+        saveCodePrefs();
+        return { ok: true, ideChoice: codeIdeChoice };
+      default:
+        return { ok: false, code: 'unknown-op', error: `未知代码工作区操作：${op}` };
+    }
+  } catch (err) {
+    if (err instanceof CodeError || (err && err.code)) {
+      return { ok: false, code: err.code, error: err.message, ...(err.details || {}) };
+    }
+    return { ok: false, code: 'code-ipc-failed', error: String(err && err.message || err) };
+  }
+});
+
 function buildTrayMenu() {
   return Menu.buildFromTemplate([
     { label: '打开晚晚', click: () => showMain() },
@@ -765,15 +1258,38 @@ function buildTrayMenu() {
   ]);
 }
 
+// 同一份 userData 只允许一个主实例，避免多个便携版同时漂移端口、覆盖设备配对配置。
+const singleInstanceLock = app.requestSingleInstanceLock();
+if (!singleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', (event, argv) => {
+    // 已经在运行时，登录项再次触发不应把用户的窗口抢到前台。
+    if (Array.isArray(argv) && argv.includes('--ww-autostart')) return;
+    if (mainWin && !mainWin.isDestroyed()) {
+      if (mainWin.isMinimized()) mainWin.restore();
+      mainWin.show();
+      mainWin.focus();
+    } else {
+      showMain();
+    }
+  });
+}
+
 app.whenReady().then(() => {
+  if (!singleInstanceLock) return;
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
     callback(permission === 'media' || permission === 'mediaKeySystem' || permission === 'notifications');
   });
   telegram.init();
+  if (deviceLink.state.enabled) deviceLink.start().catch(() => {});
   loadState();
   loadReminders();
   if (process.env.WW_PET === '1') desktopMode = true;
-  if (desktopMode) showPet(); else showMain();
+  if (startedByLoginItem) {
+    // 开机不抢焦点：桌面模式用户保留桌宠，其余只驻留托盘，提醒和后台连接照常运行。
+    if (desktopMode) showPet();
+  } else if (desktopMode) showPet(); else showMain();
   tray = new Tray(ICON);
   tray.setToolTip('晚晚 · 住在桌面上的女朋友');
   tray.setContextMenu(buildTrayMenu());
@@ -783,4 +1299,9 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', e => { /* tray keeps her alive */ });
-app.on('before-quit', () => { quitting = true; });
+app.on('before-quit', () => {
+  quitting = true;
+  try { pcInput.stop(); } catch {}
+  try { pcNativeCapture.stop(); } catch {}
+  try { rtcPcHost.closeAll(); } catch {}
+});

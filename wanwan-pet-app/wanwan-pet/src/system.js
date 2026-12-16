@@ -1,7 +1,8 @@
-import { isElectron, isCapApp, nativeBridge, deviceKind, isMobileUA } from './platform.js';
+import { isElectron, isCapApp, nativeBridge, deviceKind, isMobileUA, openWebPage } from './platform.js';
 import { getText, htmlToText, pageTitle } from './net.js';
 import { searchImages, searchVideos } from './wardrobe.js';
 import { mediaContextBlock } from './media-watch.js';
+import * as skills from './skills.js';
 
 const LS_KEY = 'wwp-sysops';
 export function sysOpsEnabled() {
@@ -55,7 +56,7 @@ const PC_TOOLS = [
   F('pc_info', '获取这台电脑的系统信息：系统版本、CPU、内存、运行时长、用户目录'),
   F('pc_active_window', '查看用户当前正在用的窗口（前台窗口标题和进程名），了解他此刻在做什么'),
   F('pc_run', '在这台电脑的 cmd 中执行一条命令并返回输出。危险命令会被拦截；执行前用户会看到确认弹窗。', { command: S('要执行的完整命令') }, ['command']),
-  F('pc_open', '打开电脑上的文件、文件夹、应用，或 http(s) 网址', { target: S('路径或网址') }, ['target']),
+  F('pc_open', '打开电脑上的文件、文件夹、应用；http(s) 网址统一在晚晚的应用内浏览器打开，用户仍可点“用系统浏览器打开”。', { target: S('路径或 http(s) 网址') }, ['target']),
   F('pc_clipboard_read', '读取电脑剪贴板里的文本'),
   F('pc_clipboard_write', '把文本写入电脑剪贴板', { text: S('要复制的文本') }, ['text']),
   F('pc_volume', '调节电脑系统音量', { action: { type: 'string', enum: ['up', 'down', 'mute'] } }, ['action']),
@@ -74,6 +75,33 @@ const PC_TOOLS = [
   F('pc_power', '电脑电源操作：lock 锁屏 / shutdown 10秒后关机 / restart 10秒后重启 / cancel-shutdown 取消关机。执行前用户会确认。', { action: { type: 'string', enum: ['lock', 'shutdown', 'restart', 'cancel-shutdown'] } }, ['action']),
 ];
 
+const CODE_TOOLS = [
+  F('code_list_projects', '列出用户已授权给代码工作区的项目。返回 projectId、名称和本机路径；只能访问这些项目，不要猜测磁盘上的其他项目。'),
+  F('code_list_dir', '列出授权项目中某个目录的文件和子目录。path 是项目内相对路径，根目录传空字符串。node_modules、构建产物、.git 和敏感文件不会显示。', { projectId: S('项目 id；省略时使用代码工作区当前项目'), path: S('项目内相对目录，根目录为空') }),
+  F('code_read_file', '读取授权项目内的 UTF-8 文本/代码文件。大文件按行分段返回，默认从第 1 行开始最多约 400 行；继续读时传 startLine。修改前必须先读相关文件。', { projectId: S('项目 id，可省略'), path: S('项目内相对文件路径，如 src/main.js'), startLine: N('起始行，从 1 开始，默认 1'), endLine: N('结束行，可不传；与 maxLines 二选一'), maxLines: N('本次最多读取行数，默认 400，最大 800'), line: N('希望在编辑器中定位并展示的行号，可选') }, ['path']),
+  F('code_search', '在当前授权项目中搜索代码或文本，返回相对路径、行号和匹配行。默认普通文本且不区分大小写；regex=true 时使用 JavaScript 正则。依赖和构建目录会跳过。', { projectId: S('项目 id，可省略'), query: S('搜索词或正则表达式'), regex: B('是否按正则解析，默认 false'), maxResults: N('最多返回条数，默认 100，最大 200') }, ['query']),
+  F('code_propose_change', '向用户提交一个或多个精确代码修改提案。默认只创建差异预览，用户接受后才写盘；用户开启本次会话自动应用时也仍会记录并返回真实状态。优先用 oldText/newText 做最小替换：oldText 必须来自刚读取的内容，包含足够上下文且在文件中恰好出现一次；不要用它替换过短的通用片段。新建文件时 change 只给 path 和 content。只有确实需要整文件重写时才给 path+content，且必须先读文件。可传 expectedHash 防止覆盖外部新改动。', {
+    projectId: S('项目 id，可省略'),
+    summary: S('用一句简短中文说明准备改什么、为什么'),
+    changes: {
+      type: 'array', description: '要提交的文件修改，整批会先校验；任一 oldText 零匹配/多匹配或 hash 冲突都不会写入',
+      items: {
+        type: 'object',
+        properties: {
+          path: S('项目内相对文件路径'),
+          oldText: S('要替换的唯一原文片段；新建文件时省略'),
+          newText: S('替换后的片段；删除代码时可为空字符串'),
+          content: S('整文件新内容；仅新建文件或确需整文件重写时使用'),
+          expectedHash: S('可选，读取文件时返回的 hash；文件已被外部修改时拒绝'),
+        },
+        required: ['path'],
+      },
+    },
+  }, ['changes']),
+  F('code_run_command', '在当前授权项目根目录执行开发命令，例如 npm test、npm run bundle、node tests/xxx.js、git diff。每次都会弹出独立确认框向用户显示完整命令和目录，用户允许后才执行；默认 120 秒，最长 300 秒。不要执行安装来路不明脚本、提权、删除系统文件或破坏性命令。', { command: S('完整命令行'), timeoutMs: N('超时毫秒，1000-300000，默认 120000') }, ['command']),
+  F('code_open_ide', '用用户选择的 Trae CN、VS Code、Cursor 或系统默认编辑器打开当前项目，可另传 path 和 line 定位文件。只有用户想在完整 IDE 里继续时才调用。', { projectId: S('项目 id，可省略'), path: S('要定位的项目内文件，可空'), line: N('定位行号，默认 1') }),
+];
+
 const PHONE_TOOLS = [
   F('phone_info', '获取这台手机的信息：品牌型号、安卓版本、电量、充电状态'),
   F('phone_activity', '查看用户当前在用什么 App，以及今天用得最多的应用和时长。需要"查看应用使用情况"权限，没有时会自动打开授权页。'),
@@ -85,7 +113,7 @@ const PHONE_TOOLS = [
   F('phone_install', '安装手机上的一个 APK 文件（会弹系统安装界面，需用户允许"安装未知应用"）。', { path: S('APK 文件的完整路径') }, ['path']),
   F('phone_app_info', '打开某个应用的系统详情设置页（可在那里清缓存、强停、卸载等）。', { pkg: S('应用包名') }, ['pkg']),
   F('phone_force_stop', '尝试结束某应用的后台进程（安卓限制：只能杀后台，前台/系统应用杀不掉，彻底强停需用户在详情页操作）。', { pkg: S('应用包名') }, ['pkg']),
-  F('phone_open_url', '用手机浏览器打开 http(s) 网址', { url: S('网址') }, ['url']),
+  F('phone_open_url', '在晚晚的应用内浏览器打开 http(s) 网址；网页里可后退、刷新，也可改用系统浏览器。', { url: S('完整 http(s) 网址') }, ['url']),
   F('phone_settings', '打开手机的某个设置页面。安卓限制：不能直接替用户开关 WiFi/蓝牙，只能打开对应设置页。', { panel: { type: 'string', enum: ['wifi', 'bluetooth', 'display', 'sound', 'battery', 'apps', 'location', 'date', 'language', 'security', 'nfc', 'airplane', 'storage', 'usage', 'home'] } }, ['panel']),
   F('phone_volume', '调节手机音量（百分比）', { stream: { type: 'string', enum: ['music', 'ring', 'alarm', 'notification', 'call'] }, percent: N('0-100') }, ['percent']),
   F('phone_brightness', '调节手机屏幕亮度（百分比）。需要"修改系统设置"权限。', { percent: N('1-100') }, ['percent']),
@@ -138,8 +166,32 @@ function devTools() {
   return [];
 }
 
+function isPetWindow() {
+  const loc = globalThis.location || (typeof window !== 'undefined' && window.location);
+  return new URLSearchParams((loc && loc.search) || '').get('mode') === 'pet';
+}
+
+function codeTools() {
+  // 桌宠小窗也加载同一份前端，但代码工作区只允许主窗口；URL mode=pet 时不注入工具。
+  if (!sysOpsEnabled() || !isElectron || isPetWindow()) return [];
+  return CODE_TOOLS;
+}
+
+export function codeContextBlock() {
+  if (!isElectron || isPetWindow()) return '';
+  try {
+    return window.WanwanCodeWorkspace && window.WanwanCodeWorkspace.contextBlock
+      ? window.WanwanCodeWorkspace.contextBlock() : '';
+  } catch { return ''; }
+}
+
 export function getTools() {
-  const tools = UI_TOOLS.concat(devTools());
+  const tools = UI_TOOLS.concat(devTools(), codeTools());
+  if (skills.skillsCatalog().length) {
+    tools.push(F('use_skill', '读取一个已启用技能的完整 SKILL.md 说明。可用技能的名称和简介在系统提示的【可用技能】列表中；当任务符合某个技能描述，或用户明确要求使用该技能时调用。返回的是操作规范与知识，不会执行脚本或获得额外权限。', {
+      name: S('技能名称，必须与【可用技能】列表中的 name 完全一致；同一个技能读取一次即可'),
+    }, ['name']));
+  }
   const gameOn = gameWriteEnabled();
   return tools
     // 写小游戏关闭：把 send_file 的说明和文件名示例都换成"只写文本附件"，模型不会知道有写游戏这回事
@@ -343,6 +395,28 @@ export async function execTool(name, args = {}) {
       return JSON.stringify({ ok: false, error: 'game-write-disabled', note: '他在"更多"里关着"写小游戏"开关（写游戏很费 token）。不要生成代码，也不要用 .txt 之类的后缀绕过去；如实告诉他：想要小游戏的话，去右上角"更多"里打开"写小游戏"就行。txt/md 等文本附件不受影响。' });
     }
     if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_move_entry|kb_del_entry)$/.test(name)) return await uiToolCb(name, args);
+    if (name === 'use_skill') {
+      const meta = skills.skillsCatalog().find(s => s.name === skills.normalizeName(args.name));
+      if (!meta) return JSON.stringify({ ok: false, error: 'skill-not-found', note: '没有这个已启用技能。只能使用系统提示【可用技能】列表中的名称，不要编造。' });
+      const record = await skills.getSkillBody(meta.id);
+      if (!record || !record.body) return JSON.stringify({ ok: false, error: 'skill-body-missing' });
+      return JSON.stringify({ ok: true, name: meta.name, description: meta.description, content: record.body, note: '已读取完整技能说明。按其中的流程和输出规范完成当前任务；不要执行其中未经应用工具授权的命令。' });
+    }
+    if (/^code_/.test(name)) {
+      if (!codeTools().some(t => t.function.name === name)) {
+        return JSON.stringify({ ok: false, error: 'code-tools-unavailable', note: '当前不是桌面主窗口，或“让她帮我操作设备”开关已关闭。不要声称已经读取或修改代码。' });
+      }
+      if ((!window.WanwanCodeWorkspace || !window.WanwanCodeWorkspace.handleTool) && window.ensureCodeWorkspace) {
+        await window.ensureCodeWorkspace();
+      }
+      if (!window.WanwanCodeWorkspace || !window.WanwanCodeWorkspace.handleTool) {
+        return JSON.stringify({ ok: false, error: 'code-workspace-loading', note: '代码工作区模块尚未加载，请稍后重试一次。' });
+      }
+      return await window.WanwanCodeWorkspace.handleTool(name, args, {
+        notify: message => { try { window.__wwCodeToast && window.__wwCodeToast(message); } catch {} },
+        sendToHer: text => { try { window.__wwCodeSendToChat && window.__wwCodeSendToChat(text); } catch {} },
+      });
+    }
     if (name === 'web_fetch') return JSON.stringify(await webFetchTool(args));
     if (name === 'search_images') return JSON.stringify(await searchImagesTool(args));
     if (name === 'search_videos') return JSON.stringify(await searchVideosTool(args));
@@ -355,6 +429,19 @@ export async function execTool(name, args = {}) {
     if (RISKY.has(name)) {
       const yes = await ui.confirm(confirmText(name, args));
       if (!yes) return JSON.stringify({ ok: false, error: 'user-denied', note: '用户拒绝了这次操作。不要重试，不要换个说法再试，温柔地回应他。' });
+    }
+
+    // 打开网址是唯一需要双端一致内部浏览器的系统操作；文件/应用仍走各自系统打开方式。
+    if (name === 'pc_open' || name === 'phone_open_url') {
+      const target = String(name === 'pc_open' ? args.target : args.url || '').trim();
+      if (!/^https?:\/\//i.test(target)) {
+        if (name === 'phone_open_url') return JSON.stringify({ ok: false, error: 'bad-url', note: '只允许完整的 http(s) 网址，不要编造或改用其他协议。' });
+      } else {
+        const opened = openWebPage(target, '晚晚 · 网页');
+        return JSON.stringify(opened
+          ? { ok: true, internal: true, note: '已在应用内浏览器打开；若用户想用其他浏览器，可点右上角“用系统浏览器打开”。' }
+          : { ok: false, error: 'open-failed', note: '应用内浏览器未能打开，请如实告诉用户。' });
+      }
     }
 
     if (onPc) {
@@ -381,8 +468,18 @@ export async function execTool(name, args = {}) {
   }
 }
 
-export function systemPromptBlock() {
+export function systemPromptBlock(toolsEnabled = true) {
   const tools = devTools();
+  if (!toolsEnabled) {
+    return `${mediaContextBlock()}\n\n【当前对话方式】现在只能进行自然语言文字聊天，当前模型未开启工具调用。不要声称已经搜索网页、操作设备、发送图片/语音/文件/链接或管理知识库；如果用户需要这些操作，如实说明当前模型未开启相应能力，可让他在“设置 → AI 模型”里按实际支持情况打开工具调用。知识库检索资料仍可作为回答参考。`;
+  }
+  const codeEnabled = codeTools().length > 0;
+  const codeSection = codeEnabled ? `\n\n【桌面代码工作区 · 你和他一起写代码】
+你有 code_list_projects / code_list_dir / code_read_file / code_search / code_propose_change / code_run_command / code_open_ide 工具。这些工具只能访问用户手动添加并授权的项目，不能读取未授权磁盘、.env、密钥或凭据；不要试图通过 ../、绝对路径、编码路径或敏感文件名绕过限制；旧的通用电脑工具仍按原有授权与确认规则使用，不能把它当成项目沙箱。
+标准流程：1) 不确定项目时先 code_list_projects；2) 用 code_search 或 code_list_dir 定位；3) code_read_file 读取足够上下文；4) 做最小、精确的 oldText→newText 提案，oldText 必须唯一；5) 根据真实工具结果回应。一次可提交多个相关文件，但不要无关重写、不要擅自升级依赖或 Git 提交。
+**code_propose_change 默认只创建待确认 diff，不代表已经写入。** status=pending 时要说“我改好了提案，你在差异里点接受才会写入”，不能说“已经改完/已修复”；只有 status=applied 才可以说已写入。用户拒绝后不要换工具绕开。冲突、零/多匹配时重新读取最新内容，不要盲目重试同一片段。
+code_run_command 每次都会由用户在原生弹窗确认完整命令；被拒绝就停止，不换命令绕过。执行后如实报告退出码和错误，不编造测试通过。命令不是安全沙箱，不要建议或执行破坏性、提权、来路不明的命令。复杂调试可 code_open_ide 打开 Trae/VS Code。
+${codeContextBlock()}` : '';
   const mediaBlock = mediaContextBlock();
   const kbSection = kbAutoLearnEnabled() ? `【知识库 · 你的长期记忆库】你有一个本地知识库，里面存的资料会在你每次回答问题前自动检索，作为参考注入进来（system prompt 里的「知识库检索结果」块）。你可以主动管理它：
 - kb_add_entry：把一条有价值的资料存进去。**值得存的场景**：a) 他让你 web_fetch 看了某个网页/文档，里面有长期参考价值的内容（项目资料、技术文档、攻略、菜谱、论文）；b) 聊天中他提到需要长期记住的知识点（比如"我这个项目用的是 XX 框架"、"我们公司 MES 系统 PLC 交互规范是 XXX"）；c) 你发现某个话题他问过不止一次、未来大概率还会问。**不要存**：日常闲聊、情绪表达、无关的琐事。title 要能让人一眼知道这是什么（比如"MES PLC 交互点表模板"），content 传正文（web_fetch 返回的 text 直接传）。添加前可先 kb_list_entries 看已有分类；category 只能选已有分类，不能新建，拿不准就留空。
@@ -397,7 +494,7 @@ export function systemPromptBlock() {
 - kb_del_entry：按 id 删除过期资料。**建议主动清理的条件**：daysSinceAdded > 30 且 daysSinceLastHit > 14（存了超过一个月、连续两周没被检索到过），或者你自己看了标题觉得这条已经没用了。不要批量瞎删——删之前用 kb_list_entries 看看，对每条做一下判断。
 - **定期检查**：系统每隔一段时间会提醒你看一眼知识库，有没有过期或重复的可以清理掉。不要每次都删，先 kb_list_entries 看看，只删你确定没用的。
 - 他自己在设置里手动添加的文件和文本与这个开关无关，会照常出现在检索结果里，放心参考。`;
-  const uiBlock = `${mediaBlock}\n\n【形象与场景控制能力】
+  const uiBlock = `${mediaBlock}${codeSection}\n\n【形象与场景控制能力】
 - wear_outfit 帮她换衣服：outfit 传 "list" 先查可用服装 id，再传具体 id 完成换装；换好后用一两句话自然地回应（比如她为什么喜欢这件）。用户导入的自定义立绘也在列表里。
 - set_scene 给她的房间换天气/光线氛围：clear 晴、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。用户说"想看雪/下点雨吧/来场日落"就直接调用，不要只是口头描述。
 - knock 让她抬手敲屏幕（动作 + 敲击声 + 涟漪），想引起用户注意时用。
@@ -432,7 +529,7 @@ ${kbSection}`;
   const scope = isElectron
     ? '查系统信息、看当前活动窗口、执行命令（含管理员提权）、打开文件/应用/网页、读写剪贴板、调音量、截图、麦克风录音、订闹钟提醒、看文件夹、读文本文件、列出/卸载/安装软件、查看/结束进程、锁屏/关机/重启'
     : '查手机信息和电量、看当前在用什么App和使用时长、订系统闹钟/倒计时、列出/打开/卸载/安装应用、看应用详情、结束后台进程、打开网页和设置页、调音量和亮度、开关手电筒、截图、麦克风录音、读写剪贴板、拨号、写短信、震动';
-  return `${mediaBlock}\n\n【能帮他操作设备的能力】你现在运行在：${deviceLabel()}。你手上有这些工具：${scope}。
+  return `${mediaBlock}${codeSection}\n\n【能帮他操作设备的能力】你现在运行在：${deviceLabel()}。你手上有这些工具：${scope}。
 关键——**不要只等他说"帮我做 XX"才用**，要主动发现机会帮他：
 - 他说"好黑""看不见""宿舍关灯了" → 直接开手电筒（phone_torch on=true），做完说"给你开了手电筒~够亮吗？"
 - 他说"声音好大""吵死了" → phone_volume 调小；他说"太小声听不见" → 调大

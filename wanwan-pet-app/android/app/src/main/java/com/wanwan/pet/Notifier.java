@@ -21,6 +21,7 @@ public final class Notifier {
     public static final String CHANNEL_CALL = "wanwan-call";
     public static final String CHANNEL_VOICE = "wanwan-voice";  // 后台语音陪伴常驻通知
     public static final String CHANNEL_TELEGRAM = "wanwan-telegram"; // Telegram 同步常驻/回复
+    public static final String CHANNEL_LINK = "wanwan-link"; // 设备互联常驻与任务通知
 
     private Notifier() {}
 
@@ -52,6 +53,114 @@ public final class Notifier {
         telegram.setDescription("保持晚晚的 Telegram 私聊消息同步");
         telegram.setShowBadge(false);
         nm.createNotificationChannel(telegram);
+        NotificationChannel link = new NotificationChannel(CHANNEL_LINK, "设备互联", NotificationManager.IMPORTANCE_LOW);
+        link.setDescription("与电脑保持连接，并接收电脑发来的任务通知");
+        link.setShowBadge(false);
+        nm.createNotificationChannel(link);
+    }
+
+    public static Notification linkStatus(Context ctx, String status) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 60, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        String text = status == null || status.isEmpty() ? "正在保持设备连接" : status;
+        return new NotificationCompat.Builder(ctx, CHANNEL_LINK)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("晚晚 · 设备互联")
+                .setContentText(text)
+                .setOngoing(true)
+                .setShowWhen(false)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setContentIntent(pi)
+                .build();
+    }
+
+    /** 重启后不能直接从 BOOT_COMPLETED 启动麦克风服务，提醒用户回到 App 手动恢复。 */
+    public static void showBootVoiceReminder(Context ctx) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 64, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(ctx, CHANNEL_VOICE)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("晚晚的后台语音还没恢复")
+                .setContentText("点开晚晚，到聊天 ＋ → 陪伴里重新打开后台语音。")
+                .setStyle(new NotificationCompat.BigTextStyle()
+                        .bigText("安卓系统限制开机后直接启用麦克风。点开晚晚，到聊天 ＋ → 陪伴里重新打开后台语音即可。"))
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify(20260402, n);
+    }
+
+    /** 后台收到链接：点击通知后打开应用内浏览器。 */
+    public static void showLink(Context ctx, String title, String body, String url, boolean foreground) {
+        channels(ctx);
+        Intent open = new Intent(ctx, WebBrowserActivity.class);
+        open.putExtra(WebBrowserActivity.EXTRA_URL, url);
+        open.putExtra(WebBrowserActivity.EXTRA_TITLE, "电脑发来的网页");
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 61, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify(610 + (int) (System.currentTimeMillis() % 1000), n);
+    }
+
+    public static void showPrompt(Context ctx, String text) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 62, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("电脑发来一句话")
+                .setContentText(text)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify(620 + (int) (System.currentTimeMillis() % 1000), n);
+    }
+
+    /** 电脑请求投屏而 App 在后台：发一条可点击通知，由用户点进系统录屏授权页。 */
+    public static void showMirrorConsent(Context ctx) {
+        channels(ctx);
+        Intent open = new Intent(ctx, MirrorActivity.class);
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 63, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("电脑想查看手机画面")
+                .setContentText("点击后在系统弹窗中允许屏幕录制；不点击不会开始采集")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(80, n);
     }
 
     public static void show(Context ctx, String title, String body) {

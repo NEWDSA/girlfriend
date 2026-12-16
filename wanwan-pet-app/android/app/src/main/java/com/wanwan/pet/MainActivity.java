@@ -22,6 +22,7 @@ public class MainActivity extends BridgeActivity {
     public static volatile android.webkit.WebView mainWebView;
     private static boolean voiceEventsInstalled = false;
     private static volatile MainActivity current;
+    private static int orientationBeforeRemoteFullscreen = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
 
     /** 供 WanwanNative 桥调用：动态切换状态栏/导航栏图标明暗。
      *  lightIcons=true → 深色图标（适配浅色背景，如白天奶油系）
@@ -43,6 +44,46 @@ public class MainActivity extends BridgeActivity {
             }
         }
         decor.setSystemUiVisibility(ui);
+    }
+
+    /** 远程桌面全屏时临时隐藏系统栏；退出查看器必须恢复，不改变普通页面的 edge-to-edge 配置。 */
+    public static void setRemoteFullscreen(boolean on, boolean landscape) {
+        final MainActivity a = current;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            try {
+                if (landscape) {
+                    if (on) {
+                        orientationBeforeRemoteFullscreen = a.getRequestedOrientation();
+                        a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                    } else {
+                        a.setRequestedOrientation(orientationBeforeRemoteFullscreen);
+                    }
+                }
+                Window w = a.getWindow();
+                View decor = w.getDecorView();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    android.view.WindowInsetsController controller = w.getInsetsController();
+                    if (controller == null) return;
+                    int bars = WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars();
+                    if (on) {
+                        controller.hide(bars);
+                        controller.setSystemBarsBehavior(
+                                android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    } else {
+                        controller.show(bars);
+                    }
+                } else {
+                    int ui = decor.getSystemUiVisibility();
+                    int immersive = View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+                    if (on) ui |= immersive;
+                    else ui &= ~immersive;
+                    decor.setSystemUiVisibility(ui);
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     /** 状态栏（含刘海）实际高度，单位 px。
@@ -117,6 +158,9 @@ public class MainActivity extends BridgeActivity {
         android.webkit.WebView wv = getBridge().getWebView();
         // 必须显式开启 Geolocation —— Android 12+ WebView 默认关闭
         wv.getSettings().setGeolocationEnabled(true);
+        // 设备互联的电脑画面是局域网 HTTP MJPEG；主页面由 https://localhost 加载。
+        // 某些 ROM/WebView 不会应用 Capacitor 的 mixedContent 配置，必须在 Bridge 初始化后再显式设置一次。
+        wv.getSettings().setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         // Geolocation 权限回调在 onResume 里装（那时 Capacitor 的 WebChromeClient 已就绪）
         Tts.init(this);
         ModelManager.init(getApplicationContext());
@@ -148,6 +192,7 @@ public class MainActivity extends BridgeActivity {
         // 主界面在前景时服务只跑守护，不弹浮窗盖住主界面；退到后台再放出来
         FloatingPetService.appForeground = true;
         ContextCompat.startForegroundService(this, new Intent(this, FloatingPetService.class));
+        DeviceLinkService.ensure(this);
     }
 
     @Override
@@ -157,6 +202,13 @@ public class MainActivity extends BridgeActivity {
         FloatingPetService.appForeground = true;
         FloatingPetService s = FloatingPetService.self();
         if (s != null) s.setOverlayVisible(false);
+        // 安装电脑画面的同源代理客户端；只包装一次，避免 onResume 重复设置。
+        try {
+            android.webkit.WebView wv = getBridge().getWebView();
+            if (!(wv.getWebViewClient() instanceof LinkWebViewClient)) {
+                wv.setWebViewClient(new LinkWebViewClient(this, getBridge()));
+            }
+        } catch (Throwable ignored) {}
         // 在 Capacitor 装好 WebChromeClient 后，叠一层 Geolocation wrapper
         try {
             android.webkit.WebView wv = getBridge().getWebView();
@@ -165,6 +217,41 @@ public class MainActivity extends BridgeActivity {
                 wv.setWebChromeClient(new GeoWrapped(cap));
             }
         } catch (Throwable ignored) {}
+        // 从“电脑发来的文字”通知回到 App 时，取走待处理内容并交给 WebView。
+        WanwanNative.pushToJs("window.__wanwanLinkResume && window.__wanwanLinkResume()");
+        // 仅处理开机广播留下的待恢复标记；平时打开 App 不主动占用麦克风。
+        android.content.SharedPreferences bootPrefs = getSharedPreferences("wwp", MODE_PRIVATE);
+        if (bootPrefs.getBoolean("boot_voice_pending", false)
+                && bootPrefs.getBoolean("bg_voice_on", false)
+                && BackgroundVoiceService.instance == null) {
+            try {
+                if (WanwanNative.backgroundVoicePrecondition(this) == null) {
+                    WanwanNative.startBackgroundVoiceService(this);
+                    bootPrefs.edit().putBoolean("boot_voice_pending", false).apply();
+                }
+            } catch (Throwable ignored) {}
+        } else if (!bootPrefs.getBoolean("bg_voice_on", false)
+                || BackgroundVoiceService.instance != null) {
+            bootPrefs.edit().putBoolean("boot_voice_pending", false).apply();
+        }
+    }
+
+    /** 在 Capacitor 本地资源拦截器之前处理同源电脑画面代理。 */
+    static class LinkWebViewClient extends com.getcapacitor.BridgeWebViewClient {
+        private final MainActivity activity;
+
+        LinkWebViewClient(MainActivity activity, com.getcapacitor.Bridge bridge) {
+            super(bridge);
+            this.activity = activity;
+        }
+
+        @Override
+        public android.webkit.WebResourceResponse shouldInterceptRequest(
+                android.webkit.WebView view, android.webkit.WebResourceRequest request) {
+            android.webkit.WebResourceResponse proxied = PcFrameProxy.intercept(activity, request.getUrl());
+            if (proxied != null) return proxied;
+            return super.shouldInterceptRequest(view, request);
+        }
     }
 
     static class GeoWrapped extends android.webkit.WebChromeClient {

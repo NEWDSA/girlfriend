@@ -58,6 +58,15 @@
                 android:value="Telegram bot message sync and replies" />
         </service>
 
+        <service
+            android:name=".DeviceLinkService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="cross-device task connection between phone and desktop" />
+        </service>
+
         <receiver
             android:name=".ReminderReceiver"
             android:exported="false">
@@ -90,6 +99,13 @@
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- 电脑远程查看手机画面：每次由用户系统弹窗授权 -->
+        <activity
+            android:name=".MirrorActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- 全屏来电/通话：锁屏显示 + 点亮屏幕 -->
         <activity
             android:name=".CallActivity"
@@ -105,6 +121,24 @@
             android:name=".ScreenCaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name=".MirrorService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <!-- 电脑远程触控：用户在系统无障碍设置中显式开启后，才执行点击/滑动/按键 -->
+        <service
+            android:name=".RemoteControlService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/remote_control_service" />
+        </service>
 
         <!-- 媒体监听陪伴：系统绑定的通知监听服务，靠 MediaSession 感知其他 App 播放状态 -->
         <service
@@ -136,6 +170,8 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- GPS 定位：天气驱动动作需要；精确定位被拒时插件会回退到粗略定位 -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />

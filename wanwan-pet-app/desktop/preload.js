@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('wanwanDesktop', {
   browserNav: op => ipcRenderer.send('ww-browser-nav', op),
   onBrowserState: cb => ipcRenderer.on('ww-browser-state', (e, s) => cb(s)),
   getDesktopMode: () => ipcRenderer.invoke('ww-get-desktop-mode'),
+  loginItem: op => ipcRenderer.invoke('ww-login-item', op),
   onPetState: cb => ipcRenderer.on('ww-pet-state', (e, s) => cb(s)),
   win: op => ipcRenderer.send('ww-win', op),
   setPetOpacity: v => ipcRenderer.send('ww-pet-opacity', v),
@@ -19,6 +20,53 @@ contextBridge.exposeInMainWorld('wanwanDesktop', {
   setReminders: p => ipcRenderer.send('ww-set-reminders', p),
   sys: (op, args) => ipcRenderer.invoke('ww-sys', op, args),
   telegram: (op, args) => ipcRenderer.invoke('ww-telegram', op, args || {}),
+  link: (op, args) => ipcRenderer.invoke('ww-link', op, args || {}),
+  linkMedia: (op, args) => ipcRenderer.invoke('ww-link-media', op, args || {}),
+  onLinkFileOffer: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-link-file-offer', fn);
+    return () => ipcRenderer.removeListener('ww-link-file-offer', fn);
+  },
+  onLinkRelay: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-link-relay', fn);
+    return () => ipcRenderer.removeListener('ww-link-relay', fn);
+  },
+  onLinkFileUploaded: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-link-file-uploaded', fn);
+    return () => ipcRenderer.removeListener('ww-link-file-uploaded', fn);
+  },
+  onLinkUpdate: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-link-update', fn);
+    return () => ipcRenderer.removeListener('ww-link-update', fn);
+  },
+  onLinkMirror: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-link-mirror', fn);
+    return () => ipcRenderer.removeListener('ww-link-mirror', fn);
+  },
+  onLinkPcScreen: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-link-pc-screen', fn);
+    return () => ipcRenderer.removeListener('ww-link-pc-screen', fn);
+  },
+  onRtcSignal: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-rtc-signal', fn);
+    return () => ipcRenderer.removeListener('ww-rtc-signal', fn);
+  },
+  onRtcClose: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-rtc-close', fn);
+    return () => ipcRenderer.removeListener('ww-rtc-close', fn);
+  },
+  onRtcHostState: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-rtc-host-state', fn);
+    return () => ipcRenderer.removeListener('ww-rtc-host-state', fn);
+  },
   onTelegramUpdate: cb => {
     const fn = (e, s) => cb(s);
     ipcRenderer.on('ww-telegram-update', fn);
@@ -27,4 +75,10 @@ contextBridge.exposeInMainWorld('wanwanDesktop', {
   onMediaUpdate: cb => ipcRenderer.on('ww-media', (e, s) => cb(s)),
   setMediaWatch: on => ipcRenderer.invoke('ww-sys', 'media-watch', { on: !!on }),
   mediaNow: () => ipcRenderer.invoke('ww-sys', 'media-now', {}),
+  code: (op, args) => ipcRenderer.invoke('ww-code', op, args || {}),
+  onCodeUpdate: cb => {
+    const fn = (e, s) => cb(s);
+    ipcRenderer.on('ww-code-update', fn);
+    return () => ipcRenderer.removeListener('ww-code-update', fn);
+  },
 });

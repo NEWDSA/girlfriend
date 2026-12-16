@@ -260,20 +260,16 @@ public class MediaWatchService extends NotificationListenerService {
         if (System.currentTimeMillis() - lastLlmNotifyAt < 2 * 60 * 1000L) return;
         new Thread(() -> {
             try {
-                String[] cfg = WanwanNative.aiConfig(MediaWatchService.this);
+                AiProfile cfg = WanwanNative.aiProfile(MediaWatchService.this);
                 if (cfg == null) {
                     Log.w(TAG, "fireBackgroundMediaChat: no AI config, skip");
                     return;
                 }
-                boolean firstLocal = cfg.length > 3 && Boolean.parseBoolean(cfg[3]);
-                LlmResult first = callLlm(cfg[0], cfg[1], cfg[2], firstLocal, trigger, media);
+                LlmResult first = callLlm(cfg, trigger, media);
                 String reply = first.text;
                 if ((reply == null || reply.isEmpty()) && (first.retriable || first.budgetBlocked)) {
-                    String[] fb = WanwanNative.fallbackAiConfig(MediaWatchService.this);
-                    if (fb != null) {
-                        boolean fbLocal = fb.length > 3 && Boolean.parseBoolean(fb[3]);
-                        reply = callLlm(fb[0], fb[1], fb[2], fbLocal, trigger, media).text;
-                    }
+                    AiProfile fb = WanwanNative.fallbackAiProfile(MediaWatchService.this);
+                    if (fb != null) reply = callLlm(fb, trigger, media).text;
                 }
                 if (reply == null || reply.isEmpty()) return;
                 lastLlmNotifyAt = System.currentTimeMillis();
@@ -291,7 +287,7 @@ public class MediaWatchService extends NotificationListenerService {
     }
 
     /** 原生层 /chat/completions 调用（minimal：model + messages + temperature + max_tokens） */
-    private LlmResult callLlm(String base, String model, String key, boolean local, String trigger, JSONObject media) {
+    private LlmResult callLlm(AiProfile profile, String trigger, JSONObject media) {
         LlmResult out = new LlmResult();
         try {
             String title = media.optString("title", "");
@@ -300,10 +296,11 @@ public class MediaWatchService extends NotificationListenerService {
             String kind = media.optString("kind", "music");
             boolean isVideo = "video".equals(kind);
 
-            // 云端沿用完整人设；本地小模型只保留身份与通知场景，避免长上下文拖慢生成。
-            String sys = local
-                ? "你是林晚（晚晚），正在陪男朋友听歌或看视频。只自然地说一句不超过60字的中文口语，"
-                    + "不要列表、markdown、表情或解释，不要假装执行操作。"
+            // 精简模式只保留身份与通知场景；完整模式使用已同步的完整人设。
+            String sys = profile.compact
+                ? PersonaPrompt.forLocal(MediaWatchService.this, "notification",
+                    "你是林晚（晚晚），正在陪男朋友听歌或看视频。只自然地说一句不超过60字的中文口语，"
+                    + "不要列表、markdown、表情或解释，不要假装执行操作。")
                 : PersonaPrompt.forNotification(MediaWatchService.this);
 
             // 精简的 user prompt：带媒体上下文 + 事件类型
@@ -330,26 +327,25 @@ public class MediaWatchService extends NotificationListenerService {
             msgs.put(new JSONObject().put("role", "system").put("content", sys));
             msgs.put(new JSONObject().put("role", "user").put("content", user.toString()));
 
-            if (!local && !WanwanNative.consumePaidRequest(this)) {
+            if (!profile.local && !WanwanNative.consumePaidRequest(this)) {
                 Log.w(TAG, "paid request budget reached, skip cloud LLM");
                 out.budgetBlocked = true;
                 return out;
             }
             JSONObject body = new JSONObject();
-            body.put("model", model);
+            body.put("model", profile.model);
             body.put("messages", msgs);
             body.put("temperature", 1.0);
-            body.put("max_tokens", local ? 140 : 80);
-            if (local) body.put("chat_template_kwargs", new JSONObject().put("enable_thinking", false));
+            profile.applyRequestOptions(body, profile.local ? 140 : 80);
 
-            URL url = new URL(base + "/chat/completions");
+            URL url = new URL(profile.base + "/chat/completions");
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(local ? 15000 : 8000);
-            conn.setReadTimeout(local ? 60000 : 15000);
+            conn.setConnectTimeout(profile.local ? 15000 : 8000);
+            conn.setReadTimeout(profile.local ? 60000 : 15000);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            if (key != null && !key.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + key);
+            if (!profile.key.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + profile.key);
 
             try (OutputStream os = conn.getOutputStream()) {
                 byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
@@ -376,7 +372,7 @@ public class MediaWatchService extends NotificationListenerService {
             if (choices == null || choices.length() == 0) return null;
             JSONObject msg = choices.getJSONObject(0).optJSONObject("message");
             if (msg == null) return null;
-            String text = msg.optString("content", "").trim();
+            String text = ModelText.clean(msg.optString("content", ""));
             // 清理可能的引号/markdown 包裹
             text = text.replaceAll("^[\"「『]", "").replaceAll("[\"」』\\n\\r]+$", "").trim();
             if (text.length() > 80) text = text.substring(0, 80) + "…";
@@ -483,6 +479,52 @@ public class MediaWatchService extends NotificationListenerService {
             }
             return "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP);
         } catch (Exception e) { return null; }
+    }
+
+    /** 设备互联的一次性媒体控制；不触发媒体陪伴的 LLM 事件。 */
+    public static JSONObject control(Context ctx, String action, long positionMs) {
+        JSONObject out = new JSONObject();
+        try {
+            MediaSessionManager msm;
+            ComponentName cn = new ComponentName(ctx, MediaWatchService.class);
+            if (instance != null && instance.msm != null) msm = instance.msm;
+            else msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            List<MediaController> list = msm.getActiveSessions(cn);
+            if (list == null || list.isEmpty()) {
+                out.put("ok", false); out.put("error", "no-active-session");
+                return out;
+            }
+            MediaController c = list.get(0);
+            MediaController.TransportControls tc = c.getTransportControls();
+            switch (action == null ? "status" : action) {
+                case "play-pause":
+                    PlaybackState ps = c.getPlaybackState();
+                    if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) tc.pause(); else tc.play();
+                    break;
+                case "play": tc.play(); break;
+                case "pause": tc.pause(); break;
+                case "next": tc.skipToNext(); break;
+                case "previous": tc.skipToPrevious(); break;
+                case "seek": tc.seekTo(Math.max(0, positionMs)); break;
+                case "status": break;
+                default:
+                    out.put("ok", false); out.put("error", "bad-action"); return out;
+            }
+            if (!"status".equals(action)) {
+                try { Thread.sleep(220); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            }
+            JSONObject state = buildMediaJson(ctx, c);
+            out.put("ok", state != null);
+            if (state != null) out.put("state", state);
+            else out.put("error", "no-state");
+            return out;
+        } catch (SecurityException e) {
+            try { out.put("ok", false); out.put("error", "notification-permission-required"); } catch (Exception ignored) {}
+            return out;
+        } catch (Exception e) {
+            try { out.put("ok", false); out.put("error", "media-control-failed"); } catch (Exception ignored) {}
+            return out;
+        }
     }
 
     private static JSONObject buildMediaJson(Context ctx, MediaController c) {

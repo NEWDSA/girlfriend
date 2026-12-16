@@ -1,6 +1,11 @@
 # 晚晚媒体监听陪伴：通过 WinRT SMTC 查询系统当前媒体会话，输出单行 JSON。
 # 仅读取系统公开的媒体元数据（标题/艺术家/播放状态/时间线），不访问任何 App 私有文件。
 # 失败或无会话时统一输出 {"active":false}，由主进程决定降级，不抛错影响 Electron。
+param(
+  [ValidateSet('status','play-pause','play','pause','next','previous','seek')]
+  [string]$Action = 'status',
+  [int64]$PositionMs = -1
+)
 $ErrorActionPreference = 'Stop'
 try {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -43,6 +48,30 @@ try {
   if ($null -eq $session) {
     Write-Output '{"active":false}'
     exit
+  }
+
+  if ($Action -ne 'status') {
+    $changed = $false
+    switch ($Action) {
+      'play-pause' {
+        $info = $session.GetPlaybackInfo()
+        if ($null -ne $info -and [string]$info.PlaybackStatus -eq 'Playing') {
+          $changed = Await-Operation ($session.TryPauseAsync()) ([bool])
+        } else {
+          $changed = Await-Operation ($session.TryPlayAsync()) ([bool])
+        }
+      }
+      'play' { $changed = Await-Operation ($session.TryPlayAsync()) ([bool]) }
+      'pause' { $changed = Await-Operation ($session.TryPauseAsync()) ([bool]) }
+      'next' { $changed = Await-Operation ($session.TrySkipNextAsync()) ([bool]) }
+      'previous' { $changed = Await-Operation ($session.TrySkipPreviousAsync()) ([bool]) }
+      'seek' {
+        if ($PositionMs -lt 0) { throw 'bad-position' }
+        # SMTC 的播放位置单位是 100ns ticks，不是毫秒。
+        $changed = Await-Operation ($session.TryChangePlaybackPositionAsync([int64]($PositionMs * 10000))) ([bool])
+      }
+    }
+    Start-Sleep -Milliseconds 180
   }
 
   $props = Await-Operation ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])

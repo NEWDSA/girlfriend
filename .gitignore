@@ -93,6 +93,10 @@ desktop.ini
 .build.lock.json
 .screenshots/
 
+# Local test captures and debug screenshots
+wanwan-pet-app/tests/artifacts/
+/ww-debug-*.png
+
 # Work documents (optional - uncomment to include)
 # *.docx
 

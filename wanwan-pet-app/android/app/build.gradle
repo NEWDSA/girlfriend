@@ -1,5 +1,9 @@
 apply plugin: 'com.android.application'
 
+// 默认只打包真机 ARM ABI；模拟器联调时追加 -PwwAbis=x86_64（可逗号分隔）。
+def wwAbis = (project.findProperty("wwAbis") ?: "arm64-v8a,armeabi-v7a")
+        .toString().split(",").collect { it.trim() }.findAll { it }
+
 android {
     namespace "com.wanwan.pet"
     compileSdk rootProject.ext.compileSdkVersion
@@ -12,7 +16,7 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // sherpa-onnx AAR 只带 arm/x86 的 native 库，限定 abi 减小包体并避免缺库崩溃
         ndk {
-            abiFilters 'arm64-v8a', 'armeabi-v7a'
+            abiFilters(*wwAbis)
         }
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -46,6 +50,9 @@ dependencies {
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    // 固定版本，避免 1.0.+ 动态依赖带来不可复现构建；minSdk 21，自带常用 ABI 的 native 库。
+    implementation 'io.github.webrtc-sdk:android:144.7559.15'
 }
 
 apply from: 'capacitor.build.gradle'

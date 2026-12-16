@@ -123,7 +123,11 @@ function parsePersona(persona) {
   const core = Array.isArray(value.core)
     ? value.core.map(x => String(x || '')).join('\n')
     : String(value.core || '');
-  return { core: core.slice(0, 20000), context: String(value.context || '').slice(0, 12000) };
+  return {
+    core: core.slice(0, 20000),
+    context: String(value.context || '').slice(0, 12000),
+    custom: String(value.telegramCustom || '').slice(0, 14000),
+  };
 }
 
 function nowText(now) {
@@ -705,6 +709,7 @@ class TelegramBot {
     const systemParts = [];
     if (persona.core) systemParts.push(persona.core);
     if (persona.context) systemParts.push(persona.context);
+    if (persona.custom) systemParts.push(persona.custom);
     systemParts.push('现在时间：' + nowText(this.now()));
     systemParts.push('正在 Telegram 私聊，直接输出简短自然回复，不用工具/卡片。');
     const messages = [{ role: 'system', content: systemParts.join('\n\n') }];
