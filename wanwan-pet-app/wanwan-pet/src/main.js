@@ -1,4 +1,4 @@
-import { createPet, saveCustomModel, deleteCustomModel, listModels, setModelDefault, getModelDefault } from './scene.js';
+﻿import { createPet, saveCustomModel, deleteCustomModel, listModels, setModelDefault, getModelDefault } from './scene.js';
 import { createWeather } from './weather.js';
 import { createAvatar2D, OUTFITS2D, CUSTOM2D, registerCustom2D } from './avatar2d.js';
 import * as brain from './brain.js';
@@ -20,6 +20,10 @@ import * as skills from './skills.js';
 import * as link from './link.js';
 import * as linkMedia from './link-media.js';
 import * as linkViewer from './link-viewer.js';
+import { openCallRecordsPage } from './call-records.js';
+import * as phoneSystem from './phone-system.js';
+import * as videoPlayer from './video-player.js';
+import * as net from './net.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -419,16 +423,48 @@ function applyOverlayPrefs() {
   applyLockUi();
 }
 
-// 每个页面各持有一份 dockLock 变量，别的窗口（浮窗/桌宠/主窗口）改了锁这里不会自动变，
-// 结果就是“锁了还能拖”。storage 事件同步其它页面的改动，回到前台再兜底拉一次
+// ---- 跨窗口状态同步 ----
+// 桌面版有 mainWin 和 petWin 两个独立 BrowserWindow，共享同一个 session（localStorage/IndexedDB 数据层面），
+// 但 JS 内存状态互相不可见。storage 事件只在"写 localStorage 的那个窗口之外"触发，
+// 这里统一监听所有需要跨窗口保持一致的状态键，避免主窗口换了装、悬浮窗还显示默认立绘这种分裂。
+function pullSharedState() {
+  pullDockLock();
+  // 2D 换装：读最新 localStorage
+  const curOutfit = avatarMode === '2d' ? (pet2d?.getOutfit() || store.get('outfit2d', 'casual')) : '';
+  const wantOutfit = store.get('outfit2d', 'casual');
+  if (avatarMode === '2d' && curOutfit !== wantOutfit && pet2d) pet2d.setOutfit(wantOutfit, false);
+
+  // 头像模式：主窗口切了 2D/3D，悬浮窗也得跟着切
+  const wantAvatar = store.get('avatar', isPhoneApp ? '2d' : '3d');
+  if (wantAvatar !== avatarMode) setAvatarMode(wantAvatar);
+
+  // 背景/尺寸/透明度
+  applyLook();
+}
 function pullDockLock() {
   const v = !!store.get('dockLock', false);
   if (v === dockLock) return;
   dockLock = v;
   applyLockUi();
 }
-window.addEventListener('storage', e => { if (e.key === 'wwp-dockLock') pullDockLock(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) pullDockLock(); });
+window.addEventListener('storage', e => {
+  if (e.key === 'wwp-dockLock') pullDockLock();
+  else if (e.key === 'wwp-outfit2d') {
+    const want = store.get('outfit2d', 'casual');
+    if (avatarMode === '2d' && pet2d && pet2d.getOutfit() !== want) pet2d.setOutfit(want, false);
+  } else if (e.key === 'wwp-avatar') {
+    const want = store.get('avatar', isPhoneApp ? '2d' : '3d');
+    if (want !== avatarMode) setAvatarMode(want);
+  } else if (e.key === 'wwp-look') {
+    applyLook();
+  } else if (e.key === 'wwp-portraits2d') {
+    loadPortraits2D().then(() => {
+      const want = store.get('outfit2d', 'casual');
+      if (avatarMode === '2d' && pet2d && pet2d.getOutfit() !== want) pet2d.setOutfit(want, false);
+    });
+  }
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pullSharedState(); });
 
 // ---------- 安卓浮窗：窗口裁剪到内容矩形，别拦桌面图标的点击 ----------
 const OV_W = 320, OV_H = 480;
@@ -1294,6 +1330,7 @@ let kbSession = null;
 // 换装 / 聊天页关闭时的清理钩子。closeSheet 里会读取，必须先声明，否则抛 ReferenceError 导致弹层关不掉
 let _owCleanup = null;
 let _chatCleanup = null;
+let _callRecordsCtl = null;
 // 全屏页内部的多级返回（如知识库：详情 → 列表 → 设置）。返回 true 表示已在页内消化。
 let _sheetBackHandler = null;
 function onSheetPop() {
@@ -1319,8 +1356,10 @@ function onSheetPop() {
 function openSheet(title, html, cls = '') {
   _sheetBackHandler = null;
   kbSession = null;
+  if (_callRecordsCtl) { try { _callRecordsCtl.destroy(); } catch {} _callRecordsCtl = null; }
   $('#kbBackSettings')?.remove();
-  $('#sheet .sheet-head').classList.remove('kbm-head');
+  $('#crBack')?.remove();
+  $('#sheet .sheet-head').classList.remove('kbm-head', 'cr-head');
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
   $('#sheet').className = 'sheet ' + cls;
@@ -1369,6 +1408,7 @@ function openSheet(title, html, cls = '') {
 function closeSheet() {
   _sheetBackHandler = null;
   kbSession = null;
+  if (_callRecordsCtl) { try { _callRecordsCtl.destroy(); } catch {} _callRecordsCtl = null; }
   linkViewer.closeLinkViewer();
   const s = $('#sheet');
   const bd = $('#sheetBackdrop');
@@ -1496,7 +1536,7 @@ function initChatPage() {
   const scroll = $('#chatScroll');
   scroll.innerHTML = '';
   if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-  chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
+  chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, recordingId: m.recordingId, callId: m.callId, recordingSaved: m.recordingSaved, audioAvailable: m.audioAvailable, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
   syncAttBar();
   plusLabels();
   renderAttPreview();
@@ -2065,6 +2105,10 @@ function appendMessageText(container, text) {
 function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
   const voice = opts.voice || null;
   const kind = opts.kind || null;
+  const recordingId = opts.recordingId || null;
+  const callId = opts.callId || recordingId || null;
+  const recordingSaved = opts.recordingSaved;
+  const audioAvailable = opts.audioAvailable;
   const quote = opts.quote || null;
   const link = opts.link || null;
   let _idx = -1;
@@ -2073,6 +2117,13 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     const entry = { text, who, atts: atts && atts.length ? atts : undefined };
     if (voice) entry.voice = voice;
     if (kind) entry.kind = kind;
+    if (kind === 'call') {
+      // recordingId 是打开原生记录详情的唯一凭据；callId 同步保留供后续关联。
+      if (recordingId) entry.recordingId = String(recordingId);
+      if (callId) entry.callId = String(callId);
+      if (recordingSaved != null) entry.recordingSaved = !!recordingSaved;
+      if (audioAvailable != null) entry.audioAvailable = !!audioAvailable;
+    }
     if (opts.location) entry.location = opts.location;
     if (link) entry.link = link;
     if (quote) entry.quote = quote;
@@ -2096,9 +2147,19 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
   bindMsgLongPress(wrap);
   // 通话记录：居中一行，不进她的对话语气
   if (kind === 'call') {
-    const line = document.createElement('div');
-    line.className = 'msg-call';
-    line.textContent = text;
+    const line = document.createElement(recordingId ? 'button' : 'div');
+    line.className = 'msg-call' + (recordingId ? ' cr-chat-call' : '');
+    line.textContent = recordingId ? `${text} · 查看记录 ›` : text;
+    if (recordingId) {
+      line.type = 'button';
+      line.dataset.crId = String(recordingId);
+      line.setAttribute('aria-label', '查看这通通话的录音和完整文字');
+      line.onclick = ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openCallRecords({ id: String(recordingId), fromChat: true });
+      };
+    }
     wrap.appendChild(line);
     scroll.appendChild(wrap);
     scroll.scrollTop = scroll.scrollHeight;
@@ -2356,6 +2417,10 @@ function deleteMsgAt(idx) {
     const opts = { _restoreIdx: i };
     if (m.voice) opts.voice = m.voice;
     if (m.kind) opts.kind = m.kind;
+    if (m.recordingId) opts.recordingId = m.recordingId;
+    if (m.callId) opts.callId = m.callId;
+    if (m.recordingSaved != null) opts.recordingSaved = m.recordingSaved;
+    if (m.audioAvailable != null) opts.audioAvailable = m.audioAvailable;
     if (m.location) opts.location = m.location;
     if (m.quote) opts.quote = m.quote;
     if (m.tg) opts.tg = m.tg;
@@ -2856,7 +2921,7 @@ function openChat() {
     </div>`, 'chat-sheet');
   setTimeout(() => {
     if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-    chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
+    chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, recordingId: m.recordingId, callId: m.callId, recordingSaved: m.recordingSaved, audioAvailable: m.audioAvailable, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
     syncAttBar();
     plusLabels();
     renderAttPreview();
@@ -3122,13 +3187,45 @@ async function startCallFlow() {
   if (!r.ok) toast(r.error === 'need-record-audio-permission' ? '请先允许麦克风权限' : '发起通话失败：' + (r.error || ''));
 }
 
+// 通话记录：设置入口返回设置；聊天气泡进入时返回聊天。
+function openCallRecords(opts = {}) {
+  const fromChat = !!opts.fromChat || $('#sheet')?.classList.contains('chat-sheet');
+  const closeToOrigin = () => {
+    if (fromChat) openChat();
+    else openSettings();
+  };
+  _callRecordsCtl = openCallRecordsPage({
+    openSheet,
+    closeSheet,
+    toast,
+    esc: window.esc || (s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))),
+    onExit: closeToOrigin,
+  }, opts.id || '');
+  _sheetBackHandler = () => {
+    if (!_callRecordsCtl) return false;
+    return _callRecordsCtl.back();
+  };
+}
+
 // 原生通话结束回推：写通话记录气泡，并把内容回填进聊天记忆
 window.__wanwanCallEnded = o => {
   try {
     if (PET_ONLY) return; // 通话记录只写进主界面聊天
     const sec = o.durationSec || 0;
     if (o.answered && sec > 0) {
-      addMsg('通话 · ' + Math.floor(sec / 60) + '分' + (sec % 60) + '秒', 'her', true, null, { kind: 'call' });
+      const rid = o.recordingId ? String(o.recordingId) : '';
+      // 原生可能在保存前后各推一次同一通电话：第二次只更新保存状态，不重复写聊天/记忆。
+      const existing = rid ? chatLog.find(m => m && m.kind === 'call' && m.recordingId === rid) : null;
+      if (existing) {
+        if (o.recordingSaved != null) existing.recordingSaved = !!o.recordingSaved;
+        if (o.audioAvailable != null) existing.audioAvailable = !!o.audioAvailable;
+        persistChat();
+        return;
+      }
+      addMsg('通话 · ' + Math.floor(sec / 60) + '分' + (sec % 60) + '秒', 'her', true, null, {
+        kind: 'call', recordingId: o.recordingId, callId: o.callId,
+        recordingSaved: o.recordingSaved, audioAvailable: o.audioAvailable,
+      });
       for (const t of (o.transcript || []).slice(-8)) {
         // 过滤原生侧旧版本可能残留的 "null" 脏文本
         const q = t.q && t.q !== 'null' ? String(t.q).trim() : '';
@@ -3813,6 +3910,302 @@ function feed() {
   say(l.t, l.e, 4600, { tap: true });
 }
 
+// ---------- 看片 ----------
+let _videoCtl = null;
+function openVideoPanel() {
+  const lib = videoPlayer.listLibrary();
+  const last = videoPlayer.loadLastVideo();
+
+  const body = document.createElement('div');
+  body.className = 'ww-video-panel';
+  const savedMode = videoPlayer.getCompanionMode();
+  body.innerHTML = `
+    <div class="ww-companion-bar">
+      <span class="ww-cb-label">陪看模式</span>
+      <div class="ww-cb-toggle">
+        <button class="ww-cb ${savedMode === 'silent' ? 'on' : ''}" data-mode="silent">🤫 安静</button>
+        <button class="ww-cb ${savedMode === 'chatty' ? 'on' : ''}" data-mode="chatty">💬 讨论</button>
+        <button class="ww-cb ${savedMode === 'spoiler' ? 'on' : ''}" data-mode="spoiler">🥰 剧透</button>
+      </div>
+      <span class="ww-cb-hint" id="wwCbHint">${savedMode === 'spoiler' ? '可以剧透剧情/反转' : savedMode === 'chatty' ? '主动聊但不剧透' : '只回应不主动开话题'}</span>
+    </div>
+    <div class="ww-video-tabs">
+      <button class="wwvt on" data-tab="player">播放器</button>
+      <button class="wwvt" data-tab="library">我的片库 (${lib.items.length})</button>
+      <button class="wwvt" data-tab="tegou">影视站搜片</button>
+    </div>
+
+    <div class="ww-video-tab-content" data-content="player">
+      <div class="ww-url-bar">
+        <input type="text" id="wwVideoUrl" placeholder="粘贴视频 URL（.mp4 / .m3u8 / .flv / 网页链接）" />
+        <button class="ww-btn primary" id="wwVideoPlay">▶ 播放</button>
+      </div>
+      <div class="ww-url-hint" id="wwUrlHint" hidden></div>
+      <input type="text" id="wwVideoTitle" placeholder="标题（可选，留空我自动认）" class="ww-url-title" />
+      <div class="ww-video-stage-wrap" id="wwVideoStage">
+        <div class="ww-video-empty" id="wwVideoEmpty">
+          <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="8" y="14" width="28" height="20" rx="3"/><path d="m36 22 6-3.5v11L36 26"/></svg>
+          <p>粘贴上面的链接，或者去影视站搜片～</p>
+          ${last ? `<button class="ww-btn ghost" id="wwResumeLast">⏪ 继续上次：${videoPlayer.escapeHtml(last.title || '未命名')}</button>` : ''}
+        </div>
+      </div>
+    </div>
+
+    <div class="ww-video-tab-content" data-content="library" hidden>
+      <div class="ww-cats">
+        <button class="wwcat on" data-cat="__all__">全部 (${lib.items.length})</button>
+        ${lib.cats.map(c => `<button class="wwcat" data-cat="${c}">${c}</button>`).join('')}
+        ${lib.items.length > 0 ? `<button class="wwcat wwcat-danger" id="wwClearLib" title="清空片库">🗑 清空</button>` : ''}
+      </div>
+      <div class="ww-lib-list" id="wwLibList"></div>
+      ${lib.items.length === 0 ? '<p class="ww-empty-hint">片库还是空的。播放视频时点⭐收藏就会存进来，或者去影视站搜片挖到直链也会自动加进来。</p>' : ''}
+    </div>
+
+    <div class="ww-video-tab-content" data-content="tegou" hidden>
+      <div class="ww-search-panel">
+        <div class="ww-search-sites">
+          <label><input type="checkbox" value="fofoyy" checked> FoFoYY</label>
+          <label><input type="checkbox" value="nnyy" checked> 努努影院</label>
+          <label><input type="checkbox" value="nbyy" checked> NBYY</label>
+          <label><input type="checkbox" value="ddys"> DDYS <small style="opacity:.6">(需科学上网)</small></label>
+        </div>
+        <div class="ww-search-bar">
+          <input type="text" id="wwSiteQuery" placeholder="输入片名/剧名/关键词，如"狂飙" "灵境行者"" />
+          <button class="ww-btn primary" id="wwSiteSearch">搜片</button>
+        </div>
+        <p class="ww-search-hint">聚合站大多由浏览器动态加载播放器，我会尽力挖 m3u8/mp4 直链；挖不到的可以直接在应用内浏览器看。</p>
+      </div>
+      <div class="ww-search-results" id="wwSiteResults"></div>
+    </div>
+  `;
+
+  openSheet('看片', body.outerHTML, 'video-sheet full-sheet');
+
+  // 绑定事件（openSheet 用 innerHTML 替换了 body，需要重新获取）
+  const sheetBody = $('#sheetBody');
+  const videoUrl = sheetBody.querySelector('#wwVideoUrl');
+  const videoTitle = sheetBody.querySelector('#wwVideoTitle');
+  const videoPlay = sheetBody.querySelector('#wwVideoPlay');
+  const stage = sheetBody.querySelector('#wwVideoStage');
+  const empty = sheetBody.querySelector('#wwVideoEmpty');
+
+  async function tryPlayUrl() {
+    const url = (videoUrl?.value || '').trim();
+    if (!url) return;
+    const title = (videoTitle?.value || '').trim() || '未命名视频';
+    if (empty) empty.remove();
+    _videoCtl = await videoPlayer.playIn(stage, { url, title }, null);
+    say('好呀，陪你一起看～', 'happy', 3000);
+  }
+
+  videoPlay?.addEventListener('click', tryPlayUrl);
+  videoUrl?.addEventListener('keydown', e => { if (e.key === 'Enter') tryPlayUrl(); });
+
+  // URL 自动识别提示
+  const urlHint = sheetBody.querySelector('#wwUrlHint');
+  videoUrl?.addEventListener('input', () => {
+    const u = (videoUrl.value || '').trim();
+    if (!u || !u.startsWith('http')) { urlHint.hidden = true; return; }
+    const isDirect = /\.(mp4|m3u8|flv|webm|ts|mov)(\?|$)/i.test(u);
+    const isEmbed = /\.(html|htm|php|jsp|asp|aspx|do|cgi|shtml)(\?|$|\/)/i.test(u) || !isDirect;
+    if (isDirect) {
+      urlHint.textContent = '✓ 检测到视频直链，原生播放器播';
+      urlHint.className = 'ww-url-hint ww-url-hint-direct';
+      urlHint.hidden = false;
+    } else {
+      urlHint.textContent = '🔍 网页链接，我会尝试挖直链；挖不到就在内部浏览器打开';
+      urlHint.className = 'ww-url-hint ww-url-hint-web';
+      urlHint.hidden = false;
+    }
+  });
+
+  sheetBody.querySelector('#wwResumeLast')?.addEventListener('click', () => {
+    const l = videoPlayer.loadLastVideo();
+    if (!l) return;
+    videoUrl.value = l.url;
+    videoTitle.value = l.title || '';
+    tryPlayUrl();
+  });
+
+  // 片库
+  const libList = sheetBody.querySelector('#wwLibList');
+  let currentCat = '__all__';
+  function renderLib() {
+    const l = videoPlayer.listLibrary();
+    const items = currentCat === '__all__' ? l.items : l.items.filter(i => i.cat === currentCat);
+    if (!libList) return;
+    libList.innerHTML = items.map(it => `
+      <div class="ww-lib-item" data-id="${it.id}">
+        <div class="ww-lib-play">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+        </div>
+        <div class="ww-lib-info">
+          <div class="ww-lib-title">${videoPlayer.escapeHtml(it.title)}</div>
+          <div class="ww-lib-meta">${videoPlayer.escapeHtml(it.cat || '')} · ${new Date(it.addedAt).toLocaleDateString()}</div>
+        </div>
+        <button class="ww-lib-del" data-del="${it.id}" aria-label="删除">×</button>
+      </div>
+    `).join('') || '<p class="ww-empty-hint">这个分类里还没有视频</p>';
+  }
+  renderLib();
+  libList?.addEventListener('click', async e => {
+    const del = e.target.closest('[data-del]');
+    if (del) {
+      e.stopPropagation();
+      videoPlayer.removeFromLibrary(del.dataset.del);
+      renderLib();
+      return;
+    }
+    const item = e.target.closest('.ww-lib-item');
+    if (item) {
+      const l = videoPlayer.listLibrary();
+      const it = l.items.find(x => x.id === item.dataset.id);
+      if (!it) return;
+      // 切换到播放器tab并播放
+      switchTab('player');
+      if (empty) empty.remove();
+      _videoCtl = await videoPlayer.playIn(stage, it, null);
+      say('嗯，这个我也想看～', 'happy', 3000);
+    }
+  });
+
+  // 分类过滤
+  sheetBody.querySelectorAll('.wwcat').forEach(btn => {
+    btn.addEventListener('click', () => {
+      sheetBody.querySelectorAll('.wwcat').forEach(b => b.classList.remove('on'));
+      btn.classList.add('on');
+      currentCat = btn.dataset.cat;
+      renderLib();
+    });
+  });
+  // 清空片库（独立按钮，不参与分类切换）
+  sheetBody.querySelector('#wwClearLib')?.addEventListener('click', () => {
+    if (confirm('确定要清空片库里所有视频吗？这个操作不能撤销。')) {
+      videoPlayer.clearLibrary();
+      lib.items = []; lib.cats = ['收藏', '聚合影视'];
+      currentCat = '__all__';
+      renderLib();
+      const libTab = sheetBody.querySelector('.wwvt[data-tab="library"]');
+      if (libTab) libTab.textContent = '我的片库 (0)';
+      sheetBody.querySelector('#wwClearLib')?.remove();
+    }
+  });
+
+  // Tabs
+  function switchTab(name) {
+    sheetBody.querySelectorAll('.wwvt').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+    sheetBody.querySelectorAll('.ww-video-tab-content').forEach(c => c.hidden = c.dataset.content !== name);
+  }
+  sheetBody.querySelectorAll('.wwvt').forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
+  // 影视站搜片 tab
+  const siteQuery = sheetBody.querySelector('#wwSiteQuery');
+  const siteSearch = sheetBody.querySelector('#wwSiteSearch');
+  const siteResults = sheetBody.querySelector('#wwSiteResults');
+  const siteCheckboxes = sheetBody.querySelectorAll('.ww-search-sites input[type=checkbox]');
+
+  async function runSiteSearch() {
+    const q = (siteQuery?.value || '').trim();
+    if (!q || !siteResults) return;
+    // 取选中的站
+    const checked = [...siteCheckboxes].filter(c => c.checked).map(c => c.value);
+    if (!checked.length) { siteResults.innerHTML = '<p class="ww-empty-hint">先勾几个站吧～</p>'; return; }
+    const chosen = net.DEFAULT_MEDIA_SITES.filter(s => checked.includes(s.name));
+    siteResults.innerHTML = '<p class="ww-search-loading">搜片中……</p>';
+    try {
+      const results = await net.searchMediaSite(q, { sites: chosen });
+      if (!results.length) {
+        siteResults.innerHTML = '<p class="ww-empty-hint">几个站里都没搜到。换个关键词试试，或打开应用内浏览器手动找。</p>';
+        return;
+      }
+      siteResults.innerHTML = `<div class="ww-search-count">搜到 ${results.length} 个候选（可能有重复）</div>`;
+      for (const r of results) {
+        const card = document.createElement('div');
+        card.className = 'ww-site-card';
+        card.innerHTML = `
+          <div class="ww-site-info">
+            <div class="ww-site-title">${videoPlayer.escapeHtml(r.title)}</div>
+            <div class="ww-site-meta">${videoPlayer.escapeHtml(r.site)} · ${videoPlayer.escapeHtml(r.playUrl)}</div>
+          </div>
+          <div class="ww-site-actions">
+            <button class="ww-btn primary mini" data-act="dig">试挖直链</button>
+            <button class="ww-btn ghost mini" data-act="open">在浏览器打开</button>
+          </div>
+        `;
+        siteResults.appendChild(card);
+
+        // 挖直链 → 加片库 → 自动播放
+        card.querySelector('[data-act=dig]').addEventListener('click', async () => {
+          const btn = card.querySelector('[data-act=dig]');
+          btn.disabled = true; btn.textContent = '挖链中…';
+          try {
+            const raw = await net.getText(r.playUrl, 15000, `https://${chosen.find(s => s.name === r.site)?.host || ''}/`);
+            const streams = net.extractStreamUrls(raw);
+            const best = streams.find(u => /\.m3u8/i.test(u)) || streams[0]; // 优先 m3u8
+            if (best) {
+              const added = videoPlayer.addToLibrary(r.title, best, { cat: '聚合影视' });
+              btn.textContent = '✓ 加片库并播放';
+              btn.classList.add('on');
+              if (added.ok) {
+                switchTab('player');
+                if (empty) empty.remove();
+                videoUrl.value = best;
+                videoTitle.value = r.title;
+                _videoCtl = await videoPlayer.playIn(stage, { url: best, title: r.title }, null);
+                say('挖到直链啦！正在片库里播～', 'happy', 2500);
+              }
+            } else {
+              btn.textContent = '✗ 没挖到直链';
+              btn.disabled = false;
+              // 挖不到 → 提示打开应用内浏览器
+              card.querySelectorAll('button').forEach(b => b.disabled = false);
+              card.querySelector('[data-act=open]').classList.add('on');
+              say('这个站的播放器是浏览器里的 JS 动态加载的，没抓到直链。点右边"在浏览器打开"就能正常看～', 'think', 4000);
+            }
+          } catch (e) {
+            btn.textContent = '✗ 打不开';
+            btn.disabled = false;
+            say('搜片失败：' + String(e.message || e) + '。可能是网络问题或 ddys 需要科学上网。', 'think', 3500);
+          }
+        });
+
+        card.querySelector('[data-act=open]').addEventListener('click', () => {
+          openWebPage(r.playUrl, r.title);
+        });
+      }
+    } catch (e) {
+      siteResults.innerHTML = '<p class="ww-empty-hint">搜片时出错了：' + videoPlayer.escapeHtml(String(e.message || e)) + '</p>';
+    }
+  }
+  siteSearch?.addEventListener('click', runSiteSearch);
+  siteQuery?.addEventListener('keydown', e => { if (e.key === 'Enter') runSiteSearch(); });
+
+  // 陪伴模式切换
+  sheetBody.querySelectorAll('.ww-cb').forEach(btn => btn.addEventListener('click', () => {
+    sheetBody.querySelectorAll('.ww-cb').forEach(b => b.classList.remove('on'));
+    btn.classList.add('on');
+    const mode = btn.dataset.mode;
+    videoPlayer.setCompanionMode(mode);
+    const hintMap = { silent: '只回应不主动开话题', chatty: '主动聊但不剧透', spoiler: '可以剧透剧情/反转' };
+    sheetBody.querySelector('#wwCbHint').textContent = hintMap[mode] || '';
+    say('好呀～以后陪你看片就是' + btn.textContent.trim() + '模式啦！', 'happy', 2500);
+  }));
+
+  // 关闭时停播
+  const origClose = $('#sheetClose').onclick;
+  $('#sheetClose').onclick = () => {
+    videoPlayer.stop();
+    if (_videoCtl) { try { _videoCtl.stop(); } catch {} _videoCtl = null; }
+    closeSheet();
+  };
+
+  // 默认尝试恢复上次
+  if (last) {
+    videoUrl.value = last.url;
+    videoTitle.value = last.title || '';
+    setTimeout(tryPlayUrl, 200);
+  }
+}
+
 // ---------- mini ----------
 function applyFraming() {
   if (!pet) return;
@@ -4375,6 +4768,7 @@ function bindGlobalControls() {
   bind('#feedBtn', () => feed());
   bind('#miniBtn', () => setMini(true));
   bind('#backBtn', () => setMini(false));
+  bind('#videoBtn', () => openVideoPanel());
 }
 
 async function boot() {
@@ -4513,6 +4907,13 @@ async function boot() {
     deskBtn.onclick = () => enterDesktopPet();
     getDesktopMode().then(syncDesk);
     onPetState(s => syncDesk(s.desktop));
+
+    // 订阅内部浏览器状态 → 注入 AI 陪伴上下文
+    window.__browserState = null;
+    try {
+      window.wanwanDesktop.onBrowserState(s => { window.__browserState = s || null; });
+      window.wanwanDesktop.browserInit().then(s => { if (s) window.__browserState = s; }).catch(()=>{});
+    } catch {}
   }
   if (isCapApp && !PET_ONLY) {
     androidServiceStart();
@@ -4531,6 +4932,19 @@ async function boot() {
         // 主界面此时在前台，只需保证 Service 存活；真正显示由 onPause 按 enabled 决定。
       } catch {}
     }, 500);
+
+    // Android 端：每 2s 轮询内部浏览器状态（两个 Activity 不共享 WebView，只能 poll static 字段）
+    window.__browserState = null;
+    setInterval(() => {
+      if (!nativeBridge || !nativeBridge.browserState) return;
+      try {
+        const raw = nativeBridge.browserState();
+        if (!raw || raw === 'null') { window.__browserState = null; return; }
+        const j = JSON.parse(raw);
+        if (j && j.ok) window.__browserState = { url: j.url, title: j.title };
+        else window.__browserState = null;
+      } catch {}
+    }, 2000);
   }
   if (isElectron) window.wanwanDesktop.onReminder(r => {
     if (r && String(r.key).startsWith('one-')) {
@@ -5370,6 +5784,17 @@ function openSettings() {
         <div><b>通话时保持安静</b><span>打电话期间，浮窗和主页的其它语音都不播报，只保留通话声音。</span></div>
         <label class="switch"><input type="checkbox" id="quietSwitch"><i></i></label>
       </div>
+      <div id="callRecordSettings" hidden>
+        <div class="switch-row">
+          <div><b>保存通话录音和完整文字</b><span>仅保存在本机，可在通话记录里回放、分享或删除。</span></div>
+          <label class="switch"><input type="checkbox" id="callRecordSwitch" checked><i></i></label>
+        </div>
+        <button type="button" class="cr-settings-entry" id="callRecordEntry"><span><b>通话记录</b><small>查看录音和每一句对话</small></span><i>›</i></button>
+      </div>
+      <div id="phoneSystemBlock" hidden>
+        <b class="set-subtitle">系统电话（实验）</b>
+        ${phoneSystem.phoneSettingsHtml()}
+      </div>
       <b class="set-subtitle">语音引擎</b>
       <p class="sheet-sub">默认用系统语音，离线可用。云端引擎声音更自然，失败时自动回退系统语音。</p>
       <label class="field"><span>引擎</span><select id="ttsEngine">
@@ -5729,6 +6154,21 @@ function openSettings() {
         toast(e.target.checked ? '通话时其它语音会保持安静' : '通话时其它语音不再受限');
       };
     }
+    const recordBlock = $('#callRecordSettings');
+    if (recordBlock) {
+      recordBlock.hidden = false;
+      const pref = nvoice.callRecordPref();
+      $('#callRecordSwitch').checked = !pref || pref.ok !== false ? pref.on !== false : true;
+      $('#callRecordSwitch').onchange = e => {
+        const r = nvoice.setCallRecordPref(e.target.checked);
+        if (r && r.ok === false) {
+          e.target.checked = !e.target.checked;
+          toast('录音设置保存失败');
+        }
+      };
+      $('#callRecordEntry').onclick = () => openCallRecords({ fromSettings: true });
+    }
+    phoneSystem.initPhoneSettings();
   }
 
   const MS_VOICES = [

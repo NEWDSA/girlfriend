@@ -261,6 +261,9 @@ public class WebBrowserActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             updateButtons();
+            // 页面加载完更新静态状态，主界面轮询就能拿到最新 URL
+            WanwanNative.sBrowserUrl = url;
+            if (view != null && view.getTitle() != null) WanwanNative.sBrowserTitle = view.getTitle();
         }
     }
 
@@ -275,12 +278,18 @@ public class WebBrowserActivity extends Activity {
         @Override
         public void onReceivedTitle(WebView view, String title) {
             updateButtons();
+            if (title != null) WanwanNative.sBrowserTitle = title;
         }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        // 浏览器获得前台时，把当前 URL/标题写进静态字段，让主界面 AI 层能查到
+        if (webView != null) {
+            WanwanNative.sBrowserUrl = webView.getUrl();
+            WanwanNative.sBrowserTitle = webView.getTitle();
+        }
         // 网页窗口仍属于 App 前台，避免悬浮桌宠/后台媒体陪伴误判为已退到桌面。
         FloatingPetService.appForeground = true;
         FloatingPetService s = FloatingPetService.self();
@@ -310,6 +319,9 @@ public class WebBrowserActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // 浏览器关闭时清空状态，主界面轮询会感知到
+        WanwanNative.sBrowserUrl = null;
+        WanwanNative.sBrowserTitle = null;
         if (webView != null) {
             try {
                 ((ViewGroup) webView.getParent()).removeView(webView);

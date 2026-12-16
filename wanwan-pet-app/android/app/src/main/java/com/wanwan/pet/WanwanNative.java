@@ -46,9 +46,29 @@ public class WanwanNative {
     private final Context ctx;
     private final FloatingPetService svc;
 
+    // 内部浏览器状态：WebBrowserActivity 在 onResume/onPause 时维护，主界面 AI 层可查询
+    public static volatile String sBrowserUrl = null;
+    public static volatile String sBrowserTitle = null;
+
     public WanwanNative(Context ctx, FloatingPetService svc) {
         this.ctx = ctx.getApplicationContext();
         this.svc = svc;
+    }
+
+    /** 查询内部浏览器当前状态（null 表示浏览器没开/已关）。主界面 AI 层调用。 */
+    @JavascriptInterface
+    public String browserState() {
+        try {
+            String url = sBrowserUrl;
+            if (url == null || url.isEmpty()) return "null";
+            String title = sBrowserTitle == null ? "" : sBrowserTitle;
+            return "{\"ok\":true,\"url\":" + quote(url) + ",\"title\":" + quote(title) + "}";
+        } catch (Throwable t) { return "null"; }
+    }
+
+    private static String quote(String s) {
+        if (s == null) return "\"\"";
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
     // ---------- 原有能力 ----------
@@ -113,6 +133,84 @@ public class WanwanNative {
             o.put("ok", true);
             o.put("on", ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).getBoolean("quiet_call", true));
             return o.toString();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    // ---------- 通话录音与文字记录 ----------
+    @JavascriptInterface
+    public String callRecordPref() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            o.put("on", ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE)
+                    .getBoolean("call_record", true));
+            return o.toString();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public String setCallRecordPref(boolean on) {
+        try {
+            ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                    .putBoolean("call_record", on).apply();
+            return ok();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public String callRecordOp(String op, String id, String arg) {
+        try {
+            String action = op == null ? "" : op;
+            switch (action) {
+                case "list": return CallRecordings.listJson(ctx);
+                case "get": return CallRecordings.getJson(ctx, id);
+                case "delete": return CallRecordings.delete(ctx, id);
+                case "shareText": return CallRecordings.share(ctx, id, "text");
+                case "shareAudio": return CallRecordings.share(ctx, id, "audio");
+                case "play": return CallRecordings.play(ctx, id);
+                case "stop": return CallRecordings.stop();
+                default: return err("unknown-op");
+            }
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    // ---------- 系统电话 / SIM 实验性代接 ----------
+    @JavascriptInterface
+    public String phoneSystemStatus() {
+        try {
+            JSONObject o = SimPhoneController.status(ctx);
+            o.put("ok", true);
+            o.put("telecomSupported", Build.VERSION.SDK_INT >= 26);
+            o.put("telecomOn", ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE)
+                    .getBoolean("telecom_integration", false));
+            return o.toString();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public void requestPhonePermissions() {
+        try {
+            if (MainActivity.current != null) MainActivity.current.requestPhoneFeatures();
+            else start(new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Exception ignored) {}
+    }
+
+    @JavascriptInterface
+    public String setSimAutoAnswer(boolean on) {
+        try {
+            SimPhoneController.setEnabled(ctx, on);
+            return phoneSystemStatus();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public String setTelecomIntegration(boolean on) {
+        try {
+            ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                    .putBoolean("telecom_integration", on).apply();
+            if (on && Build.VERSION.SDK_INT >= 26) WanwanConnectionService.register(ctx);
+            if (!on && Build.VERSION.SDK_INT >= 26) WanwanConnectionService.end();
+            return phoneSystemStatus();
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
 
@@ -968,6 +1066,17 @@ public class WanwanNative {
             case "storage": a = Settings.ACTION_INTERNAL_STORAGE_SETTINGS; break;
             case "write-settings": a = Settings.ACTION_MANAGE_WRITE_SETTINGS; break;
             case "usage": a = Settings.ACTION_USAGE_ACCESS_SETTINGS; break;
+            case "accessibility": a = Settings.ACTION_ACCESSIBILITY_SETTINGS; break;
+            case "manage-default-dialer":
+                // 自管理通话不需要默认拨号角色；这里仅给用户查看系统电话应用设置。
+                try {
+                    Intent dialerSetting = new Intent("android.telecom.action.CHANGE_DEFAULT_DIALER");
+                    start(dialerSetting);
+                    return ok();
+                } catch (Exception ignored) {
+                    a = Settings.ACTION_SETTINGS;
+                }
+                break;
             default: a = Settings.ACTION_SETTINGS;
         }
         try {
@@ -1084,10 +1193,16 @@ public class WanwanNative {
     @JavascriptInterface
     public String vibrate(int ms) {
         try {
-            Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            Vibrator v;
+            if (Build.VERSION.SDK_INT >= 31) {
+                android.os.VibratorManager vm = (android.os.VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                v = vm != null ? vm.getDefaultVibrator() : null;
+            } else {
+                v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            }
             if (v == null || !v.hasVibrator()) return err("no-vibrator");
             int dur = Math.max(20, Math.min(2000, ms));
-            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
+            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(dur, 255));
             else v.vibrate(dur);
             return ok();
         } catch (Exception e) { return err(String.valueOf(e)); }

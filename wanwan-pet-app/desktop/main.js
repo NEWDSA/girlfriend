@@ -12,6 +12,8 @@ const { WindowsPcInput, WindowsScreenCapture } = require('./pc-control');
 const { RtcPcHost } = require('./rtc-host');
 const { CodeProjectStore, CodeError, isBlockedCodeCommand } = require('./code-projects');
 const { runCodeCommand, detectIdes, findIde, launchIde } = require('./code-runtime');
+const { McpManager } = require('./mcp-client');
+let mcp = null;
 
 const PAGE = path.join(__dirname, '..', 'wanwan-pet', 'index.html');
 const ICON = path.join(__dirname, '..', 'wanwan-pet', 'assets', 'icon.png');
@@ -288,8 +290,10 @@ try {
   fs.writeFileSync(pcCaptureScript, '﻿' + fs.readFileSync(path.join(__dirname, 'pc-capture.ps1'), 'utf8'), 'utf8');
 } catch {}
 const pcNativeCapture = new WindowsScreenCapture({ scriptFile: pcCaptureScript });
+// 先初始化 McpManager，再传给 DeviceLinkServer（让 HTTP endpoint 和 WebSocket task 都能用）
+try { mcp = new McpManager(app); } catch (e) { console.error('[MCP] init fail:', e.message); mcp = null; }
 const deviceLink = new DeviceLinkServer({
-  app, shell, Notification, showMain, pcInput,
+  app, shell, Notification, showMain, pcInput, mcp,
   captureScreen: async ({ maxWidth, quality }) => {
     if (process.platform === 'win32') {
       try {
@@ -559,7 +563,10 @@ function browserState() {
 
 function pushBrowserState() {
   if (!webWin || webWin.isDestroyed()) return;
-  try { webWin.webContents.send('ww-browser-state', browserState()); } catch {}
+  const payload = browserState();
+  try { webWin.webContents.send('ww-browser-state', payload); } catch {}
+  // 主界面（AI 对话所在）也要知道内部浏览器当前看啥，好注入陪伴上下文
+  if (mainWin && !mainWin.isDestroyed()) try { mainWin.webContents.send('ww-browser-state', payload); } catch {}
 }
 
 function layoutBrowserView() {
@@ -645,6 +652,8 @@ function openWebPageWindow(url, title = '') {
   webWin.on('closed', () => {
     webView = null;
     webWin = null;
+    // 告诉主界面浏览器关了
+    if (mainWin && !mainWin.isDestroyed()) try { mainWin.webContents.send('ww-browser-state', null); } catch {}
   });
   wc.loadURL(url).catch(() => {});
   return { ok: true };
@@ -658,7 +667,9 @@ ipcMain.handle('ww-open-webpage', (event, url, title) => {
   catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 });
 ipcMain.handle('ww-browser-init', event => {
-  if (!webWin || event.sender !== webWin.webContents) return null;
+  // mainWin（AI 主界面）/ petWin（桌宠）都可以查当前浏览器状态
+  const w = BrowserWindow.fromWebContents(event.sender);
+  if (w && w !== mainWin && w !== petWin && w !== webWin) return null;
   return browserState();
 });
 ipcMain.on('ww-browser-nav', (event, op) => {
@@ -1247,6 +1258,35 @@ ipcMain.handle('ww-code', async (event, op, args = {}) => {
   }
 });
 
+// ---------- MCP Client（晚晚里调外部工具） ----------
+function initMcp() {
+  if (mcp) return;
+  try { mcp = new McpManager(app); } catch (e) { console.error('[MCP] init fail:', e.message); }
+}
+
+ipcMain.handle('ww-mcp', async (event, op, args = {}) => {
+  initMcp();
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  if (!allowed) return { ok: false, error: 'denied' };
+  if (!mcp) return { ok: false, error: 'mcp-init-failed' };
+  try {
+    switch (String(op || 'list')) {
+      case 'list': return { ok: true, servers: mcp.listConfigs() };
+      case 'add': return { ok: true, server: mcp.addServer(args) };
+      case 'update': return { ok: true, server: mcp.updateServer(String(args.id || ''), args) };
+      case 'delete': return { ok: true, deleted: mcp.deleteServer(String(args.id || '')) };
+      case 'set-enabled': return { ok: true, server: mcp.setEnabled(String(args.id || ''), !!args.enabled) };
+      case 'start': return await mcp.startServer(String(args.id || ''));
+      case 'stop': return mcp.stopServer(String(args.id || ''));
+      case 'list-tools': return await mcp.listAllTools();
+      case 'call': return await mcp.callTool(String(args.serverId || ''), String(args.toolName || ''), args.arguments || {});
+      default: return { ok: false, error: 'unknown-op' };
+    }
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+});
+
 function buildTrayMenu() {
   return Menu.buildFromTemplate([
     { label: '打开晚晚', click: () => showMain() },
@@ -1304,4 +1344,5 @@ app.on('before-quit', () => {
   try { pcInput.stop(); } catch {}
   try { pcNativeCapture.stop(); } catch {}
   try { rtcPcHost.closeAll(); } catch {}
+  try { mcp && mcp.stopAll(); } catch {}
 });

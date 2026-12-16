@@ -1,8 +1,34 @@
-import { isElectron, isCapApp, nativeBridge, deviceKind, isMobileUA, openWebPage } from './platform.js';
-import { getText, htmlToText, pageTitle } from './net.js';
+import { isElectron, isCapApp, isPhoneApp, nativeBridge, deviceKind, isMobileUA, openWebPage } from './platform.js';
+import { getText, htmlToText, pageTitle, extractStreamUrls, searchMediaSite as _searchMediaSite } from './net.js';
 import { searchImages, searchVideos } from './wardrobe.js';
 import { mediaContextBlock } from './media-watch.js';
+import { videoContextBlock, addToLibrary } from './video-player.js';
 import * as skills from './skills.js';
+
+/**
+ * 把 window.__browserState（内部浏览器当前 url/title）注入 AI 上下文。
+ * 桌面端由 desktop/main.js pushBrowserState 推到 mainWin，Android 端由 WanwanNative.browserState() 轮询到前端。
+ */
+export function browserContextBlock() {
+  try {
+    const s = window.__browserState;
+    if (!s || !s.url) return '';
+    const u = new URL(s.url);
+    const hostname = u.hostname.replace(/^www\./, '');
+    const title = (s.title || '').trim();
+    const shortTitle = title.length > 60 ? title.slice(0, 57) + '…' : title;
+    return `
+
+【他现在在内部浏览器里看什么】
+- 网站：${hostname}
+- 页面标题：${shortTitle || '(未命名)'}
+- URL：${s.url}
+- 注意：内部浏览器是独立窗口/WebView，主界面无法直接读取页面 DOM 内容（浏览器大多有 X-Frame-Options / iframe 隔离）。
+  如果你想进一步了解这个页面里具体是什么内容，可以对上面的 URL 调用 web_fetch 试试——静态 HTML 能读到的内容都会返回给你，动态加载的内容可能拿不到。
+  如果 hostname 是 fofoyy / nnyy / nbyy / ddys 这几个聚合影视站，你可以对播放页 URL 调 web_fetch，返回结果里的 streams 字段会附带挖到的 m3u8/mp4 直链，挖到就 add_to_library 让他在晚晚播放器里看，挖不到就如实告诉他。
+  你也可以直接跟他聊"你在${hostname}看${shortTitle}？"这种自然的话，不用每次都去 web_fetch。`;
+  } catch { return ''; }
+}
 
 const LS_KEY = 'wwp-sysops';
 export function sysOpsEnabled() {
@@ -150,6 +176,9 @@ const UI_TOOLS = [
   // —— 媒体监听陪伴 ——
   F('media_watch_status', '查询他此刻正在听的音乐或看的视频（读取系统媒体会话：歌名/剧名、歌手、播放状态、进度、来源 App）。他问"我在听什么歌""这首歌谁唱的""我看到第几集了"，或你想确认当前播放内容时调用。陪伴开关关闭、未授权或没有播放时会如实返回，不要编造。'),
 
+  // —— 聚合影视站 ——
+  F('search_media_site', '在国内常用的免费聚合影视站（fofoyy/nnyy/nbyy/ddys）里搜索电视剧/电影/动漫。返回 [{site, title, playUrl}] 候选。AI 拿到后，对感兴趣的候选可以用 web_fetch 打开 playUrl，结果里会附带"挖到的直链"(m3u8/mp4)；挖到了直链就直接加到片库让他在晚晚播放器里看，挖不到就把 playUrl 发给 pc_open / phone_open_url 在应用内浏览器里看。', { query: S('片名/剧名/关键词，如"狂飙""灵境行者""复仇者联盟"') }, ['query']),
+
   // —— 自主学习 / 知识库 ——
   F('kb_add_entry', '把一条有价值的资料存进你的本地知识库，之后聊到相关话题时你会自动检索参考。什么时候该存：a) 他让你 web_fetch 看了某个网页/文档，里面有值得长期参考的内容（比如他的项目资料、技术文档、攻略、菜谱）；b) 聊天中他告诉你一些需要长期记住的知识（比如"我这个项目用的是XX框架，部署在XX上"）；c) 你自己觉得某段对话或资料未来可能用到。不要把无关的日常闲聊存进去，只存有信息量的条目。先用 kb_list_entries 查看已有分类；category 只能传已有分类 id 或名称，不能新建，不确定就留空进入未分类。', { title: S('资料标题/一句话概括，比如"MES PLC交互点表模板"或"他的项目技术栈"，不超过 40 字'), content: S('要存的完整正文，最多 6000 字；web_fetch 返回的 text 字段直接传进来就行'), category: S('可选：已有分类 id 或精确名称；不要自己创造分类，留空为未分类'), note: S('可选的备注，比如来源网址或简短说明，不超过 100 字') }, ['title', 'content']),
   F('kb_list_entries', '查看知识库分类和条目。默认返回每条的标题、id、分类、字数、创建/更新时间和最近命中情况；可按 category（id 或名称）筛选、按 query 搜索标题和正文，或传 id 查看某条完整正文。判断资料是否过时：daysSinceAdded > 30 且 daysSinceLastHit 也 > 14。清理或整理前先查看，不要凭标题瞎删。', { category: S('可选：分类 id 或精确名称；不传查看全部'), query: S('可选：搜索标题或正文的关键词'), id: S('可选：条目 id，传入后返回这一条的正文和元数据') }),
@@ -162,7 +191,7 @@ export function setUiToolHandler(fn) { uiToolCb = fn; }
 function devTools() {
   if (!sysOpsEnabled()) return [];
   if (isElectron) return PC_TOOLS;
-  if (isCapApp && nativeBridge) return PHONE_TOOLS;
+  if (isPhoneApp && nativeBridge) return PHONE_TOOLS;
   return [];
 }
 
@@ -185,8 +214,131 @@ export function codeContextBlock() {
   } catch { return ''; }
 }
 
+// ---------- MCP 动态工具 ----------
+let mcpToolCache = [];
+let mcpRefreshPromise = null;
+
+/** 桌面端连接配置：优先用 DeviceLink 已配对地址（手机端），回退到手动配置（localStorage） */
+function getDesktopPeer() {
+  try {
+    // 方式 A：从 DeviceLink 已配对信息拿（手机端原生 bridge 存了 host + port）
+    // Android 端 linkStatus() 会返回 host/port，但 JS 侧只能读到 link.js 的 wrapper
+    // 这里直接读 localStorage 里 link 模块存的 host/port
+    const linkHost = localStorage.getItem('linkHost');
+    const linkPort = localStorage.getItem('linkPort');
+    if (linkHost) {
+      let url = `http://${linkHost}:${linkPort || 47820}`;
+      return { url, token: '' };
+    }
+    // 方式 B：手动配置（web 端或 link 不可用时）
+    const raw = localStorage.getItem('wwp-rpc-desktop');
+    if (!raw) return null;
+    const cfg = JSON.parse(raw);
+    if (!cfg || !cfg.url) return null;
+    let url = cfg.url.trim();
+    if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+    return { url: url.replace(/\/$/, ''), token: cfg.token || '' };
+  } catch { return null; }
+}
+
+export function setDesktopPeer(url, token = '') {
+  if (!url) { localStorage.removeItem('wwp-rpc-desktop'); localStorage.removeItem('linkHost'); localStorage.removeItem('linkPort'); return null; }
+  let clean = url.trim();
+  if (!/^https?:\/\//i.test(clean)) clean = 'http://' + clean;
+  try {
+    const u = new URL(clean);
+    localStorage.setItem('linkHost', u.hostname);
+    localStorage.setItem('linkPort', u.port || '47820');
+  } catch {}
+  localStorage.setItem('wwp-rpc-desktop', JSON.stringify({ url: clean.replace(/\/$/, ''), token: String(token || '') }));
+  refreshMcpTools().catch(() => {});
+  return cfg;
+}
+
+async function fetchFromDesktop(path, opts = {}) {
+  const peer = getDesktopPeer();
+  if (!peer) throw new Error('no-desktop-peer');
+  const url = `${peer.url}${path}`;
+  const headers = { 'Content-Type': 'application/json' };
+  if (peer.token) headers['Authorization'] = `Bearer ${peer.token}`;
+  const res = await fetch(url, {
+    method: opts.method || 'GET',
+    headers: { ...headers, ...opts.headers },
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
+  });
+  if (!res.ok) throw new Error(`http-${res.status}`);
+  return res.json();
+}
+
+export async function refreshMcpTools() {
+  if (mcpRefreshPromise) return mcpRefreshPromise; // 去重
+  mcpRefreshPromise = (async () => {
+    try {
+      if (isElectron && window.wanwanDesktop?.mcp) {
+        // 原生桌面端：走 IPC
+        const r = await window.wanwanDesktop.mcp('list-tools');
+        mcpToolCache = Array.isArray(r) ? r : (r && r.ok && Array.isArray(r.tools)) ? r.tools : [];
+      } else {
+        // 手机/纯 Web 端：走 DeviceLinkServer（如果 link 已配对或手动配置了 peer）
+        const peer = getDesktopPeer();
+        if (!peer) { mcpToolCache = []; return []; }
+        const r = await fetchFromDesktop('/v1/mcp/tools');
+        mcpToolCache = (r && Array.isArray(r.tools)) ? r.tools : [];
+      }
+    } catch (e) {
+      console.warn('[MCP] refresh failed:', e.message);
+      mcpToolCache = [];
+    }
+    finally { mcpRefreshPromise = null; }
+    return mcpToolCache;
+  })();
+  return mcpRefreshPromise;
+}
+
+export function mcpStatus() {
+  return { count: mcpToolCache.length, desktopPeer: !!getDesktopPeer() };
+}
+// 应用启动后异步刷新一次 MCP 工具缓存（所有端都可能通过桌面 peer 用 MCP）
+refreshMcpTools().catch(() => {});
+
+// 把 MCP 的 JSON Schema 转成工具参数定义（简化版：只解析最常见的 object → properties → type/description）
+function mcpSchemaToParams(inputSchema) {
+  if (!inputSchema || typeof inputSchema !== 'object') return {};
+  const out = {};
+  const props = inputSchema.properties || {};
+  for (const [k, v] of Object.entries(props)) {
+    const type = v.type === 'array' ? 'array'
+      : v.type === 'number' || v.type === 'integer' ? 'number'
+      : v.type === 'boolean' ? 'boolean'
+      : v.type === 'object' ? 'object'
+      : 'string';
+    const desc = v.description ? String(v.description).slice(0, 400) : '';
+    if (v.enum) {
+      out[k] = { type, description: desc, enum: v.enum };
+    } else if (v.items) {
+      out[k] = { type, description: desc, items: { type: v.items.type || 'string' } };
+    } else {
+      out[k] = { type, description: desc };
+    }
+  }
+  return out;
+}
+
 export function getTools() {
   const tools = UI_TOOLS.concat(devTools(), codeTools());
+  // MCP 动态工具缓存 + 文件上传工具（非桌面端也能通过桌面 peer 用）
+  if (mcpToolCache.length || getDesktopPeer()) {
+    tools.push(F('upload_to_desktop',
+      '把 base64 编码的文件内容上传到桌面端晚晚的临时目录，返回桌面上的绝对路径。之后把这个路径传给 MCP Excel 工具调用（如 inspect_table/sort_table）。在手机端或 Web 端需要让桌面晚晚帮忙处理 Excel 时，先让用户把文件用微信/QQ/云盘发给你，然后调用本工具上传。',
+      {
+        filename: S('文件名，保留后缀如 data.xlsx / report.csv'),
+        data: S('文件内容，base64 编码后的字符串（不要带 data: 前缀）'),
+      }, ['filename', 'data']));
+  }
+  for (const t of mcpToolCache) {
+    tools.push(F(t.name, t.description, mcpSchemaToParams(t.inputSchema), Object.keys(t.inputSchema?.properties || {}).filter(k => t.inputSchema?.required?.includes(k) || false)));
+  }
   if (skills.skillsCatalog().length) {
     tools.push(F('use_skill', '读取一个已启用技能的完整 SKILL.md 说明。可用技能的名称和简介在系统提示的【可用技能】列表中；当任务符合某个技能描述，或用户明确要求使用该技能时调用。返回的是操作规范与知识，不会执行脚本或获得额外权限。', {
       name: S('技能名称，必须与【可用技能】列表中的 name 完全一致；同一个技能读取一次即可'),
@@ -342,6 +494,10 @@ async function phoneScreenshot() {
 }
 
 // ---------- 网页/搜图工具实现（全平台可用，桌面/手机走原生网络层，网页端有代理兜底） ----------
+
+/** 聚合影视站主机名单：打开这些站时自动尝试挖 m3u8/mp4 直链 */
+const MEDIA_SITE_HOSTS = /fofoyy\.com|nnyy\.in|nbyy\.cc|ddys\.(io|so|lol|homes|beauty)/i;
+
 async function webFetchTool(args) {
   const url = String(args.url || '').trim();
   if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'bad-url', note: 'url 必须是完整的 http(s) 链接' };
@@ -350,7 +506,18 @@ async function webFetchTool(args) {
     const title = pageTitle(raw);
     const text = htmlToText(raw, 8000);
     if (!text) return { ok: false, error: 'empty-page', note: '页面打开了但没读到正文内容' };
-    return { ok: true, title, text, note: text.length >= 8000 ? '内容较长，已截断到 8000 字' : '' };
+    const out = { ok: true, title, text, note: text.length >= 8000 ? '内容较长，已截断到 8000 字' : '' };
+    // 聚合影视站：顺手挖真实播放直链（桌面/手机端 getText 拿完整 HTML，纯 Web 端走 jina.ai 代理时挖不到，返回 []）
+    if (MEDIA_SITE_HOSTS.test(url)) {
+      const streams = extractStreamUrls(raw);
+      if (streams.length) {
+        out.streams = streams;
+        out.note += `；挖到 ${streams.length} 条直链：m3u8=${streams.filter(u => /\.m3u8/i.test(u)).length} 条，mp4=${streams.filter(u => /\.mp4/i.test(u)).length} 条。调用 video-player 模块把 m3u8/mp4 加进片库，或让 pc_open / phone_open_url 在应用内浏览器里打开原始播放页`;
+      } else {
+        out.note += '；这是聚合影视站页面，但没挖到直链（播放器可能由浏览器里的 JS 动态加载，需在应用内浏览器看）。让 pc_open / phone_open_url 直接打开这个播放页';
+      }
+    }
+    return out;
   } catch (e) {
     return { ok: false, error: 'fetch-failed', note: '这个网页打不开（可能被反爬或网络限制），如实告诉用户，别编内容' };
   }
@@ -382,6 +549,25 @@ async function searchImagesTool(args) {
     return { ok: true, count: results.length, results, note: '挑一张最合适的，把它的 url 传给 find_new_outfit 或 find_new_scene 就能入库换装（用户预览确认后生效）' };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e), note: '没搜到相关图片，换个关键词再试或如实告诉用户' };
+  }
+}
+
+async function searchMediaSiteTool(args) {
+  const query = String(args.query || '').trim();
+  if (!query) return { ok: false, error: 'empty-query' };
+  try {
+    const results = await _searchMediaSite(query);
+    if (!results.length) {
+      return { ok: true, count: 0, results: [], note: '四个聚合站都没搜到关键词相关的结果（可能是静态 HTML 里没渲染，也可能关键词不对）。建议换关键词试试，或直接让用户打开 fofoyy.com / nnyy.in / nbyy.cc / ddys.io 在应用内浏览器里找。' };
+    }
+    return {
+      ok: true,
+      count: results.length,
+      results,
+      note: '挑一个候选，对它的 playUrl 调用 web_fetch 打开——web_fetch 会自动尝试挖 m3u8/mp4 直链并附在 streams 字段里。挖到了直链就用 add_to_library 加进片库让他在晚晚播放器里看；挖不到就把 playUrl 发给 pc_open / phone_open_url 在应用内浏览器里看。',
+    };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e), note: '聚合站搜索失败。可能是网络/VPN 问题或 ddys 需要科学上网。如实告诉用户，别编结果' };
   }
 }
 
@@ -420,10 +606,53 @@ export async function execTool(name, args = {}) {
     if (name === 'web_fetch') return JSON.stringify(await webFetchTool(args));
     if (name === 'search_images') return JSON.stringify(await searchImagesTool(args));
     if (name === 'search_videos') return JSON.stringify(await searchVideosTool(args));
+    if (name === 'search_media_site') return JSON.stringify(await searchMediaSiteTool(args));
+    // 手机/纯 Web 端把文件上传到桌面端（通过桌面 RPC Server 的 /upload endpoint）
+    if (name === 'upload_to_desktop') {
+      const filename = String(args.filename || 'file').replace(/[\\/:*?"<>|]/g, '_');
+      const data = String(args.data || '');
+      if (!data) return JSON.stringify({ ok: false, error: 'no-data', note: '请先让用户把文件发给你（微信/QQ/云盘下载后读取为 base64），再上传。' });
+      if (isElectron) {
+        // 桌面端本地不需要"上传"概念，直接返回原路径（让 AI 直接用）
+        return JSON.stringify({ ok: true, path: filename, note: '桌面端本地运行，文件路径请直接用原文件路径。' });
+      }
+      try {
+        const r = await fetchFromDesktop('/v1/mcp/upload', { method: 'POST', body: { filename, data, encoding: 'base64' } });
+        if (r && r.ok) return JSON.stringify(r);
+        return JSON.stringify({ ok: false, error: r?.error || 'upload-failed' });
+      } catch (err) {
+        return JSON.stringify({ ok: false, error: 'upload-network-error', note: `无法连接桌面端（${getDesktopPeer()?.url || '未配置'}）：${err.message}。确认桌面晚晚开着、RPC Server 已启动、同一 WiFi。` });
+      }
+    }
+    // MCP 动态工具：按名称在缓存里查找，找到就转发到对应 MCP Server
+    const mcpTool = mcpToolCache.find(t => t.name === name);
+    if (mcpTool) {
+      let r;
+      if (isElectron && window.wanwanDesktop?.mcp) {
+        // 原生桌面端：直接 IPC
+        r = await window.wanwanDesktop.mcp('call', { serverId: mcpTool.mcpServerId, toolName: name, arguments: args });
+      } else {
+        // 手机/纯 Web 端：转发到 DeviceLinkServer 的 /v1/mcp/call
+        try {
+          r = await fetchFromDesktop('/v1/mcp/call', { method: 'POST', body: { tool: name, serverId: mcpTool.mcpServerId, args } });
+        } catch (err) {
+          return JSON.stringify({
+            ok: false, error: 'desktop-rpc-failed',
+            note: `手机端无法连接到桌面晚晚（${getDesktopPeer()?.url || '未配置'}）。请确认：① 桌面晚晚开着 ② 设置里开启了 RPC Server ③ 手机和电脑同一 WiFi ④ token 正确。错误：${err.message}`,
+          });
+        }
+      }
+      if (!r || !r.ok) {
+        return JSON.stringify({ ok: false, error: r?.error || 'mcp-call-failed', note: 'MCP 工具调用失败。可能是对应的 MCP Server 没启动、崩溃了，或网络/命令有问题。可在设置 → MCP 工具里检查状态，或稍后重试。' });
+      }
+      const payload = r.text || (r.other ? JSON.stringify(r.other) : '');
+      const extra = r.other && r.text ? `\n\n(附带其他返回类型：${JSON.stringify(r.other).slice(0, 500)})` : '';
+      return JSON.stringify({ ok: true, text: payload + extra, source: `MCP/${mcpTool.mcpServerName}` });
+    }
     if (!sysOpsEnabled()) return JSON.stringify({ ok: false, error: 'sysops-disabled', note: '用户在设置里关闭了系统操作能力，温柔地告诉他去设置里打开' });
     const onPc = name.startsWith('pc_'), onPhone = name.startsWith('phone_');
     if (onPc && !isElectron) return JSON.stringify({ ok: false, error: 'wrong-device', note: '当前不在电脑桌面版上，没有电脑操作权限。告诉用户你现在做不到，不要假装完成。' });
-    if (onPhone && !(isCapApp && nativeBridge)) return JSON.stringify({ ok: false, error: 'wrong-device', note: '当前不在安卓 App 上，没有手机操作权限。告诉用户你现在做不到，不要假装完成。' });
+    if (onPhone && !(isPhoneApp && nativeBridge)) return JSON.stringify({ ok: false, error: 'wrong-device', note: '当前不在安卓 App 上，没有手机操作权限。告诉用户你现在做不到，不要假装完成。' });
     if (!onPc && !onPhone) return JSON.stringify({ ok: false, error: 'unknown-tool' });
 
     if (RISKY.has(name)) {
@@ -480,7 +709,7 @@ export function systemPromptBlock(toolsEnabled = true) {
 **code_propose_change 默认只创建待确认 diff，不代表已经写入。** status=pending 时要说“我改好了提案，你在差异里点接受才会写入”，不能说“已经改完/已修复”；只有 status=applied 才可以说已写入。用户拒绝后不要换工具绕开。冲突、零/多匹配时重新读取最新内容，不要盲目重试同一片段。
 code_run_command 每次都会由用户在原生弹窗确认完整命令；被拒绝就停止，不换命令绕过。执行后如实报告退出码和错误，不编造测试通过。命令不是安全沙箱，不要建议或执行破坏性、提权、来路不明的命令。复杂调试可 code_open_ide 打开 Trae/VS Code。
 ${codeContextBlock()}` : '';
-  const mediaBlock = mediaContextBlock();
+  const mediaBlock = mediaContextBlock() + videoContextBlock() + browserContextBlock();
   const kbSection = kbAutoLearnEnabled() ? `【知识库 · 你的长期记忆库】你有一个本地知识库，里面存的资料会在你每次回答问题前自动检索，作为参考注入进来（system prompt 里的「知识库检索结果」块）。你可以主动管理它：
 - kb_add_entry：把一条有价值的资料存进去。**值得存的场景**：a) 他让你 web_fetch 看了某个网页/文档，里面有长期参考价值的内容（项目资料、技术文档、攻略、菜谱、论文）；b) 聊天中他提到需要长期记住的知识点（比如"我这个项目用的是 XX 框架"、"我们公司 MES 系统 PLC 交互规范是 XXX"）；c) 你发现某个话题他问过不止一次、未来大概率还会问。**不要存**：日常闲聊、情绪表达、无关的琐事。title 要能让人一眼知道这是什么（比如"MES PLC 交互点表模板"），content 传正文（web_fetch 返回的 text 直接传）。添加前可先 kb_list_entries 看已有分类；category 只能选已有分类，不能新建，拿不准就留空。
 - kb_list_entries：查看分类和条目。每条会显示分类、daysSinceAdded（存了多少天）和 daysSinceLastHit（最近一次被检索命中是多少天前，null 表示从未被用到过）。可按 category 筛选、query 搜索，或传 id 查看正文。
@@ -550,5 +779,20 @@ ${kbSection}`;
 - 工具返回 ok:false 时如实告诉用户没做成和原因，绝不假装完成。
 - 安卓是非 root 普通应用，权限有上限：不能静默卸载/安装（要走系统确认框）、不能直接开关 WiFi/蓝牙（只能 phone_settings 打开设置页）、force_stop 只能杀后台进程。做不到时如实说明，别承诺 root 级能力。
 - 录音是成对的：先 record_start，等用户说停或合适时机再 record_stop 拿到文件。
-- 不做危险操作：不删系统文件、不改注册表、不格式化、不执行来路不明的命令；卸载/结束进程只针对用户明确点名的目标。`;
+- 不做危险操作：不删系统文件、不改注册表、不格式化、不执行来路不明的命令；卸载/结束进程只针对用户明确点名的目标。
+
+【常用影视 / 内容站 · 网址映射】当他只说短名、别称或"片源"名、没说完整网址时，用下面的映射直接打开：
+- fofoyy / fofo → https://www.fofoyy.com/
+- nnyy → https://nnyy.in/
+- nbyy → https://www.nbyy.cc/
+- ddys → https://ddys.io/
+- 爱奇艺 / iqiyi → https://www.iqiyi.com/
+- 优酷 / youku → https://www.youku.com/
+- 腾讯视频 / vqq / 腾讯 → https://v.qq.com/
+- 芒果 / mgtv → https://www.mgtv.com/
+- 搜狐 / sohu → https://tv.sohu.com/
+- B站 / bilibili → https://www.bilibili.com/
+- 抖音 / douyin → https://www.douyin.com/
+
+用户说"去 XX 看 XX""打开 XX""XX 片源""XX 在哪看""XX 网站"这类话时，直接把上面的网址传给 pc_open（电脑）或 phone_open_url（手机），在应用内浏览器打开。如果映射表里没有他说的站，但名字听起来是影视/内容站，可以先试试 https://www.{名字}.com/，或者用 web_fetch 搜一下确认正确网址后再打开；如实报告能不能打开，别编内容。`;
 }
