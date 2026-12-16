@@ -81,7 +81,7 @@
 </header>
 
 <div class="kpi">
-  <div><b>7 → 4</b><span>主界面可见入口（移动端）<br>桌面端另留「放到桌面」1 个</span></div>
+  <div><b>7 → 5</b><span>主界面可见入口（移动端：铃铛 + 聊天 / 换装 / 投喂 / 更多）<br>桌面端另留「放到桌面」胶囊，共 6 个</span></div>
   <div><b>5517px → 1072px</b><span>设置页最长滚动距离<br>（约 7 屏 → 最长 1.4 屏，多数分区 1 屏）</span></div>
   <div><b>10 → 9</b><span>设置页分区，改为逐个分区进入<br>（不再一条长页平铺）</span></div>
   <div><b>9 → 7</b><span>聊天「＋」面板条目<br>（移出两个与设置重复的状态开关）</span></div>
@@ -165,9 +165,9 @@
 
 <h3>主界面（mobile + 桌面窗口通用）</h3>
 <ul>
-  <li>顶栏只保留时间信息；桌面端保留「放到桌面」胶囊（窗口形态，桌面特有，高频）。</li>
+  <li>顶栏只保留时间信息，右侧只放<b>一个铃铛</b>（用户第二轮要求）：角标直接显示下一条提醒的时间（如 <code>22:40</code>），没有定时提醒但有一次性的则显示条数；点击直达提醒列表。桌面端把铃铛放在「放到桌面」胶囊右侧。</li>
   <li>底部 dock 固定 4 项：<b>聊天 · 换装 · 投喂 · 更多</b>。小窗模式移入「更多」。</li>
-  <li>「更多」在 4 个端上都是同一位置，不再有右上角图标入口。</li>
+  <li>「更多」里保留提醒入口作为次级入口（显示下一条提醒摘要）。</li>
 </ul>
 
 <h3>「更多」= 功能中心</h3>
@@ -196,7 +196,7 @@
   <tr><td>换装</td><td>dock 第 2 位</td><td>dock 第 2 位</td><td class="good">不变</td></tr>
   <tr><td>投喂</td><td>dock 第 3 位</td><td>dock 第 3 位</td><td class="good">不变</td></tr>
   <tr><td>更多 / 功能中心</td><td>顶栏 ⋯</td><td>dock 第 4 位</td><td>挪到拇指更容易够到的位置</td></tr>
-  <tr><td>提醒与时间表</td><td>顶栏铃铛</td><td>更多 › 常用 › 提醒与时间表</td><td>图标换成语义明确的列表行，并显示下一条</td></tr>
+  <tr><td>提醒与时间表</td><td>顶栏铃铛（无角标、死状态）</td><td>顶栏铃铛（角标显示下一条时间 / 待办条数）+ 更多 › 常用（次级）</td><td>直达列表；行内点击编辑、左滑或长按删除</td></tr>
   <tr><td>陪伴 · 听歌看剧</td><td>更多 ›「陪伴 · 一起听歌 / 看剧」按钮</td><td>更多 › 常用</td><td>升到常用组，摘要显示播放状态</td></tr>
   <tr><td>晚晚的柜子</td><td>更多 › 按钮</td><td>更多 › 常用</td><td>摘要显示件数</td></tr>
   <tr><td>小窗模式</td><td>dock 第 4 位</td><td>更多 › 常用（移动端）</td><td>窗口形态属低频，让出 dock 位；桌面端不需要，直接不显示</td></tr>
@@ -277,7 +277,7 @@
 <h3>改动文件</h3>
 <table>
   <tr><th>文件</th><th>改动</th></tr>
-  <tr><td><code>index.html</code></td><td>顶栏移除提醒 / 更多按钮；dock 改为 聊天·换装·投喂·更多；样式与脚本版本号 +1</td></tr>
+  <tr><td><code>index.html</code></td><td>顶栏移除「更多」，保留「放到桌面」并新增铃铛（第二轮）；dock 改为 聊天·换装·投喂·更多；样式与脚本版本号 +1</td></tr>
   <tr><td><code>styles.css</code></td><td>新增 <code>.menu-group / .menu-card / .menu-row / .menu-ico / .menu-txt</code> 列表样式、<code>.set-pane</code> 分区显隐、<code>.sheet-back</code> 返回键、<code>.about-fold</code> 折叠区、<code>.sheet-actions.wrap</code> 2 列按钮；页头改为 flex 以容纳返回键</td></tr>
   <tr><td><code>src/main.js</code></td><td>「更多」重写为分组功能中心；设置页按 <code>data-pane</code> 拆成 9 个分区并在同一 sheet 内切换；新增 <code>SETTINGS_PANES / showSettingsPane / setSheetBack / menuRow</code> 等；提示音、自主学习、写小游戏、放回原位、清空提醒状态迁位；聊天「＋」精简；<code>openSheet</code> 支持原地换内容并同步 <code>chat-open</code> 状态</td></tr>
   <tr><td><code>assets3d/pet.js</code></td><td>按仓库约定用 <code>npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife</code> 重新生成，未手改产物</td></tr>
@@ -290,6 +290,37 @@
   <li>移动端在 390×844 与 360×640 两种宽度验证；桌面在 1440×900 验证（窗口模式 + 工具栏抽屉）。</li>
   <li>未改动：桌宠 / 悬浮窗圆形按钮菜单、小窗模式面板、提醒的全部能力、所有设置项本身（仅位置变化）。</li>
 </ul>
+
+<h2>七、第二轮：提醒入口前置（顶栏铃铛）</h2>
+<p>第一轮把提醒收进「更多」后，实际高频的「看一眼 / 改一条 / 删一条」多了一次跳转。这一轮把铃铛放回顶栏右侧，但只加这一个控件。</p>
+<ul>
+  <li><b>角标 = 状态</b>：有下一条定时提醒时显示时间（<code>22:40</code>）；只有一次性提醒时显示条数（<code>2</code>）；每日提醒关掉且没有一次性提醒时角标隐藏。角标随提醒改动、开关切换、定时 tick 自动刷新。</li>
+  <li><b>点击直达列表</b>：铃铛直接打开提醒页，不再经过「更多」；「更多 › 常用 › 提醒与时间表」保留为次级入口，并继续显示下一条提醒的摘要。</li>
+  <li><b>编辑</b>：点列表任意一行，下方表单自动填入该条的时间 / 称呼 / 台词 / 动作，改完保存即覆盖原条目（原逻辑已支持，本次补上可发现性提示）。</li>
+  <li><b>删除</b>：新增左滑删除（拖动超过 72px 松手即删，带滑出动画）与长按删除（650ms 后二次确认）。纵向滑动仍然交给列表滚动，不会误触；行尾原来的 ✕ 按钮保留。</li>
+  <li><b>顺带修掉遮挡</b>：提醒页打开时不再启用「人物 peek 浮在抽屉上」的样式，标题与首行不再被人物挡住。</li>
+</ul>
+
+<div class="shots">
+  <figure class="shot"><img src="after-home-mobile.png" alt="移动端顶栏铃铛"><figcaption><b>移动端</b>：顶栏右侧只有铃铛，角标 <code>22:40</code> 是下一条提醒</figcaption></figure>
+  <figure class="shot"><img src="after-bell-remind-mobile.png" alt="移动端提醒列表"><figcaption><b>点击后直达列表</b>：点一行编辑、左滑 / 长按删除，标题不再被遮挡</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="after-home-desktop.png" alt="桌面端顶栏铃铛"><figcaption><b>桌面端</b>：「放到桌面」胶囊右侧是铃铛 + 角标，顶栏没有其它新增控件</figcaption></figure>
+  <figure class="shot"><img src="after-bell-remind-desktop.png" alt="桌面端提醒抽屉"><figcaption>桌面端点击后为右侧抽屉，行内同样支持点行编辑 / 左滑或长按删除</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="after-bell-swipe-mobile.png" alt="左滑删除后的列表"><figcaption>左滑删除 22:40「洗漱」后：列表少一条，角标自动变成下一条 <code>23:30</code></figcaption></figure>
+  <figure class="shot"><img src="after-more-mobile.png" alt="更多里的次级提醒入口"><figcaption>「更多 › 常用 › 提醒与时间表」保留为次级入口</figcaption></figure>
+</div>
+
+<h3>第二轮改动点</h3>
+<table>
+  <tr><th>位置</th><th>改动</th></tr>
+  <tr><td><code>index.html</code></td><td>顶栏 <code>.top-actions</code> 内新增 <code>#bellBtn</code>（铃铛图标 + <code>#bellBadge</code> 角标），未增加任何其它控件；<code>pet.js?v=79</code></td></tr>
+  <tr><td><code>styles.css</code></td><td>新增 <code>.bell-badge</code>（时间 / 条数角标）、<code>.sched li</code> 的滑动与滑出过渡、<code>.sched-hint</code> 操作提示</td></tr>
+  <tr><td><code>src/main.js</code></td><td>新增 <code>updateBellBadge()</code>（并在 <code>tickTopBar</code>、<code>saveReminders</code>、<code>saveOneShots</code>、提醒开关处调用）；<code>bind('#bellBtn', openSchedule)</code>；<code>renderSchedItems</code> 内新增指针手势（横滑删除 + 长按删除，纵向滚动不接管）；提醒页不启用 peek</td></tr>
+</table>
 
 <footer>
   本轮只调整信息架构与呈现层级，功能集合与数据存储逻辑未变；如需继续收敛，可以考虑把「界面与背景 / 天气与场景」合并成「外观」，或把「连接与同步」并入「AI 模型」页尾。

@@ -88,6 +88,7 @@ let REMINDERS = (() => {
 function saveReminders() {
   store.set('reminders', JSON.stringify(REMINDERS));
   syncRemindersToNative();
+  updateBellBadge();
 }
 
 function syncRemindersToNative() {
@@ -1230,6 +1231,7 @@ let ONE_SHOTS = (() => {
 function saveOneShots() {
   store.set('oneShots', JSON.stringify(ONE_SHOTS));
   syncRemindersToNative();
+  updateBellBadge();
 }
 
 function addOneShot(at, msg) {
@@ -1316,7 +1318,7 @@ function openSheet(title, html, cls = '') {
   };
   // 聊天/全屏/换装页 pet 位置不变（本身 dock 上方小卡或页面已遮住），其他弹层让 pet peek 到左边避让
   const hidePetForMore = cls.includes('more-sheet');
-  $('#pet').classList.toggle('peek', !hidePetForMore && !cls.includes('chat-sheet') && !cls.includes('full-sheet') && !cls.includes('outfit-sheet') && cls && !DESKTOP_APP);
+  $('#pet').classList.toggle('peek', !hidePetForMore && !cls.includes('chat-sheet') && !cls.includes('full-sheet') && !cls.includes('outfit-sheet') && !cls.includes('schedule-sheet') && cls && !DESKTOP_APP);
   document.body.classList.toggle('more-open', hidePetForMore);
   document.body.classList.add('sheet-open');
   document.body.classList.remove('full-open');
@@ -3356,6 +3358,22 @@ function upcoming() {
     .sort((a, b) => a.mm - b.mm);
 }
 
+// 顶栏铃铛角标：优先显示下一条提醒的时间；只有一次性提醒时显示条数
+function updateBellBadge() {
+  const el = $('#bellBadge');
+  if (!el) return;
+  const on = store.get('remindOn', true);
+  const next = on ? upcoming()[0] : null;
+  const ones = ONE_SHOTS.filter(o => o.at > Date.now()).length;
+  let text = '';
+  if (next) text = next.t;
+  else if (ones) text = String(ones);
+  el.textContent = text;
+  el.hidden = !text;
+  el.classList.toggle('count', !next && !!ones);
+  el.title = next ? `下一条提醒 ${next.t} · ${next.title}` : (ones ? `${ones} 个一次性提醒` : '没有待办的提醒');
+}
+
 function openSchedule() {
   const on = store.get('remindOn', true);
   openSheet('提醒', `
@@ -3364,6 +3382,7 @@ function openSchedule() {
       <label class="switch"><input type="checkbox" id="remindSwitch" ${on ? 'checked' : ''}><i></i></label>
     </div>
     <ul class="sched" id="schedList"></ul>
+    <p class="sheet-sub sched-hint">点一行改内容；左滑或长按可以删掉这一条。</p>
     <div class="sched-form" id="schedForm" hidden>
       <div class="sf-row">
         <input type="time" id="sfTime" class="sf-time" value="12:00">
@@ -3425,6 +3444,7 @@ function openSchedule() {
   $('#remindSwitch').onchange = e => {
     store.set('remindOn', e.target.checked);
     syncRemindersToNative();
+    updateBellBadge();
     toast(e.target.checked ? '提醒已开' : '提醒已关');
   };
   $('#testRemind').onclick = () => fireReminder(REMINDERS.find(r => r.on !== false) || REMINDERS[0], true);
@@ -3480,6 +3500,64 @@ function openSchedule() {
         $('#sfAction').value = r.action || 'voice';
         form.hidden = false;
       };
+    });
+
+    // 左滑 / 长按删除：横向拖动才接管，纵向仍交给列表滚动
+    let pressTimer = 0;
+    const deleteAt = i => {
+      if (!REMINDERS[i]) return;
+      REMINDERS.splice(i, 1);
+      saveReminders();
+      closeForm();
+      renderSchedItems();
+      toast('已删除');
+    };
+    $('#schedList').querySelectorAll('li[data-i]').forEach(li => {
+      const i = Number(li.dataset.i);
+      let sx = 0, sy = 0, dx = 0, dragging = false, decided = false;
+      const stopPress = () => { clearTimeout(pressTimer); pressTimer = 0; };
+      li.addEventListener('pointerdown', e => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        if (e.target.closest('input, button, .switch')) return;
+        sx = e.clientX; sy = e.clientY; dx = 0; dragging = true; decided = false;
+        stopPress();
+        pressTimer = setTimeout(() => {
+          pressTimer = 0;
+          if (!dragging || decided) return;
+          dragging = false;
+          const r = REMINDERS[i];
+          if (r && confirm(`删掉「${r.title}」这条提醒？`)) deleteAt(i);
+        }, 650);
+      });
+      li.addEventListener('pointermove', e => {
+        if (!dragging) return;
+        const mx = e.clientX - sx, my = e.clientY - sy;
+        if (!decided) {
+          if (Math.abs(mx) < 6 && Math.abs(my) < 6) return;
+          decided = true;
+          stopPress();
+          if (Math.abs(my) >= Math.abs(mx)) { dragging = false; return; } // 判定为纵向滚动
+          li.classList.add('swiping');
+          try { li.setPointerCapture(e.pointerId); } catch {}
+        }
+        dx = Math.min(0, mx);
+        li.style.transform = `translateX(${Math.max(dx, -110)}px)`;
+      });
+      const endDrag = () => {
+        stopPress();
+        if (!dragging) { li.style.transform = ''; li.classList.remove('swiping'); return; }
+        dragging = false;
+        li.classList.remove('swiping');
+        if (dx < -72) {
+          li.classList.add('swipe-out');
+          setTimeout(() => deleteAt(i), 170);
+          return;
+        }
+        li.style.transform = '';
+      };
+      li.addEventListener('pointerup', endDrag);
+      li.addEventListener('pointercancel', endDrag);
+      li.addEventListener('pointerleave', () => { if (dragging) endDrag(); });
     });
   };
   renderSchedItems(); // 打开 sheet 时立即填充列表（之前漏了这行，导致塌缩）
@@ -4077,6 +4155,7 @@ function tickTopBar() {
     }
   }
 
+  updateBellBadge();
   if (document.body.classList.contains('mini-mode')) renderToday();
 }
 
@@ -4322,6 +4401,7 @@ function bindGlobalControls() {
     el.onclick = fire;
     el.addEventListener('touchend', fire, { passive: false });
   };
+  bind('#bellBtn', () => openSchedule());
   bind('#moreBtn', () => openMore());
   // dock 按钮：回到弹窗式
   bind('#chatBtn', () => openChat());
