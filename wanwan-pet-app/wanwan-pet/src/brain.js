@@ -35,8 +35,14 @@ export function normalizeProfile(p) {
     const n = Number.parseInt(v, 10);
     return Number.isFinite(n) ? Math.max(0, Math.min(max, n)) : fallback;
   };
+  // provider: 默认自动检测；用户明确设置了就尊重
+  let provider = p.provider;
+  if (provider !== 'google' && provider !== 'google-interactions' && provider !== 'openai') {
+    provider = detectProvider(p);
+  }
   return {
     ...p,
+    provider,
     local,
     caps: {
       image: has('image') ? oldCaps.image : guessed.image,
@@ -90,6 +96,261 @@ export function getProfiles() {
     store.set('profiles', list);
   }
   return migrateQwenLocalDefaults(list.map(normalizeProfile));
+}
+
+/**
+ * 设置页「快速导入」预设服务商。选服务商 → 选模型 → 填 Key 即可。
+ * 全部走 OpenAI 兼容 /chat/completions 协议（除 Google 原生 API）。
+ * models 数组为该服务商常用模型的推荐列表；用户也可手动填写列表外的模型 ID。
+ */
+export const PRESET_PROVIDERS = [
+  // —— 国内主流云服务商 ——
+  {
+    id: 'deepseek',
+    label: 'DeepSeek（深度求索）',
+    hint: '官网 platform.deepseek.com 免费额度充足',
+    provider: 'openai',
+    base: 'https://api.deepseek.com/v1',
+    models: [
+      'deepseek-chat',
+      'deepseek-reasoner',
+    ],
+    caps: { image: false, video: false, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+  {
+    id: 'zhipu',
+    label: '智谱 AI（GLM）',
+    hint: 'open.bigmodel.cn 申请 Key · 国产大模型',
+    provider: 'openai',
+    base: 'https://open.bigmodel.cn/api/paas/v4',
+    models: [
+      'glm-5',
+      'glm-5-plus',
+      'glm-4v',
+      'glm-4-flash',
+      'glm-4-air',
+      'glm-4-long',
+      'embedding-3',
+    ],
+    caps: { image: true, video: false, file: true, tools: true, memory: true },
+    embedModel: 'embedding-3',
+  },
+  {
+    id: 'kimi',
+    label: 'Moonshot Kimi（月之暗面）',
+    hint: 'platform.moonshot.cn 申请 Key · 长上下文强',
+    provider: 'openai',
+    base: 'https://api.moonshot.cn/v1',
+    models: [
+      'kimi-k2-5',
+      'kimi-k2',
+      'moonshot-v1-128k',
+      'moonshot-v1-32k',
+      'moonshot-v1-8k',
+    ],
+    caps: { image: false, video: false, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+  {
+    id: 'dashscope',
+    label: '阿里通义（DashScope）',
+    hint: 'dashscope.aliyun.com 申请 Key',
+    provider: 'openai',
+    base: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    models: [
+      'qwen-plus',
+      'qwen-turbo',
+      'qwen-max',
+      'qwen-vl-plus',
+      'qwen-vl-max',
+      'text-embedding-v3',
+    ],
+    caps: { image: true, video: false, file: true, tools: true, memory: true },
+    embedModel: 'text-embedding-v3',
+  },
+  {
+    id: 'tencent',
+    label: '腾讯混元',
+    hint: 'console.cloud.tencent.com 申请',
+    provider: 'openai',
+    base: 'https://hunyuan.tencentcloudapi.com',
+    models: [
+      'hunyuan-turbo',
+      'hunyuan-standard',
+      'hunyuan-lite',
+      'hunyuan-vision',
+    ],
+    caps: { image: true, video: false, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+  {
+    id: 'volcengine',
+    label: '火山引擎豆包（ByteDance）',
+    hint: 'console.volcengine.com/ark 申请 Key',
+    provider: 'openai',
+    base: 'https://ark.cn-beijing.volces.com/api/v3',
+    models: [
+      'doubao-seed-2-0-lite-250415',
+      'doubao-seed-2-0-250415',
+      'doubao-1.5-pro-32k-250115',
+      'doubao-1.5-pro-256k-250115',
+      'doubao-vision-pro-32k',
+    ],
+    caps: { image: true, video: false, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+  {
+    id: 'siliconflow',
+    label: '硅基流动（SiliconFlow）',
+    hint: 'siliconflow.cn 聚合多模型 · 性价比高',
+    provider: 'openai',
+    base: 'https://api.siliconflow.cn/v1',
+    models: [
+      'Qwen/Qwen2.5-7B-Instruct',
+      'Qwen/Qwen2.5-14B-Instruct',
+      'Qwen/Qwen2.5-72B-Instruct',
+      'deepseek-ai/DeepSeek-V3',
+      'deepseek-ai/DeepSeek-R1',
+      'Pro/moonshotai/Kimi-K2.5',
+      '01-ai/Yi-VL-34B',
+      'BAAI/bge-m3',
+    ],
+    caps: { image: true, video: false, file: true, tools: true, memory: true },
+    embedModel: 'BAAI/bge-m3',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter（境外聚合）',
+    hint: 'openrouter.ai 一个 Key 访问上百模型',
+    provider: 'openai',
+    base: 'https://openrouter.ai/api/v1',
+    models: [
+      'openai/gpt-4o-mini',
+      'openai/gpt-4o',
+      'anthropic/claude-3.5-sonnet',
+      'google/gemini-2.5-flash',
+      'deepseek/deepseek-chat',
+      'qwen/qwen2.5-72b-instruct',
+    ],
+    caps: { image: true, video: false, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+  {
+    id: 'google',
+    label: 'Google Gemini（原生 API · generateContent）',
+    hint: '需科学上网 · AI Studio 申请免费 Key · 老接口但仍可用',
+    provider: 'google',
+    base: 'https://generativelanguage.googleapis.com',
+    models: [
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'gemini-2.5-flash-preview-05-20',
+      'gemini-1.5-flash',
+      'gemini-1.5-pro',
+    ],
+    caps: { image: true, video: true, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+  {
+    id: 'google-interactions',
+    label: 'Google Gemini（Interactions API · 新版）',
+    hint: '需科学上网 · 2026 新接口 · 支持服务端状态和 Observable Steps',
+    provider: 'google-interactions',
+    base: 'https://generativelanguage.googleapis.com',
+    models: [
+      'gemini-3.8-flash',
+      'gemini-3.8-pro',
+      'gemini-3-flash-preview',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+    ],
+    caps: { image: true, video: true, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+  // —— 本地 / 自托管 ——
+  {
+    id: 'ollama',
+    label: 'Ollama（本地自托管）',
+    hint: 'ollama run qwen2.5 启动 · 不走外网 · 免费',
+    provider: 'openai',
+    base: 'http://127.0.0.1:11434/v1',
+    models: [
+      'qwen2.5:7b',
+      'qwen2.5:14b',
+      'qwen2.5:32b',
+      'llama3.1:8b',
+      'deepseek-r1:7b',
+      'phi3:14b',
+      'bge-m3',
+    ],
+    caps: { image: false, video: false, file: true, tools: false, memory: false },
+    embedModel: 'bge-m3',
+    local: true,
+  },
+  {
+    id: 'pocketpal',
+    label: 'PocketPal（安卓本地）',
+    hint: 'PocketPal App 启动 · 局域网访问',
+    provider: 'openai',
+    base: 'http://127.0.0.1:8080/v1',
+    models: [
+      'qwen3.5-4b',
+      'qwen3-8b',
+      'qwen2.5-7b',
+      'llama3.1-8b',
+    ],
+    caps: { image: false, video: false, file: true, tools: false, memory: false },
+    embedModel: '',
+    local: true,
+  },
+  {
+    id: 'llamacpp',
+    label: 'llama.cpp / LM Studio',
+    hint: '本机启动后监听 8080 端口',
+    provider: 'openai',
+    base: 'http://127.0.0.1:8080/v1',
+    models: [
+      '（看你本地加载的模型名）',
+    ],
+    caps: { image: false, video: false, file: true, tools: false, memory: false },
+    embedModel: '',
+    local: true,
+  },
+  // —— 通用兜底 ——
+  {
+    id: 'custom',
+    label: '自定义（OpenAI 兼容）',
+    hint: '任何走 /chat/completions 的私有部署',
+    provider: 'openai',
+    base: '',
+    models: [],
+    caps: { image: false, video: false, file: true, tools: true, memory: true },
+    embedModel: '',
+  },
+];
+
+/** 从 /models endpoint 拉取服务商的可用模型列表（如果支持）。 */
+export async function fetchRemoteModels(cfg) {
+  const p = detectProvider(cfg);
+  let url;
+  if (p === 'google') {
+    url = 'https://generativelanguage.googleapis.com/v1beta/models';
+    if (cfg.key) url += '?key=' + cfg.key;
+  } else {
+    url = cfg.base.replace(/\/+$/, '') + '/models';
+  }
+  try {
+    const headers = authHeaders(cfg);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const j = await res.json();
+    const items = p === 'google' ? (j.models || []) : (j.data || []);
+    return items.map(m => p === 'google' ? m.name.replace(/^models\//, '') : m.id).filter(Boolean);
+  } catch { return null; }
 }
 
 export function upsertProfile(input) {
@@ -348,10 +609,257 @@ function callConn(p) {
 
 export const budgetBlockedNotice = '本月付费对话请求已到上限，这次没有调用模型。可在设置 → AI 模型 → 高级设置里调整上限。';
 
+/**
+ * Provider 识别：
+ * - 'openai'                 → OpenAI 兼容协议（/chat/completions，Bearer 鉴权，messages 数组）
+ * - 'google'                 → Google generateContent API（业界通用标准，不是新的 Interactions API）
+ *                              端点：POST /v1beta/models/{model}:generateContent
+ *                              鉴权：x-goog-api-key
+ *                              请求体：{ contents: [{ role, parts: [{ text }] }], generationConfig, systemInstruction }
+ *                              响应体：{ candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason }] }
+ * - 'google-interactions'    → Google Interactions API（2026 新接口，支持 observable steps、服务端状态管理）
+ *                              端点：POST /v1beta/interactions
+ *                              鉴权：x-goog-api-key
+ *                              请求体：{ model, input: [...steps...], tools?, generationConfig?, store: false }
+ *                              响应体：{ id, steps: [...], status }
+ *                              注意：2026-05 breaking change 后，stateless 模式下要把完整历史转为 steps 数组传入 input
+ * - 自动检测：base 含 'generativelanguage.googleapis.com' 或 model 含 'gemini' 时默认 google（保守行为；需要 interactions 必须显式设 provider）
+ */
+export function detectProvider(cfg) {
+  if (cfg && cfg.provider === 'google-interactions') return 'google-interactions';
+  if (cfg && cfg.provider === 'google') return 'google';
+  if (cfg && cfg.provider === 'openai') return 'openai';
+  const base = String(cfg?.base || '').toLowerCase();
+  const model = String(cfg?.model || '').toLowerCase();
+  if (base.includes('generativelanguage.googleapis.com')) return 'google';
+  if (/^gemini[-_]/.test(model) || /google[-_]?gemini/.test(model)) return 'google';
+  return 'openai';
+}
+
 function authHeaders(cfg) {
   const h = { 'Content-Type': 'application/json' };
-  if (cfg.key) h.Authorization = 'Bearer ' + cfg.key;
+  const p = detectProvider(cfg);
+  if (p === 'google' || p === 'google-interactions') {
+    if (cfg.key) h['x-goog-api-key'] = cfg.key;
+  } else {
+    if (cfg.key) h.Authorization = 'Bearer ' + cfg.key;
+  }
   return h;
+}
+
+/** 把 OpenAI messages 数组转成 Google Interactions API 的 steps 数组（无状态模式，store=false）。
+ * 注意：system 消息 **不进 steps 数组**，要单独放到 request 顶层 system_instruction 字符串字段。 */
+function encodeInteractionsSteps(messages) {
+  const steps = [];
+  for (const m of messages) {
+    if (!m) continue;
+    const contentText = typeof m.content === 'string'
+      ? m.content
+      : Array.isArray(m.content)
+        ? m.content.map(part => part && typeof part === 'object' ? (part.text || '') : '').join('\n')
+        : String(m.content || '');
+
+    if (m.role === 'system') {
+      // system_instruction 放顶层，不做 step
+      continue;
+    }
+    if (m.role === 'tool') {
+      // 工具结果 → function_result step
+      steps.push({
+        type: 'function_result',
+        call_id: m.tool_call_id || ('tr_' + steps.length),
+        result: contentText || '（空结果）',
+      });
+      continue;
+    }
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      // 助手发出的工具调用 → function_call step（按工具个数各一个）
+      for (const tc of m.tool_calls) {
+        steps.push({
+          type: 'function_call',
+          id: tc.id || ('fc_' + steps.length),
+          name: tc.function?.name || 'unknown',
+          arguments: safeParse(tc.function?.arguments) || {},
+        });
+      }
+      // 若助手同时也输出了文本，再追加一个 model_output step
+      if (contentText) {
+        steps.push({ type: 'model_output', content: [{ type: 'text', text: contentText }] });
+      }
+      continue;
+    }
+    if (m.role === 'assistant') {
+      steps.push({ type: 'model_output', content: [{ type: 'text', text: contentText }] });
+      continue;
+    }
+    // user
+    steps.push({ type: 'user_input', content: [{ type: 'text', text: contentText }] });
+  }
+  return steps;
+}
+
+function safeParse(s) {
+  if (!s) return null;
+  try { return JSON.parse(s); } catch { return null; }
+}
+
+/** 把 OpenAI messages 数组转成 Google generateContent 的 contents 格式。 */
+function encodeRequestBody(cfg, body) {
+  const p = detectProvider(cfg);
+  if (p === 'google-interactions') {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    const steps = encodeInteractionsSteps(msgs);
+    // 从 messages 里抽 system 消息 → 顶层 system_instruction (纯字符串,不是 content 数组)
+    const systemText = msgs
+      .filter(m => m && m.role === 'system')
+      .map(m => typeof m.content === 'string' ? m.content : '')
+      .filter(Boolean)
+      .join('\n\n');
+    // tools: 剥掉 OpenAI 的 { type:'function', function:{...} } 外壳
+    // Interactions API tools 数组直接放裸 { type:'function', name, description, parameters }
+    const tools = body.tools && body.tools.length
+      ? body.tools
+          .map(t => ({
+            type: 'function',
+            name: t?.function?.name || t?.name,
+            description: t?.function?.description || t?.description || '',
+            parameters: t?.function?.parameters || t?.parameters || { type: 'object', properties: {} },
+          }))
+          .filter(t => t.name)
+      : undefined;
+    const gb = {
+      model: cfg.model,
+      input: steps,
+      store: false, // 无状态；晚晚自己管完整 history
+    };
+    if (systemText) gb.system_instruction = systemText;
+    // generation_config — Interactions API 用 snake_case
+    const gc = {};
+    if (typeof body.temperature === 'number') gc.temperature = body.temperature;
+    if (typeof body.max_tokens === 'number') gc.max_output_tokens = body.max_tokens;
+    if (Object.keys(gc).length) gb.generation_config = gc;
+    if (tools) gb.tools = tools;
+    return gb;
+  }
+  if (p === 'google') {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    // 拆出 system instruction（Google 支持单独字段）
+    const systemParts = [];
+    const contents = [];
+    for (const m of msgs) {
+      if (!m) continue;
+      const text = typeof m.content === 'string'
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content.map(part => part && typeof part === 'object' ? (part.text || '') : '').join('\n')
+          : String(m.content || '');
+      if (!text && !(m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length)) continue;
+
+      if (m.role === 'system') {
+        systemParts.push({ text });
+        continue;
+      }
+      // OpenAI role → Google role: assistant → model, tool → model (标记为工具返回)
+      let role = m.role === 'assistant' ? 'model' : m.role;
+      if (m.role === 'tool') {
+        // 工具结果用 model role 包装，加前缀让模型知道是工具返回
+        contents.push({ role: 'model', parts: [{ text: `【工具返回 ${m.tool_call_id || ''}】\n${text}` }] });
+        continue;
+      }
+      // 工具调用的 assistant 消息：把 tool_calls 转成文本（Google function calling 格式不同，先降级为文本标记）
+      let partText = text;
+      if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+        const callText = m.tool_calls.map(t => {
+          const args = (t.function?.arguments || '').slice(0, 200);
+          return `工具调用: ${t.function?.name}(${args})`;
+        }).join('\n');
+        partText = (text ? text + '\n\n' : '') + callText;
+      }
+      contents.push({ role, parts: [{ text: partText }] });
+    }
+    const gb = { contents };
+    if (systemParts.length) gb.systemInstruction = { parts: systemParts };
+    // generationConfig
+    const gc = {};
+    if (typeof body.temperature === 'number') gc.temperature = body.temperature;
+    if (typeof body.max_tokens === 'number') gc.maxOutputTokens = body.max_tokens;
+    if (Object.keys(gc).length) gb.generationConfig = gc;
+    return gb;
+  }
+  return body; // openai 原样返回
+}
+
+/** 把 Google Interactions API 响应转成 OpenAI 风格 {choices:[{message,finish_reason}]}。 */
+function decodeInteractionsResponse(raw) {
+  if (!raw || !Array.isArray(raw.steps)) return { choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'stop' }] };
+  // 从 steps 里提取 model_output 的文本、和 function_call 的工具调用
+  let text = '';
+  const toolCalls = [];
+  let finishReason = raw.status === 'requires_action' ? 'tool_calls' : 'stop';
+  for (const step of raw.steps) {
+    if (!step) continue;
+    if (step.type === 'model_output' && Array.isArray(step.content)) {
+      text += step.content.map(c => c && c.text ? c.text : '').join('');
+    } else if (step.type === 'function_call') {
+      toolCalls.push({
+        id: step.id || ('fc_' + toolCalls.length),
+        type: 'function',
+        function: {
+          name: step.name || '',
+          arguments: typeof step.arguments === 'string' ? step.arguments : JSON.stringify(step.arguments || {}),
+        },
+      });
+    } else if (step.type === 'thought') {
+      // 可选：以后把 thought 展示到 UI；现在先忽略
+    }
+  }
+  // 如果 status=requires_action，即使有 model_output 也要优先返回 tool_calls（Google 可能同时给文本和函数调用）
+  const hasToolCalls = toolCalls.length > 0;
+  return {
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: text || (hasToolCalls ? null : ''),
+        tool_calls: hasToolCalls ? toolCalls : undefined,
+      },
+      finish_reason: hasToolCalls ? 'tool_calls' : finishReason,
+    }],
+  };
+}
+
+/** 把 Google generateContent 响应转成 OpenAI 风格 {choices:[{message,finish_reason}]}。 */
+function decodeResponse(cfg, raw) {
+  const p = detectProvider(cfg);
+  if (p === 'google-interactions') return decodeInteractionsResponse(raw);
+  if (p === 'google') {
+    // 主格式：candidates[0].content.parts[].text + finishReason
+    let text = '';
+    let finishReason = 'stop';
+    if (raw && Array.isArray(raw.candidates) && raw.candidates.length) {
+      const c = raw.candidates[0];
+      if (c && c.content && Array.isArray(c.content.parts)) {
+        text = c.content.parts.map(p => p && p.text || '').join('');
+      }
+      if (c && c.finishReason) {
+        // STOP / MAX_TOKENS / SAFETY / RECITATION 等
+        finishReason = c.finishReason === 'STOP' ? 'stop' : (c.finishReason === 'MAX_TOKENS' ? 'length' : c.finishReason.toLowerCase());
+      }
+    }
+    // 兜底：如果 candidates 拿不到，试试 response 里的 text 字段
+    if (!text && raw && typeof raw.text === 'string') text = raw.text;
+    // 安全拦截：Google 可能返回空 candidates 但有 promptFeedback
+    if (!text && raw && raw.promptFeedback) {
+      const reason = raw.promptFeedback.blockReason || 'unknown';
+      text = `(被 Google 安全过滤拦截：${reason})`;
+    }
+    return {
+      choices: [{
+        message: { role: 'assistant', content: text },
+        finish_reason: finishReason,
+      }],
+    };
+  }
+  return raw;
 }
 
 /** 仅在档案开启“精简上下文”时压缩提示词与历史；强模型/长上下文模型可保留完整内容。 */
@@ -458,21 +966,35 @@ async function postChat(cfg, body, timeoutMs, scene = '') {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(cfg.base.replace(/\/+$/, '') + '/chat/completions', {
+    const p = detectProvider(cfg);
+    let url;
+    if (p === 'google-interactions') {
+      // Interactions API：POST /v1beta/interactions（model 在 body 里）
+      url = `https://generativelanguage.googleapis.com/v1beta/interactions`;
+    } else if (p === 'google') {
+      // 标准 generateContent API：POST /v1beta/models/{model}:generateContent
+      // model 名直接拼 URL（Google 用路径参数，不是 body 里的 model 字段）
+      const modelSlug = encodeURIComponent(cfg.model || '');
+      url = `https://generativelanguage.googleapis.com/v1beta/models/${modelSlug}:generateContent`;
+    } else {
+      url = cfg.base.replace(/\/+$/, '') + '/chat/completions';
+    }
+    const payload = encodeRequestBody(cfg, prepareRequestBody(cfg, body, scene));
+    const res = await fetch(url, {
       method: 'POST', headers: authHeaders(cfg),
-      // localContent 只是主备切换用的内部精简副本，不能作为未知字段发给云端。
-      body: JSON.stringify(prepareRequestBody(cfg, body, scene), (k, v) => k === 'localContent' ? undefined : v), signal: ctrl.signal,
+      body: JSON.stringify(payload, (k, v) => k === 'localContent' ? undefined : v),
+      signal: ctrl.signal,
     });
     if (!res.ok) {
       const e = new Error('HTTP ' + res.status);
       e.status = res.status;
-      // 只保留少量错误正文用于识别上下文超限，不把整段服务端日志显示给用户。
       e.detail = typeof res.text === 'function'
         ? await res.text().then(t => String(t || '').slice(0, 2000)).catch(() => '')
         : '';
       throw e;
     }
-    return await res.json();
+    const raw = await res.json();
+    return decodeResponse(cfg, raw);
   } finally {
     clearTimeout(timer);
   }
@@ -1050,22 +1572,28 @@ export async function learnFromChat(history) {
   const timer = setTimeout(() => ctrl.abort(), cfg.local ? 60000 : 20000);
   try {
     consumePaidRequest(cfg);
-    const res = await fetch(cfg.base.replace(/\/+$/, '') + '/chat/completions', {
+    const p = detectProvider(cfg);
+    const url = p === 'google'
+      ? `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model || '')}:generateContent`
+      : cfg.base.replace(/\/+$/, '') + '/chat/completions';
+    const openaiBody = {
+      model: cfg.model,
+      messages: [
+        { role: 'system', content: '从对话中提取关于"他"（用户）的长期事实。类型只能是：person(人/宠物/家人)、preference(喜好)、routine(作息/习惯)、worry(烦心事)、event(即将发生或发生过的事)、project(正在做/关注的事)。已知的不要重复：' + (known || '无') + '。只输出 JSON 数组，每项形如 {"t":"...","type":"..."}，最多 3 条，每条不超过 40 字；没有新事实输出 []。' },
+        { role: 'user', content: dlg },
+      ],
+      temperature: 0.2, max_tokens: 200,
+      ...(cfg.disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    };
+    const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(cfg.key ? { Authorization: 'Bearer ' + cfg.key } : {}) },
-      body: JSON.stringify({
-        model: cfg.model,
-        messages: [
-          { role: 'system', content: '从对话中提取关于"他"（用户）的长期事实。类型只能是：person(人/宠物/家人)、preference(喜好)、routine(作息/习惯)、worry(烦心事)、event(即将发生或发生过的事)、project(正在做/关注的事)。已知的不要重复：' + (known || '无') + '。只输出 JSON 数组，每项形如 {"t":"...","type":"..."}，最多 3 条，每条不超过 40 字；没有新事实输出 []。' },
-          { role: 'user', content: dlg },
-        ],
-        temperature: 0.2, max_tokens: 200,
-        ...(cfg.disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
-      }),
+      headers: authHeaders(cfg),
+      body: JSON.stringify(encodeRequestBody(cfg, openaiBody)),
       signal: ctrl.signal,
     });
     if (!res.ok) return 0;
-    const j = await res.json();
+    const rawJ = await res.json();
+    const j = decodeResponse(cfg, rawJ);
     const raw = (j.choices?.[0]?.message?.content || '').trim();
     const arr = JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim());
     let added = 0;

@@ -106,6 +106,26 @@
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- 实验性 SIM 来电代接：只监听响铃状态，不读取号码/通讯录 -->
+        <receiver
+            android:name=".SimCallReceiver"
+            android:exported="true"
+            android:permission="android.permission.READ_PHONE_STATE">
+            <intent-filter>
+                <action android:name="android.intent.action.PHONE_STATE" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 晚晚网络通话接入系统 Telecom 自管理通话（不是 SIM 拨号账号） -->
+        <service
+            android:name=".WanwanConnectionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
+
         <!-- 全屏来电/通话：锁屏显示 + 点亮屏幕 -->
         <activity
             android:name=".CallActivity"
@@ -191,6 +211,11 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 通话：音频路由/扬声器切换 -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 自管理网络通话接入 Telecom；不代表拥有 SIM 拨号或通话录音能力 -->
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <!-- 实验性 SIM 来电代接：运行时按需申请，不读取电话号码或通话记录 -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
     <!-- 锁屏来电全屏界面 -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />

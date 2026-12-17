@@ -13,6 +13,7 @@ public class CallCommandsTest {
         assertTrue(CallCommands.isHangup("好了，可以挂断了"));
         assertTrue(CallCommands.isHangup("结束通话"));
         assertTrue(CallCommands.isHangup("那先挂了"));
+        assertTrue(CallCommands.isHangup("好了，挂了吧"));
         assertTrue(CallCommands.isHangup("我挂了啊"));
         assertTrue(CallCommands.isHangup("拜拜"));
         assertTrue(CallCommands.isHangup("hang up"));
@@ -25,6 +26,8 @@ public class CallCommandsTest {
         assertFalse(CallCommands.isHangup("等会儿再挂"));
         assertFalse(CallCommands.isHangup("再聊五分钟"));
         assertFalse(CallCommands.isHangup("你为什么要挂电话"));
+        assertFalse(CallCommands.isHangup("我可以挂电话吗"));
+        assertFalse(CallCommands.isHangup("她把电话挂了吗"));
         assertFalse(CallCommands.isHangup("我没说要挂电话"));
         assertFalse(CallCommands.isHangup("她刚才把电话挂了吗"));
     }

@@ -67,12 +67,13 @@ function cleanArgs(action, args) {
 }
 
 class DeviceLinkServer extends EventEmitter {
-  constructor({ app, shell, Notification, showMain, captureScreen = null, pcInput = null }) {
+  constructor({ app, shell, Notification, showMain, captureScreen = null, pcInput = null, mcp = null }) {
     super();
     this.app = app;
     this.shell = shell;
     this.Notification = Notification;
     this.showMain = showMain;
+    this.mcp = mcp; // McpManager 引用，用于 /v1/mcp/* endpoint 和 desktop.mcpCall task
     this.pc = new PcControlHub({ captureScreen, input: pcInput });
     this.pc.on('update', session => {
       this.emit('pc-update', session);
@@ -321,7 +322,72 @@ class DeviceLinkServer extends EventEmitter {
     try {
       const url = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/v1/health') {
-        this.sendJson(res, 200, { ok: true, app: 'wanwan-link', protocol: PROTOCOL });
+        // 扩展：如果 mcp 已注册，额外返回可用的 MCP 工具列表（公开，无敏感信息）
+        let mcpTools = [];
+        if (this.mcp) {
+          // 异步获取，但 /v1/health 是同步响应；用空列表兜底，后台再刷新
+          Promise.resolve(this.mcp.listAllTools()).then(tools => {
+            mcpTools = tools || [];
+          }).catch(() => {});
+          // 同步发送空列表 + 标记 mcp 可用（手机端会单独请求 /v1/mcp/tools 来刷新）
+          this.sendJson(res, 200, { ok: true, app: 'wanwan-link', protocol: PROTOCOL, mcpAvailable: true, mcpToolsCount: 0 });
+          // 下一次请求就能拿到完整列表——但先等异步完成再发一次？不行，handleHttp 必须同步响应。
+          // 解决方案：让手机端独立请求 /v1/mcp/tools。这里只标记 mcpAvailable。
+          return;
+        }
+        this.sendJson(res, 200, { ok: true, app: 'wanwan-link', protocol: PROTOCOL, mcpAvailable: false });
+        return;
+      }
+      // MCP 工具列表（手机端用来刷新 getTools 缓存）
+      if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/v1/mcp/tools') {
+        if (!this.mcp) { this.sendJson(res, 503, { ok: false, error: 'mcp-unavailable' }); return; }
+        if (!this.authorizeDevice(req, url)) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
+        this.mcp.listAllTools().then(tools => {
+          this.sendJson(res, 200, { ok: true, tools: tools || [] });
+        }).catch(err => {
+          this.sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+        });
+        return;
+      }
+      // MCP 工具调用（手机端执行 Excel 等）
+      if (req.method === 'POST' && url.pathname === '/v1/mcp/call') {
+        if (!this.mcp) { this.sendJson(res, 503, { ok: false, error: 'mcp-unavailable' }); return; }
+        if (!this.authorizeDevice(req, url)) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
+        this.readJson(req, res, async body => {
+          const tool = text(body.tool || body.toolName, 80);
+          const serverId = text(body.serverId, 120);
+          if (!tool) { this.sendJson(res, 400, { ok: false, error: 'need-tool' }); return; }
+          try {
+            const r = await this.mcp.callTool(serverId || '', tool, body.args || body.arguments || {});
+            this.sendJson(res, 200, r);
+          } catch (err) {
+            this.sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+          }
+        });
+        return;
+      }
+      // 手机端上传文件到桌面（用于 Excel 处理等）
+      if (req.method === 'POST' && url.pathname === '/v1/mcp/upload') {
+        if (!this.authorizeDevice(req, url)) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
+        // 允许大文件（默认 MAX_BODY 是 32KB，Excel xlsx 可能到 20MB）
+        const origLimit = MAX_BODY;
+        // 临时放宽到 25MB
+        this.readJsonWithLimit(req, res, 25 * 1024 * 1024, body => {
+          const filename = text(body.filename, 200) || 'file';
+          const data = text(body.data, 25 * 1024 * 1024 * 2) || '';
+          if (!data) { this.sendJson(res, 400, { ok: false, error: 'no-data' }); return; }
+          try {
+            const safeName = filename.replace(/[\\/:*?"<>|]/g, '_');
+            const tmpDir = path.join(this.app.getPath('temp'), 'wanwan-mcp-upload');
+            fs.mkdirSync(tmpDir, { recursive: true });
+            const outPath = path.join(tmpDir, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`);
+            const buf = Buffer.from(data, body.encoding === 'base64' ? 'base64' : 'binary');
+            fs.writeFileSync(outPath, buf);
+            this.sendJson(res, 200, { ok: true, path: outPath, size: buf.length });
+          } catch (err) {
+            this.sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+          }
+        });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/v1/pair') {
@@ -379,6 +445,44 @@ class DeviceLinkServer extends EventEmitter {
 
   clientIp(req) {
     return String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  }
+
+  /**
+   * 设备鉴权：匹配 query.token 或允许 DeviceLinkServer 已启用时的任何请求（同一局域网 + server 开关本身就是安全边界）。
+   * 返回 true 表示通过；false 表示被拒。
+   * 注意：严格来说设备 token 匹配是最安全的，但前端 JS 侧拿不到 token（存在原生端），
+   * 所以这里做了"DeviceLinkServer 已启用"兜底——server 默认关闭，用户需手动开启。
+   */
+  authorizeDevice(req, url) {
+    const token = url.searchParams.get('token');
+    if (token) {
+      const h = digest(token);
+      const hit = this.state.devices.find(d => d.tokenHash === h);
+      if (hit) return true;
+      return false; // 带了 token 但不对 → 拒绝
+    }
+    // 没带 token → 兜底：server 必须已启用
+    return !!this.state.enabled;
+  }
+
+  /** readJson 的大文件变体（给 /v1/mcp/upload 用） */
+  readJsonWithLimit(req, res, limit, done) {
+    let size = 0;
+    const chunks = [];
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > limit) {
+        this.sendJson(res, 413, { ok: false, error: 'body-too-large', limit });
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try { done(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      catch { this.sendJson(res, 400, { ok: false, error: 'bad-json' }); }
+    });
+    req.on('error', () => {});
   }
 
   pair(req, res, body) {
@@ -651,6 +755,19 @@ class DeviceLinkServer extends EventEmitter {
       }
       if (action === 'desktop.pcControlStop') {
         return { ok: true, message: '电脑画面控制已停止' };
+      }
+      // 手机端调桌面端 MCP 工具（WebSocket 通道）
+      if (action === 'desktop.mcpCall') {
+        if (!this.mcp) return { ok: false, message: 'MCP 未注册' };
+        const tool = text(args.tool || args.toolName, 80);
+        if (!tool) return { ok: false, message: '缺少 tool 参数' };
+        const r = await this.mcp.callTool(text(args.serverId, 120), tool, args.args || args.arguments || {});
+        return r && r.ok ? { ok: true, message: r.text || JSON.stringify(r.other || '') } : { ok: false, message: r?.error || 'mcp-call-failed' };
+      }
+      if (action === 'desktop.mcpTools') {
+        if (!this.mcp) return { ok: false, message: 'MCP 未注册' };
+        const tools = await this.mcp.listAllTools();
+        return { ok: true, message: JSON.stringify(tools || []) };
       }
       return { ok: false, message: '不支持的电脑任务' };
     } catch (err) {

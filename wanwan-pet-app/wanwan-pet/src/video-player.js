@@ -34,7 +34,7 @@ function saveLibrary(lib) {
 function defaultLibrary() {
   return {
     items: [],
-    cats: ['收藏', '聚合影视'],
+    cats: ['收藏'],
   };
 }
 

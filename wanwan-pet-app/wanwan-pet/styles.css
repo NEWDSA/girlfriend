@@ -1048,6 +1048,37 @@ body.avatar-2d .nameplate { bottom: 6px; }
 .model-local-row { margin: 10px 0; padding: 11px 13px; }
 .model-local-row .switch { width: 40px; height: 24px; }
 .field input:disabled, .field select:disabled { opacity: .5; }
+
+/* ---------- 模型表单 Tab 切换 ---------- */
+.model-tabs { display: flex; gap: 0; margin-bottom: 12px; background: rgba(120, 90, 70, .08); border-radius: 12px; padding: 3px; }
+.model-tabs button {
+  flex: 1; padding: 8px 12px; border: none; background: transparent; border-radius: 9px;
+  font-size: 13px; font-weight: 500; color: var(--ink-2); cursor: pointer; transition: all .18s;
+}
+.model-tabs button.on {
+  background: rgba(255, 253, 248, .95); color: var(--accent-deep);
+  box-shadow: 0 1px 4px rgba(70, 44, 31, .12); font-weight: 600;
+}
+.model-tab-panel { display: none; }
+.model-tab-panel.active { display: block; }
+.model-provider-hint {
+  margin: 6px 0 10px; padding: 9px 12px; background: rgba(201, 138, 114, .1);
+  border-radius: 10px; font-size: 11.5px; color: var(--accent-deep); line-height: 1.6;
+}
+.model-provider-hint a { color: var(--accent-deep); text-decoration: underline; }
+.model-preset-row { display: flex; gap: 8px; }
+.model-preset-row .field { flex: 1; }
+.model-test-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.model-test-row .test-result { font-size: 11.5px; color: var(--ink-2); flex: 1; }
+.model-test-row .test-result.ok { color: #5a8a5a; }
+.model-test-row .test-result.err { color: #bd6464; }
+
+/* 预设服务商分组 */
+.model-provider-group { margin-bottom: 8px; }
+.model-provider-group b { font-size: 11px; color: var(--ink-2); text-transform: uppercase; letter-spacing: .5px; display: block; margin-bottom: 4px; }
+.model-provider-grid {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+}
 .field select {
   width: 100%; border: 1px solid var(--line); border-radius: 12px;
   padding: 9px 34px 9px 12px; font-size: 13px; color: var(--ink); outline: none; cursor: pointer;

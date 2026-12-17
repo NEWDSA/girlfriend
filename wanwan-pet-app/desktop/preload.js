@@ -81,4 +81,7 @@ contextBridge.exposeInMainWorld('wanwanDesktop', {
     ipcRenderer.on('ww-code-update', fn);
     return () => ipcRenderer.removeListener('ww-code-update', fn);
   },
+  mcp: (op, args) => ipcRenderer.invoke('ww-mcp', op, args || {}),
+  // 当前环境是否为 Electron 桌面端（Android/Web 端没有 MCP）
+  isDesktop: true,
 });

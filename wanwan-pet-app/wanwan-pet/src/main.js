@@ -3932,7 +3932,6 @@ function openVideoPanel() {
     <div class="ww-video-tabs">
       <button class="wwvt on" data-tab="player">播放器</button>
       <button class="wwvt" data-tab="library">我的片库 (${lib.items.length})</button>
-      <button class="wwvt" data-tab="tegou">影视站搜片</button>
     </div>
 
     <div class="ww-video-tab-content" data-content="player">
@@ -3952,30 +3951,9 @@ function openVideoPanel() {
     </div>
 
     <div class="ww-video-tab-content" data-content="library" hidden>
-      <div class="ww-cats">
-        <button class="wwcat on" data-cat="__all__">全部 (${lib.items.length})</button>
-        ${lib.cats.map(c => `<button class="wwcat" data-cat="${c}">${c}</button>`).join('')}
-        ${lib.items.length > 0 ? `<button class="wwcat wwcat-danger" id="wwClearLib" title="清空片库">🗑 清空</button>` : ''}
-      </div>
+      ${lib.items.length > 0 ? `<button class="ww-btn ghost mini" id="wwClearLib" title="清空片库" style="float:right;margin:8px 0;">🗑 清空片库</button>` : ''}
       <div class="ww-lib-list" id="wwLibList"></div>
-      ${lib.items.length === 0 ? '<p class="ww-empty-hint">片库还是空的。播放视频时点⭐收藏就会存进来，或者去影视站搜片挖到直链也会自动加进来。</p>' : ''}
-    </div>
-
-    <div class="ww-video-tab-content" data-content="tegou" hidden>
-      <div class="ww-search-panel">
-        <div class="ww-search-sites">
-          <label><input type="checkbox" value="fofoyy" checked> FoFoYY</label>
-          <label><input type="checkbox" value="nnyy" checked> 努努影院</label>
-          <label><input type="checkbox" value="nbyy" checked> NBYY</label>
-          <label><input type="checkbox" value="ddys"> DDYS <small style="opacity:.6">(需科学上网)</small></label>
-        </div>
-        <div class="ww-search-bar">
-          <input type="text" id="wwSiteQuery" placeholder="输入片名/剧名/关键词，如"狂飙" "灵境行者"" />
-          <button class="ww-btn primary" id="wwSiteSearch">搜片</button>
-        </div>
-        <p class="ww-search-hint">聚合站大多由浏览器动态加载播放器，我会尽力挖 m3u8/mp4 直链；挖不到的可以直接在应用内浏览器看。</p>
-      </div>
-      <div class="ww-search-results" id="wwSiteResults"></div>
+      ${lib.items.length === 0 ? '<p class="ww-empty-hint">片库还是空的。播放视频时点⭐收藏就会存进来。</p>' : ''}
     </div>
   `;
 
@@ -4029,23 +4007,21 @@ function openVideoPanel() {
 
   // 片库
   const libList = sheetBody.querySelector('#wwLibList');
-  let currentCat = '__all__';
   function renderLib() {
     const l = videoPlayer.listLibrary();
-    const items = currentCat === '__all__' ? l.items : l.items.filter(i => i.cat === currentCat);
     if (!libList) return;
-    libList.innerHTML = items.map(it => `
+    libList.innerHTML = l.items.map(it => `
       <div class="ww-lib-item" data-id="${it.id}">
         <div class="ww-lib-play">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
         </div>
         <div class="ww-lib-info">
           <div class="ww-lib-title">${videoPlayer.escapeHtml(it.title)}</div>
-          <div class="ww-lib-meta">${videoPlayer.escapeHtml(it.cat || '')} · ${new Date(it.addedAt).toLocaleDateString()}</div>
+          <div class="ww-lib-meta">${new Date(it.addedAt).toLocaleDateString()}</div>
         </div>
         <button class="ww-lib-del" data-del="${it.id}" aria-label="删除">×</button>
       </div>
-    `).join('') || '<p class="ww-empty-hint">这个分类里还没有视频</p>';
+    `).join('') || '<p class="ww-empty-hint">片库还是空的。播放视频时点⭐收藏就会存进来。</p>';
   }
   renderLib();
   libList?.addEventListener('click', async e => {
@@ -4061,7 +4037,6 @@ function openVideoPanel() {
       const l = videoPlayer.listLibrary();
       const it = l.items.find(x => x.id === item.dataset.id);
       if (!it) return;
-      // 切换到播放器tab并播放
       switchTab('player');
       if (empty) empty.remove();
       _videoCtl = await videoPlayer.playIn(stage, it, null);
@@ -4069,21 +4044,10 @@ function openVideoPanel() {
     }
   });
 
-  // 分类过滤
-  sheetBody.querySelectorAll('.wwcat').forEach(btn => {
-    btn.addEventListener('click', () => {
-      sheetBody.querySelectorAll('.wwcat').forEach(b => b.classList.remove('on'));
-      btn.classList.add('on');
-      currentCat = btn.dataset.cat;
-      renderLib();
-    });
-  });
-  // 清空片库（独立按钮，不参与分类切换）
+  // 清空片库
   sheetBody.querySelector('#wwClearLib')?.addEventListener('click', () => {
     if (confirm('确定要清空片库里所有视频吗？这个操作不能撤销。')) {
       videoPlayer.clearLibrary();
-      lib.items = []; lib.cats = ['收藏', '聚合影视'];
-      currentCat = '__all__';
       renderLib();
       const libTab = sheetBody.querySelector('.wwvt[data-tab="library"]');
       if (libTab) libTab.textContent = '我的片库 (0)';
@@ -4097,87 +4061,6 @@ function openVideoPanel() {
     sheetBody.querySelectorAll('.ww-video-tab-content').forEach(c => c.hidden = c.dataset.content !== name);
   }
   sheetBody.querySelectorAll('.wwvt').forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
-  // 影视站搜片 tab
-  const siteQuery = sheetBody.querySelector('#wwSiteQuery');
-  const siteSearch = sheetBody.querySelector('#wwSiteSearch');
-  const siteResults = sheetBody.querySelector('#wwSiteResults');
-  const siteCheckboxes = sheetBody.querySelectorAll('.ww-search-sites input[type=checkbox]');
-
-  async function runSiteSearch() {
-    const q = (siteQuery?.value || '').trim();
-    if (!q || !siteResults) return;
-    // 取选中的站
-    const checked = [...siteCheckboxes].filter(c => c.checked).map(c => c.value);
-    if (!checked.length) { siteResults.innerHTML = '<p class="ww-empty-hint">先勾几个站吧～</p>'; return; }
-    const chosen = net.DEFAULT_MEDIA_SITES.filter(s => checked.includes(s.name));
-    siteResults.innerHTML = '<p class="ww-search-loading">搜片中……</p>';
-    try {
-      const results = await net.searchMediaSite(q, { sites: chosen });
-      if (!results.length) {
-        siteResults.innerHTML = '<p class="ww-empty-hint">几个站里都没搜到。换个关键词试试，或打开应用内浏览器手动找。</p>';
-        return;
-      }
-      siteResults.innerHTML = `<div class="ww-search-count">搜到 ${results.length} 个候选（可能有重复）</div>`;
-      for (const r of results) {
-        const card = document.createElement('div');
-        card.className = 'ww-site-card';
-        card.innerHTML = `
-          <div class="ww-site-info">
-            <div class="ww-site-title">${videoPlayer.escapeHtml(r.title)}</div>
-            <div class="ww-site-meta">${videoPlayer.escapeHtml(r.site)} · ${videoPlayer.escapeHtml(r.playUrl)}</div>
-          </div>
-          <div class="ww-site-actions">
-            <button class="ww-btn primary mini" data-act="dig">试挖直链</button>
-            <button class="ww-btn ghost mini" data-act="open">在浏览器打开</button>
-          </div>
-        `;
-        siteResults.appendChild(card);
-
-        // 挖直链 → 加片库 → 自动播放
-        card.querySelector('[data-act=dig]').addEventListener('click', async () => {
-          const btn = card.querySelector('[data-act=dig]');
-          btn.disabled = true; btn.textContent = '挖链中…';
-          try {
-            const raw = await net.getText(r.playUrl, 15000, `https://${chosen.find(s => s.name === r.site)?.host || ''}/`);
-            const streams = net.extractStreamUrls(raw);
-            const best = streams.find(u => /\.m3u8/i.test(u)) || streams[0]; // 优先 m3u8
-            if (best) {
-              const added = videoPlayer.addToLibrary(r.title, best, { cat: '聚合影视' });
-              btn.textContent = '✓ 加片库并播放';
-              btn.classList.add('on');
-              if (added.ok) {
-                switchTab('player');
-                if (empty) empty.remove();
-                videoUrl.value = best;
-                videoTitle.value = r.title;
-                _videoCtl = await videoPlayer.playIn(stage, { url: best, title: r.title }, null);
-                say('挖到直链啦！正在片库里播～', 'happy', 2500);
-              }
-            } else {
-              btn.textContent = '✗ 没挖到直链';
-              btn.disabled = false;
-              // 挖不到 → 提示打开应用内浏览器
-              card.querySelectorAll('button').forEach(b => b.disabled = false);
-              card.querySelector('[data-act=open]').classList.add('on');
-              say('这个站的播放器是浏览器里的 JS 动态加载的，没抓到直链。点右边"在浏览器打开"就能正常看～', 'think', 4000);
-            }
-          } catch (e) {
-            btn.textContent = '✗ 打不开';
-            btn.disabled = false;
-            say('搜片失败：' + String(e.message || e) + '。可能是网络问题或 ddys 需要科学上网。', 'think', 3500);
-          }
-        });
-
-        card.querySelector('[data-act=open]').addEventListener('click', () => {
-          openWebPage(r.playUrl, r.title);
-        });
-      }
-    } catch (e) {
-      siteResults.innerHTML = '<p class="ww-empty-hint">搜片时出错了：' + videoPlayer.escapeHtml(String(e.message || e)) + '</p>';
-    }
-  }
-  siteSearch?.addEventListener('click', runSiteSearch);
-  siteQuery?.addEventListener('keydown', e => { if (e.key === 'Enter') runSiteSearch(); });
 
   // 陪伴模式切换
   sheetBody.querySelectorAll('.ww-cb').forEach(btn => btn.addEventListener('click', () => {
@@ -5941,13 +5824,32 @@ function openSettings() {
       <div id="modelList">${modelListHtml()}</div>
       <div class="sheet-actions"><button class="ghost" id="modelAdd">添加模型</button></div>
       <div id="modelForm" hidden>
-        <label class="field"><span>名称</span><input id="mName" placeholder="如：家里的模型（可不填）"></label>
-        <label class="field"><span>接口地址</span><input id="mBase" placeholder="https://api.example.com/v1"></label>
-        <label class="field"><span>API Key</span><input id="mKey" type="password" placeholder="sk-…（本地服务可留空）"></label>
-        <label class="field"><span>模型 ID</span><input id="mModel" placeholder="填写服务商提供的模型名称"></label>
-        <div class="switch-row model-local-row">
-          <div><b>本地部署 / 自托管</b><span>允许 Key 留空，且不计入云端请求额度。</span></div>
-          <label class="switch"><input type="checkbox" id="mLocal"><i></i></label>
+        <div class="model-tabs">
+          <button data-tab="preset" class="on">选服务商快速导入</button>
+          <button data-tab="custom">手动填写</button>
+        </div>
+        <!-- 预设服务商面板 -->
+        <div class="model-tab-panel active" data-panel="preset">
+          <label class="field"><span>服务商</span><select id="mProvider"></select></label>
+          <div id="mProviderHint" class="model-provider-hint"></div>
+          <label class="field"><span>模型</span>
+            <select id="mModelPreset"></select>
+            <input id="mModelPresetCustom" placeholder="（列表里没有？直接填模型名）" hidden>
+          </label>
+          <label class="field"><span>API Key</span><input id="mKeyPreset" type="password" placeholder="sk-…（本地服务可留空）"></label>
+          <label class="field"><span>名称（可选）</span><input id="mNamePreset" placeholder="不填就用模型名"></label>
+          <button class="ghost" id="mFetchModels" style="font-size:11px;padding:4px 10px;margin-top:4px;">从服务商拉取可用模型</button>
+        </div>
+        <!-- 手动填写面板 -->
+        <div class="model-tab-panel" data-panel="custom">
+          <label class="field"><span>名称</span><input id="mName" placeholder="如：家里的模型（可不填）"></label>
+          <label class="field"><span>接口地址</span><input id="mBase" placeholder="https://api.example.com/v1"></label>
+          <label class="field"><span>API Key</span><input id="mKey" type="password" placeholder="sk-…（本地服务可留空）"></label>
+          <label class="field"><span>模型 ID</span><input id="mModel" placeholder="填写服务商提供的模型名称"></label>
+          <div class="switch-row model-local-row">
+            <div><b>本地部署 / 自托管</b><span>允许 Key 留空，且不计入云端请求额度。</span></div>
+            <label class="switch"><input type="checkbox" id="mLocal"><i></i></label>
+          </div>
         </div>
         <details class="prompt-advanced model-advanced">
           <summary>模型能力与高级参数</summary>
@@ -6081,10 +5983,135 @@ function openSettings() {
   };
   $('#modelAdd').onclick = () => openModelForm(null);
   $('#mCancel').onclick = () => { $('#modelForm').hidden = true; $('#modelAdd').hidden = false; };
+
+  // ---- Tab 切换 ----
+  $$('#modelForm .model-tabs button').forEach(b => {
+    b.onclick = () => {
+      const tab = b.dataset.tab;
+      $$('#modelForm .model-tabs button').forEach(x => x.classList.toggle('on', x === b));
+      $$('#modelForm .model-tab-panel').forEach(p => p.classList.toggle('active', p.dataset.panel === tab));
+    };
+  });
+
+  // ---- 预设服务商下拉 ----
+  function initProviderSelect() {
+    const sel = $('#mProvider');
+    if (!sel || sel._inited) return;
+    sel._inited = true;
+    // 按类型分组:云端 / 本地 / 自定义
+    const groups = [
+      { label: '国内云服务商', ids: ['deepseek', 'zhipu', 'kimi', 'dashscope', 'tencent', 'volcengine', 'siliconflow'] },
+      { label: '境外服务商', ids: ['openrouter', 'google'] },
+      { label: '本地自托管', ids: ['ollama', 'pocketpal', 'llamacpp'] },
+      { label: '通用', ids: ['custom'] },
+    ];
+    const html = groups.map(g => {
+      const opts = g.ids.map(id => {
+        const p = brain.PRESET_PROVIDERS.find(x => x.id === id);
+        if (!p) return '';
+        return `<option value="${p.id}" data-base="${p.base}" data-provider="${p.provider}" data-local="${p.local ? 1 : 0}" data-embed="${p.embedModel || ''}">${p.label}</option>`;
+      }).join('');
+      return `<optgroup label="${g.label}">${opts}</optgroup>`;
+    }).join('');
+    sel.innerHTML = html;
+    sel.onchange = () => onProviderChange();
+  }
+  initProviderSelect();
+
+  function onProviderChange() {
+    const sel = $('#mProvider');
+    const id = sel.value;
+    const p = brain.PRESET_PROVIDERS.find(x => x.id === id);
+    if (!p) return;
+    // 提示文字
+    const hint = $('#mProviderHint');
+    hint.textContent = p.hint || '';
+    // 填充 base URL 到隐藏字段 (自定义面板的 #mBase 可能还没显示)
+    $('#mBase').value = p.base || '';
+    $('#mBase').disabled = !!p.base; // 预设有 base 时不让改
+    // 填充本地开关
+    $('#mLocal').checked = !!(p.local);
+    // 模型下拉
+    const mSel = $('#mModelPreset');
+    const mCustom = $('#mModelPresetCustom');
+    if (p.models && p.models.length) {
+      mSel.innerHTML = p.models.map(m => `<option value="${m}">${m}</option>`).join('');
+      mSel.hidden = false;
+      mCustom.hidden = true;
+    } else {
+      mSel.hidden = true;
+      mCustom.hidden = false;
+      mCustom.value = '';
+    }
+    // 默认填第一个模型到隐藏的 #mModel
+    $('#mModel').value = (p.models && p.models[0]) || '';
+    // 填 embedModel 建议值
+    $('#mEmbed').value = p.embedModel || '';
+    // 自动勾选默认能力 (不覆盖用户已手动勾过的)
+    if (!capsTouched) {
+      $('#mCapTools').checked = p.caps.tools !== false;
+      $('#mCapImage').checked = !!p.caps.image;
+      $('#mCapVideo').checked = !!p.caps.video;
+      $('#mCapFile').checked = p.caps.file !== false;
+      $('#mCapMemory').checked = p.caps.memory !== false;
+    }
+    // 本地部署默认值
+    if (p.local) {
+      $('#mCompact').checked = true;
+      $('#mNoThink').checked = true;
+      $('#mHistory').value = 6;
+      $('#mMaxTokens').value = 512;
+      $('#mKey').placeholder = '本地服务通常留空';
+      $('#mKeyPreset').placeholder = '本地服务通常留空';
+    } else {
+      $('#mKey').placeholder = 'sk-…';
+      $('#mKeyPreset').placeholder = 'sk-…';
+    }
+  }
+
+  // 预设模型下拉变更 → 同步到隐藏的 #mModel
+  $('#mModelPreset').onchange = () => {
+    $('#mModel').value = $('#mModelPreset').value;
+    if (!capsTouched) {
+      const g = brain.guessCaps($('#mModel').value);
+      $('#mCapTools').checked = g.tools;
+      $('#mCapImage').checked = g.image;
+      $('#mCapVideo').checked = g.video;
+      $('#mCapFile').checked = g.file;
+      $('#mCapMemory').checked = g.memory;
+    }
+  };
+  $('#mModelPresetCustom').oninput = () => {
+    $('#mModel').value = $('#mModelPresetCustom').value.trim();
+  };
+  $('#mKeyPreset').oninput = () => { $('#mKey').value = $('#mKeyPreset').value; };
+  $('#mNamePreset').oninput = () => { $('#mName').value = $('#mNamePreset').value; };
+
+  // 从服务商拉取可用模型
+  $('#mFetchModels').onclick = async () => {
+    toast('正在从服务商拉取模型…');
+    const cfg = {
+      base: $('#mBase').value.trim(),
+      key: ($('#mKeyPreset').value || $('#mKey').value).trim(),
+      provider: $('#mProvider').selectedOptions[0]?.dataset.provider || 'openai',
+    };
+    const models = await brain.fetchRemoteModels(cfg);
+    if (models && models.length) {
+      const sel = $('#mModelPreset');
+      sel.innerHTML = models.map(m => `<option value="${m}">${m}</option>`).join('');
+      sel.hidden = false;
+      $('#mModelPresetCustom').hidden = true;
+      $('#mModel').value = models[0];
+      toast(`拉到 ${models.length} 个模型`);
+    } else {
+      toast('拉不到（服务商可能不支持或 Key 不对），手动填吧');
+    }
+  };
+
   $('#mLocal').onchange = () => {
     const local = $('#mLocal').checked;
     $('#mKey').placeholder = local ? '本地服务通常留空' : 'sk-…';
-    // 新建本地配置时给保守的上下文默认值；之后仍可在高级选项里按实际资源调整。
+    $('#mKeyPreset').placeholder = local ? '本地服务通常留空' : 'sk-…';
     if (local && !$('#modelForm').dataset.editing) {
       $('#mCompact').checked = true;
       $('#mNoThink').checked = true;
@@ -6105,6 +6132,29 @@ function openSettings() {
     $('#mCapMemory').checked = g.memory;
   };
   $('#mSave').onclick = async () => {
+    // 根据当前 Tab 把预设面板的值同步到隐藏字段
+    const activePanel = $$('#modelForm .model-tab-panel').find(p => p.classList.contains('active'));
+    const isPreset = activePanel?.dataset.panel === 'preset';
+    if (isPreset) {
+      const providerId = $('#mProvider').value;
+      const p = brain.PRESET_PROVIDERS.find(x => x.id === providerId);
+      // base URL
+      $('#mBase').value = p?.base || $('#mBase').value;
+      // model: 优先用下拉，其次用自定义输入
+      const sel = $('#mModelPreset');
+      const custom = $('#mModelPresetCustom');
+      $('#mModel').value = !sel.hidden && sel.value ? sel.value : (custom.value.trim() || $('#mModel').value);
+      // key 和 name
+      $('#mKey').value = $('#mKeyPreset').value || $('#mKey').value;
+      $('#mName').value = $('#mNamePreset').value.trim() || $('#mName').value;
+      // local 状态
+      $('#mLocal').checked = !!(p?.local) || $('#mLocal').checked;
+    }
+    const providerId = $('#mProvider').value;
+    const providerPreset = brain.PRESET_PROVIDERS.find(x => x.id === providerId);
+    const provider = activePanel?.dataset.panel === 'preset'
+      ? (providerPreset?.provider || undefined)
+      : undefined; // 手动填写让 normalizeProfile 自动检测
     const p = {
       id: $('#modelForm').dataset.editing || undefined,
       name: $('#mName').value.trim() || $('#mModel').value.trim(),
@@ -6112,6 +6162,7 @@ function openSettings() {
       key: $('#mKey').value.trim(),
       model: $('#mModel').value.trim(),
       local: $('#mLocal').checked,
+      provider,
       caps: {
         tools: $('#mCapTools').checked,
         image: $('#mCapImage').checked,
@@ -6636,12 +6687,14 @@ function openModelForm(p) {
   $('#modelForm').hidden = false;
   $('#modelAdd').hidden = true;
   $('#modelForm').dataset.editing = p ? p.id : '';
+
+  // 始终同步到隐藏字段(保存时统一读取)
   $('#mName').value = p ? (p.name || '') : '';
   $('#mBase').value = p ? (p.base || '') : '';
   $('#mKey').value = p ? (p.key || '') : '';
   $('#mModel').value = p ? (p.model || '') : '';
   $('#mLocal').checked = !!(p && p.local);
-  $('#mKey').placeholder = p && p.local ? '本地服务通常留空' : 'sk-…';
+
   const guessed = brain.guessCaps(p ? p.model : '');
   const caps = p ? (p.caps || {}) : guessed;
   $('#mCapTools').checked = caps.tools !== false;
@@ -6654,7 +6707,53 @@ function openModelForm(p) {
   $('#mNoThink').checked = p ? !!p.disableThinking : false;
   $('#mHistory').value = p ? (p.historyLimit || 0) : 0;
   $('#mMaxTokens').value = p ? (p.maxTokens || 0) : 0;
+  $('#mKey').placeholder = p && p.local ? '本地服务通常留空' : 'sk-…';
+
+  // 尝试匹配预设服务商:按 base URL 匹配
+  const baseNorm = (p?.base || '').replace(/\/+$/, '');
+  const matchedPreset = brain.PRESET_PROVIDERS.find(x => x.base && x.base.replace(/\/+$/, '') === baseNorm);
+
+  // 同步预设面板
+  $('#mKeyPreset').value = $('#mKey').value;
+  $('#mNamePreset').value = $('#mName').value;
+
+  // 初始化 provider 下拉(可能还没 onchange)
+  initProviderSelect();
+
+  if (matchedPreset) {
+    // 选到匹配的预设 → 显示预设 Tab
+    $('#mProvider').value = matchedPreset.id;
+    $('#mModelPreset').innerHTML = (matchedPreset.models || []).map(m => `<option value="${m}">${m}</option>`).join('');
+    const modelMatch = (matchedPreset.models || []).find(m => m === p?.model);
+    if (modelMatch) {
+      $('#mModelPreset').value = modelMatch;
+      $('#mModelPreset').hidden = false;
+      $('#mModelPresetCustom').hidden = true;
+    } else {
+      $('#mModelPreset').hidden = true;
+      $('#mModelPresetCustom').hidden = false;
+      $('#mModelPresetCustom').value = p?.model || '';
+    }
+    $('#mProviderHint').textContent = matchedPreset.hint || '';
+    switchModelTab('preset');
+  } else if (p) {
+    // 编辑一个不属于预设的模型 → 显示手动填写 Tab
+    $('#mBase').disabled = false;
+    switchModelTab('custom');
+  } else {
+    // 新建 → 默认选第一个预设(或 ollama 如果用户本地跑),显示预设 Tab
+    const defaultProvider = brain.PRESET_PROVIDERS.find(x => x.id === 'ollama') || brain.PRESET_PROVIDERS[0];
+    $('#mProvider').value = defaultProvider.id;
+    onProviderChange();
+    switchModelTab('preset');
+  }
+
   $('#modelForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function switchModelTab(name) {
+  $$('#modelForm .model-tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === name));
+  $$('#modelForm .model-tab-panel').forEach(x => x.classList.toggle('active', x.dataset.panel === name));
 }
 
 function bindModelList() {

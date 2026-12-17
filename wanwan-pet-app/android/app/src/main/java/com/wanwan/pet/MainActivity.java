@@ -21,7 +21,7 @@ public class MainActivity extends BridgeActivity {
     // 离线语音事件回推目标之一（另一个是悬浮窗 WebView）
     public static volatile android.webkit.WebView mainWebView;
     private static boolean voiceEventsInstalled = false;
-    private static volatile MainActivity current;
+    static volatile MainActivity current;
     private static int orientationBeforeRemoteFullscreen = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
 
     /** 供 WanwanNative 桥调用：动态切换状态栏/导航栏图标明暗。
@@ -193,6 +193,30 @@ public class MainActivity extends BridgeActivity {
         FloatingPetService.appForeground = true;
         ContextCompat.startForegroundService(this, new Intent(this, FloatingPetService.class));
         DeviceLinkService.ensure(this);
+    }
+
+    private static final int REQ_PHONE_FEATURES = 1002;
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PHONE_FEATURES) {
+            WanwanNative.pushToJs("window.__wanwanPhonePermissions && window.__wanwanPhonePermissions()");
+        }
+    }
+
+    /** 由 JS 按需调用；只申请 SIM 来电监听/接听所需权限。 */
+    public void requestPhoneFeatures() {
+        runOnUiThread(() -> {
+            java.util.List<String> need = new java.util.ArrayList<>();
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE)
+                    != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.READ_PHONE_STATE);
+            if (Build.VERSION.SDK_INT >= 26
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS)
+                    != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.ANSWER_PHONE_CALLS);
+            if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), REQ_PHONE_FEATURES);
+            else WanwanNative.pushToJs("window.__wanwanPhonePermissions && window.__wanwanPhonePermissions()");
+        });
     }
 
     @Override

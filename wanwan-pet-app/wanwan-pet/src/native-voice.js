@@ -220,6 +220,58 @@ export function setQuietInCall(on) {
   return parse(nativeBridge.setQuietInCall(!!on));
 }
 
+// ---------- 通话录音与完整文字记录 ----------
+const CALL_RECORD_UNAVAILABLE = 'call-record-unavailable';
+
+function callRecordUnavailable() {
+  return { ok: false, error: CALL_RECORD_UNAVAILABLE };
+}
+
+export function callRecordPref() {
+  if (!nativeVoiceAvailable() || !has('callRecordPref')) return callRecordUnavailable();
+  try { return parse(nativeBridge.callRecordPref()); }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
+
+export function setCallRecordPref(on) {
+  if (!nativeVoiceAvailable() || !has('setCallRecordPref')) return callRecordUnavailable();
+  try { return parse(nativeBridge.setCallRecordPref(!!on)); }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
+
+/** op：list/get/delete/shareText/shareAudio/play/stop；share 的 arg 不需要。 */
+export function callRecordOp(op, id = '', arg = '') {
+  if (!nativeVoiceAvailable() || !has('callRecordOp')) return callRecordUnavailable();
+  try { return parse(nativeBridge.callRecordOp(String(op || ''), String(id || ''), String(arg == null ? '' : arg))); }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
+
+// ---------- 系统电话 / SIM 实验性代接 ----------
+export function phoneSystemStatus() {
+  if (!nativeVoiceAvailable() || !has('phoneSystemStatus')) {
+    return { ok: false, error: 'phone-system-unavailable', telecomSupported: false };
+  }
+  try { return parse(nativeBridge.phoneSystemStatus()); }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
+
+export function requestPhonePermissions() {
+  if (!has('requestPhonePermissions')) return false;
+  try { nativeBridge.requestPhonePermissions(); return true; } catch { return false; }
+}
+
+export function setSimAutoAnswer(on) {
+  if (!has('setSimAutoAnswer')) return { ok: false, error: 'unsupported' };
+  try { return parse(nativeBridge.setSimAutoAnswer(!!on)); }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
+
+export function setTelecomIntegration(on) {
+  if (!has('setTelecomIntegration')) return { ok: false, error: 'unsupported' };
+  try { return parse(nativeBridge.setTelecomIntegration(!!on)); }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
+
 // ---------- 通知与照片 ----------
 export function notifyPicture(title, body, path) {
   if (!has('notifyPicture')) return { ok: false };

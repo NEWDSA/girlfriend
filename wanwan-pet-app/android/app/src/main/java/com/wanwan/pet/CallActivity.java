@@ -48,6 +48,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class CallActivity extends Activity {
     private static CallActivity self;
 
+    static CallActivity self() { return self; }
+
     private final Handler ui = new Handler(Looper.getMainLooper());
     private String systemPrompt = "";
     private AiProfile primaryProfile;
@@ -62,8 +64,13 @@ public class CallActivity extends Activity {
     }
     private final List<Map<String, String>> history = new ArrayList<>();
     private final List<JSONObject> transcript = new ArrayList<>();
+    private final JSONArray spokenLines = new JSONArray();
 
     private CallEngine engine;
+    private CallRecorder callRecorder;
+    private boolean saveCallRecord = true;
+    private String recordingId;
+    private long callStartedAt;
     private AudioRouter audioRouter;
     private Ringtone ringtone;
     private Vibrator vibrator;
@@ -109,9 +116,10 @@ public class CallActivity extends Activity {
         // 浮窗是 TYPE_APPLICATION_OVERLAY，永远压在 Activity 之上，通话期间直接收起
         FloatingPetService fs = FloatingPetService.self();
         if (fs != null) fs.setOverlayVisible(false);
-        // 正在播的其它语音立刻停下，避免和通话叠音
+        // 正在播的其它语音/通话录音立刻停下，避免和通话叠音
         Tts.stop();
         VoicePlayer.stop();
+        CallRecordings.stop();
         // 后台语音服务必须停——两个 CallEngine 同时采集+播放会产生两种声音
         try {
             Intent stopBg = new Intent(this, BackgroundVoiceService.class);
@@ -140,6 +148,11 @@ public class CallActivity extends Activity {
         buildUi();
 
         boolean auto = getIntent().getBooleanExtra("auto", false);
+        if (Build.VERSION.SDK_INT >= 26 && getSharedPreferences("wwp", MODE_PRIVATE)
+                .getBoolean("telecom_integration", false)) {
+            WanwanConnectionService.startOrAttach(getApplicationContext(),
+                    !getIntent().getBooleanExtra("auto", false));
+        }
         if (auto) ui.post(this::connect);
         else startRinging();
     }
@@ -301,6 +314,10 @@ public class CallActivity extends Activity {
         try { if (vibrator != null) vibrator.cancel(); } catch (Exception ignored) {}
     }
 
+    void connectFromTelecom() { connect(); }
+
+    void hangupFromTelecom() { hangup(); }
+
     // ---------- 接通 ----------
     private void connect() {
         if (connected || ended) return;
@@ -309,7 +326,9 @@ public class CallActivity extends Activity {
         audioRouter = new AudioRouter(this);
         audioRouter.start();
         connected = true;
+        if (Build.VERSION.SDK_INT >= 26) WanwanConnectionService.markActive();
         connectAt = System.currentTimeMillis();
+        callStartedAt = connectAt;
         lastUserAt = connectAt;
         nextProactiveAt = connectAt + 1500;
         statusTv.setText("已接通");
@@ -342,6 +361,20 @@ public class CallActivity extends Activity {
                     scheduleIdleSettled();
                 }
             });
+            saveCallRecord = getSharedPreferences("wwp", MODE_PRIVATE)
+                    .getBoolean("call_record", true);
+            if (saveCallRecord) {
+                try {
+                    recordingId = Long.toString(System.currentTimeMillis()) + "-"
+                            + Integer.toHexString((int) (Math.random() * 0x7fffffff));
+                    callRecorder = new CallRecorder(CallRecordings.dir(this), recordingId);
+                    engine.setRecorder(callRecorder);
+                } catch (Exception e) {
+                    Log.w("CallActivity", "call recording init failed", e);
+                    callRecorder = null;
+                    recordingId = null;
+                }
+            }
             engine.start();
             // 启动沉默检查：每 5 秒看看要不要主动搭话或超时挂断
             startSilenceCheck();
@@ -627,6 +660,7 @@ public class CallActivity extends Activity {
         um.put("role", "user");
         um.put("content", userText.trim());
         synchronized (history) { history.add(um); }
+        noteUserSpoken(userText);
         final String requestId = "u-" + myTurn + "-" + System.nanoTime();
         incrementPending(pendingLlmByTurn, myTurn);
         new Thread(() -> llmTurn(userText.trim(), myTurn, requestId), "wwp-call-llm").start();
@@ -808,6 +842,29 @@ public class CallActivity extends Activity {
         return false;
     }
 
+    /** 记录实际送入 TTS 的句子；完整记录按时间排列，聊天回填仍使用 transcript。 */
+    private void noteSpoken(String text) {
+        if (!saveCallRecord || text == null || text.trim().isEmpty()) return;
+        try {
+            JSONObject line = new JSONObject();
+            line.put("who", "her");
+            line.put("text", text.trim());
+            line.put("at", System.currentTimeMillis());
+            synchronized (spokenLines) { spokenLines.put(line); }
+        } catch (Exception ignored) {}
+    }
+
+    private void noteUserSpoken(String text) {
+        if (!saveCallRecord || text == null || text.trim().isEmpty()) return;
+        try {
+            JSONObject line = new JSONObject();
+            line.put("who", "me");
+            line.put("text", text.trim());
+            line.put("at", System.currentTimeMillis());
+            synchronized (spokenLines) { spokenLines.put(line); }
+        } catch (Exception ignored) {}
+    }
+
     private void speakSentence(String sentence, int myTurn) {
         if (sentence == null || sentence.trim().isEmpty() || ended || turn.get() != myTurn) return;
         final String text = sentence.trim();
@@ -826,6 +883,7 @@ public class CallActivity extends Activity {
                     android.util.Log.i("CallActivity", "call tts dropped (turn/ended) len=" + text.length() + " synthMs=" + ms);
                     return;
                 }
+                noteSpoken(text);
                 android.util.Log.i("CallActivity", "call tts ok len=" + text.length() + " synthMs=" + ms);
                 CallEngine e = engine;
                 if (e != null) e.speak(samples, rate);
@@ -850,6 +908,7 @@ public class CallActivity extends Activity {
 
         String farewell = "好，那我先挂啦，拜拜，想我了随时打给我。";
         String q = heardText == null ? "" : heardText.trim();
+        noteUserSpoken(q);
         if (!q.isEmpty()) {
             JSONObject tr = new JSONObject();
             try {
@@ -884,27 +943,75 @@ public class CallActivity extends Activity {
         ended = true;
         farewellActive = false;
         turn.incrementAndGet();
+        if (Build.VERSION.SDK_INT >= 26) WanwanConnectionService.end();
         stopRinging();
         ui.removeCallbacks(silenceCheckRunnable); // 停掉沉默检测
         if (farewellCheckRunnable != null) ui.removeCallbacks(farewellCheckRunnable);
-        long dur = connected ? (System.currentTimeMillis() - connectAt) / 1000 : 0;
-        if (engine != null) engine.stop();
+        final long dur = connected ? (System.currentTimeMillis() - connectAt) / 1000 : 0;
+        final boolean wasAnswered = connected;
+        final CallRecorder recorderToFinish = callRecorder;
+        final String savedRecordingId = recordingId;
+        final long savedStartedAt = callStartedAt;
+        callRecorder = null;
+        recordingId = null;
+        CallEngine callEngine = engine;
+        if (callEngine != null) {
+            callEngine.setRecorder(null);
+            callEngine.stop();
+        }
         if (audioRouter != null) { audioRouter.stop(); audioRouter = null; }
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             am.setMode(AudioManager.MODE_NORMAL);
         } catch (Exception ignored) {}
-        try {
-            JSONObject o = new JSONObject();
-            o.put("durationSec", dur);
-            o.put("answered", connected);
-            JSONArray tr = new JSONArray();
-            synchronized (transcript) {
-                for (JSONObject t : transcript) tr.put(t);
-            }
-            o.put("transcript", tr);
-            WanwanNative.pushToJs("window.__wanwanCallEnded && window.__wanwanCallEnded(" + o + ")");
-        } catch (Exception ignored) {}
+
+        final JSONArray tr = new JSONArray();
+        synchronized (transcript) {
+            for (JSONObject t : transcript) tr.put(t);
+        }
+        final JSONArray lines = new JSONArray();
+        synchronized (spokenLines) {
+            for (int i = 0; i < spokenLines.length(); i++) lines.put(spokenLines.optJSONObject(i));
+        }
+        final Context appCtx = getApplicationContext();
+        if (saveCallRecord && savedRecordingId != null) {
+            Thread saveThread = new Thread(() -> {
+                String recordId = null;
+                boolean savedOk = false;
+                boolean audio = false;
+                try {
+                    recorderToFinish.finish();
+                    JSONObject saved = CallRecordings.save(appCtx, savedRecordingId, savedStartedAt,
+                            dur, tr, lines, recorderToFinish.wavFile());
+                    savedOk = saved != null;
+                    audio = savedOk && saved.optBoolean("audioAvailable");
+                    if (savedOk) recordId = savedRecordingId;
+                } catch (Exception e) {
+                    Log.w("CallActivity", "save call recording failed", e);
+                }
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("durationSec", dur);
+                    o.put("answered", wasAnswered);
+                    o.put("transcript", tr);
+                    o.put("recordingSaved", savedOk);
+                    o.put("audioAvailable", audio);
+                    if (recordId != null) o.put("recordingId", recordId);
+                    WanwanNative.pushToJs("window.__wanwanCallEnded && window.__wanwanCallEnded(" + o + ")");
+                } catch (Exception ignored) {}
+            }, "wwp-call-save");
+            saveThread.setDaemon(true);
+            saveThread.start();
+        } else {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("durationSec", dur);
+                o.put("answered", wasAnswered);
+                o.put("transcript", tr);
+                o.put("recordingSaved", false);
+                WanwanNative.pushToJs("window.__wanwanCallEnded && window.__wanwanCallEnded(" + o + ")");
+            } catch (Exception ignored) {}
+        }
         self = null;
         // 通话结束，若主 App 不在前台则把浮窗放回来
         FloatingPetService fs = FloatingPetService.self();
@@ -921,5 +1028,6 @@ public class CallActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         if (!ended) hangup();
+        if (Build.VERSION.SDK_INT >= 26) WanwanConnectionService.end();
     }
 }
