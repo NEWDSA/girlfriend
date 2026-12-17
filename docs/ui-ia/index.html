@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>晚晚 · 信息架构改造说明（改造前后对照）</title>
+<style>
+  :root {
+    --ink: #3f2f26; --ink2: #6f5a4d; --muted: #8d7668;
+    --line: #e4d6c8; --accent: #b06f58; --bg: #fbf6ef;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 0 80px;
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.75 -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 28px; }
+  header {
+    padding: 56px 0 28px; border-bottom: 1px solid var(--line); margin-bottom: 36px;
+  }
+  header h1 { margin: 0 0 10px; font-size: 30px; letter-spacing: .5px; }
+  header p { margin: 0; color: var(--muted); font-size: 13.5px; }
+  h2 {
+    margin: 52px 0 16px; font-size: 21px; letter-spacing: .5px;
+    padding-bottom: 10px; border-bottom: 1px solid var(--line);
+  }
+  h3 { margin: 28px 0 10px; font-size: 16px; }
+  p { margin: 10px 0; }
+  ul { margin: 10px 0; padding-left: 22px; }
+  li { margin: 5px 0; }
+  code {
+    background: #f2e6da; border-radius: 5px; padding: 1px 6px;
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: #8a5340;
+  }
+  .kpi { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 24px 0 8px; }
+  .kpi div {
+    background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px;
+  }
+  .kpi b { display: block; font-size: 24px; color: var(--accent); letter-spacing: .5px; }
+  .kpi span { font-size: 12px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0 6px; font-size: 13.5px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--ink2); background: #f7ede1; font-size: 12.5px; letter-spacing: .4px; }
+  td.bad { color: #a6453a; }
+  td.good { color: #4a7a52; }
+  .tag {
+    display: inline-block; margin: 0 4px 4px 0; padding: 1px 8px; border-radius: 999px;
+    font-size: 11.5px; background: #f1e3d5; color: #8a5a45;
+  }
+  .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin: 18px 0 10px; }
+  .shot { background: #fff; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  .shot img { display: block; width: 100%; height: auto; }
+  .shot figcaption {
+    padding: 9px 13px; font-size: 12px; color: var(--muted);
+    border-top: 1px solid var(--line); background: #fdf9f3;
+  }
+  .shot figcaption b { color: var(--ink2); font-weight: 600; }
+  figure { margin: 0; }
+  .note {
+    background: #fdf3e7; border-left: 3px solid #d8a98b; border-radius: 0 12px 12px 0;
+    padding: 12px 16px; margin: 18px 0; font-size: 13.5px; color: #6f5344;
+  }
+  .flow {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    font-size: 13px; margin: 10px 0 18px;
+  }
+  .flow span {
+    background: #fff; border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
+  }
+  .flow i { color: #c2ab9c; font-style: normal; }
+  footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>晚晚 · 界面信息架构改造</h1>
+  <p>范围：<code>wanwan-pet-app/wanwan-pet/</code>（index.html / styles.css / src/main.js）。原则：不删功能，只重排与收纳；桌面（窗口 / 桌宠）与移动端（窄屏）同时照顾。</p>
+</header>
+
+<div class="kpi">
+  <div><b>7 → 5</b><span>主界面可见入口（移动端：铃铛 + 聊天 / 换装 / 投喂 / 更多）<br>桌面端另留「放到桌面」胶囊，共 6 个</span></div>
+  <div><b>5517px → 1072px</b><span>设置页最长滚动距离<br>（约 7 屏 → 最长 1.4 屏，多数分区 1 屏）</span></div>
+  <div><b>10 → 9</b><span>设置页分区，改为逐个分区进入<br>（不再一条长页平铺）</span></div>
+  <div><b>9 → 7</b><span>聊天「＋」面板条目<br>（移出两个与设置重复的状态开关）</span></div>
+</div>
+
+<h2>一、改造前的入口清单</h2>
+<p>逐屏盘点所有可见入口（按钮 / 面板 / 菜单 / 快捷入口），并标注问题类型。</p>
+
+<h3>1. 主界面</h3>
+<table>
+  <tr><th>位置</th><th>入口</th><th>频率判断</th><th>问题</th></tr>
+  <tr><td>顶栏</td><td>提醒（铃铛图标）</td><td>中</td><td class="bad">只有一个图标、无文字，容易被当成装饰；角标 <code>#bellDot</code> 在代码里从未点亮，是死状态</td></tr>
+  <tr><td>顶栏</td><td>更多（⋯）</td><td>高</td><td class="bad">唯一入口却是「二级容器」，里面又套「设置」三级</td></tr>
+  <tr><td>顶栏（桌面）</td><td>放到桌面 / 回到桌面</td><td>中</td><td class="bad">与设置里的「让她住在桌面上」开关重复</td></tr>
+  <tr><td>底部 dock</td><td>聊天</td><td>最高</td><td>—</td></tr>
+  <tr><td>底部 dock</td><td>换装</td><td>中高</td><td class="bad">与设置里「形象与换装 / 3D 模型 / 服装包 / 立绘」语义分散</td></tr>
+  <tr><td>底部 dock</td><td>投喂</td><td>中</td><td>—</td></tr>
+  <tr><td>底部 dock</td><td>小窗</td><td>低</td><td class="bad">窗口形态切换，与「放到桌面 / 大窗」三处同义，占着高频位</td></tr>
+</table>
+
+<h3>2. 「更多」面板</h3>
+<table>
+  <tr><th>类型</th><th>入口</th><th>问题</th></tr>
+  <tr><td>开关 ×3</td><td>提示音 / 自主学习 / 写小游戏</td><td class="bad">都该属于「设置」的某个主题，却被单独摆在首屏；说明文字长，占据可视面积</td></tr>
+  <tr><td>按钮 ×5</td><td>设置 · 模型/知识库/语音/外观/记忆/桌面模式</td><td class="bad">一个按钮塞 6 个关键词，进入后是一条 5517px 的长页</td></tr>
+  <tr><td></td><td>陪伴 · 一起听歌/看剧</td><td class="bad">真正的功能入口被埋在二级面板的身份不明的按钮里</td></tr>
+  <tr><td></td><td>晚晚的柜子</td><td class="bad">同上，低频但被平铺展示</td></tr>
+  <tr><td></td><td>把她放回原位</td><td class="bad">维护动作混在功能入口里</td></tr>
+  <tr><td></td><td>清空今天的提醒状态</td><td class="bad">和「提醒」分居两地</td></tr>
+  <tr><td>说明块</td><td>关于晚晚（含授权协议）</td><td class="bad">常驻 4 段文字，视觉噪音</td></tr>
+</table>
+
+<h3>3. 设置页（单页 10 个区块）</h3>
+<table>
+  <tr><th>区块</th><th>控件规模</th><th>问题</th></tr>
+  <tr><td>语音与通话</td><td>开关 4 + 下拉 3 + 输入 7 + 按钮 4</td><td class="bad">与聊天「＋」里的「语音播报」重复</td></tr>
+  <tr><td>形象与换装</td><td>开关 + 滑块 2 + 文件 3 + 列表</td><td class="bad">与聊天「＋」里的「形象」重复；与 dock「换装」概念重叠</td></tr>
+  <tr><td>界面与背景</td><td>滑块 + 色板 + 图片 + 按钮 3</td><td>低频</td></tr>
+  <tr><td>天气与场景</td><td>输入 3 + 下拉 2 + 按钮 2 + 场景 6</td><td class="bad">低频却占一整屏</td></tr>
+  <tr><td>AI 模型</td><td>列表 + 下拉 3 + 表单 10</td><td class="bad">中频功能，被埋在滚动第 1500px 之后</td></tr>
+  <tr><td>Telegram Bot 同步</td><td>输入 1 + 按钮 4 + 开关 1</td><td class="bad">极低频，却在滚动第 2000px+</td></tr>
+  <tr><td>主动互动</td><td>开关 1</td><td class="bad">与「更多」里的「自主学习 / 写小游戏」本是一类，却分居两处</td></tr>
+  <tr><td>桌面宠物</td><td>开关 2 + 滑块 1 + 按钮 2</td><td class="bad">「锁定位置」与浮窗圆形按钮菜单重复；桌面模式与顶栏胶囊重复</td></tr>
+  <tr><td>权限与系统操作</td><td>开关 1</td><td>低频</td></tr>
+  <tr><td>记忆与知识库</td><td>列表 2 + 按钮 5</td><td class="bad">重要但埋在最后，滚动 5000px 才到</td></tr>
+</table>
+
+<h3>4. 聊天页「＋」面板（9 项同权）</h3>
+<table>
+  <tr><th>入口</th><th>性质</th><th>问题</th></tr>
+  <tr><td>拍照 / 相册 / 视频 / 文件 / 位置</td><td>发送内容</td><td>—</td></tr>
+  <tr><td>通话</td><td>会话能力</td><td>—</td></tr>
+  <tr><td>模型 · xx</td><td>会话状态切换</td><td>—（保留在聊天内，切换频繁）</td></tr>
+  <tr><td>形象 · 2D 插画</td><td>全局状态</td><td class="bad">与设置「2D 插画形象」重复；标签带状态文字，撑成两行</td></tr>
+  <tr><td>语音播报 · 开</td><td>全局状态</td><td class="bad">与设置「女声语音」重复；同样撑成两行</td></tr>
+</table>
+
+<h3>5. 其它</h3>
+<ul>
+  <li><b>桌宠 / 悬浮窗圆形按钮</b>（聊天 / 锁定位置 / 大窗 / 关闭悬浮层）：独立于主界面，本次保留不动。</li>
+  <li><b>小窗模式面板</b>（今天列表 + 回到大窗）：属于模式内导航，保留。</li>
+  <li><b>提醒页</b>：4 个按钮挤成一行导致文案竖排换行（"+ 添加提 / 醒"）。</li>
+</ul>
+
+<h2>二、问题归纳</h2>
+<ul>
+  <li><span class="tag">重复</span>语音播报、2D/3D 形象、锁定位置、桌面模式各有 2 个开关，状态还分散在「更多 / 设置 / 聊天」三处。</li>
+  <li><span class="tag">低频占高频位</span>「小窗」形态切换占着 dock；「提示音 / 自主学习 / 写小游戏」三个开关占着「更多」首屏。</li>
+  <li><span class="tag">埋太深</span>设置是一条 5517px 的长页：AI 模型在 ~1500px、Telegram 在 ~2000px、记忆与知识库在 ~5000px；「陪伴（听歌看剧）」藏在按钮文案里。</li>
+  <li><span class="tag">分散</span>提醒相关分布在顶栏、更多、设置三处；形象相关分布在 dock、更多、设置、聊天四处。</li>
+  <li><span class="tag">视觉噪音</span>顶栏 3 个浮起控件 + 常驻的「关于」版权段落 + 聊天加号里带状态的长标签。</li>
+</ul>
+
+<h2>三、改造方案</h2>
+<p>核心是「一个容器 + 两级层次」：主界面只留 4 个高频入口，其余全部收进底部「更多」，在「更多」内按频率分成「常用 / 设置」两组，每个设置分区是一张独立页（带返回键）。</p>
+
+<div class="flow">
+  <span>主界面</span><i>→</i><span>聊天</span><span>换装</span><span>投喂</span><span>更多</span>
+  <i>→</i><span>更多：常用 4 行</span><i>+</i><span>设置 9 行</span><i>+</i><span>关于（折叠）</span>
+</div>
+
+<h3>主界面（mobile + 桌面窗口通用）</h3>
+<ul>
+  <li>顶栏只保留时间信息，右侧只放<b>一个铃铛</b>（用户第二轮要求）：角标直接显示下一条提醒的时间（如 <code>22:40</code>），没有定时提醒但有一次性的则显示条数；点击直达提醒列表。桌面端把铃铛放在「放到桌面」胶囊右侧。</li>
+  <li>底部 dock 固定 4 项：<b>聊天 · 换装 · 投喂 · 更多</b>。小窗模式移入「更多」。</li>
+  <li>「更多」里保留提醒入口作为次级入口（显示下一条提醒摘要）。</li>
+</ul>
+
+<h3>「更多」= 功能中心</h3>
+<ul>
+  <li><b>常用</b>：提醒与时间表（显示下一条提醒）、陪伴 · 听歌看剧（显示是否在播）、晚晚的柜子（显示件数）、小窗模式（移动端）。每行右侧一句动态摘要，不点进去也知道现状。</li>
+  <li><b>设置</b>：语音与通话 / 形象与换装 / 界面与背景 / 天气与场景 / AI 模型 / 互动与主动 / 记忆与知识库 / 桌面、浮窗与权限 / 连接与同步。每行同样带一句摘要（当前语音引擎、当前形象、透明度、当前模型、记忆条数等）。</li>
+  <li><b>关于</b>：默认折叠，需要时才展开版权与手势说明。</li>
+</ul>
+
+<h3>设置：一个分区一张页</h3>
+<ul>
+  <li>9 个分区互不干扰，进入后页头出现返回键（‹）回到「更多」；同一张 sheet 内原地换内容，不闪不跳。</li>
+  <li>原本散落的开关各归其位：提示音 → 语音与通话；自主学习 / 写小游戏 → 互动与主动（与「她主动惦记你」同组）；把她放回原位 → 界面与背景；清空今天的提醒状态 → 提醒页底部。</li>
+  <li>提醒页 4 个按钮改为 2×2 网格，不再出现文案竖排。</li>
+</ul>
+
+<h3>聊天「＋」面板</h3>
+<ul>
+  <li>9 → 7 项：保留 拍照 / 相册 / 视频 / 文件 / 位置 / 通话 / 模型；把「形象」「语音播报」两个全局状态开关移回设置对应分区，面板不再出现换行标签。</li>
+</ul>
+
+<h2>四、入口对照表</h2>
+<table>
+  <tr><th>功能</th><th>改造前位置</th><th>改造后位置</th><th>说明</th></tr>
+  <tr><td>聊天</td><td>dock 第 1 位</td><td>dock 第 1 位</td><td class="good">不变（最高频）</td></tr>
+  <tr><td>换装</td><td>dock 第 2 位</td><td>dock 第 2 位</td><td class="good">不变</td></tr>
+  <tr><td>投喂</td><td>dock 第 3 位</td><td>dock 第 3 位</td><td class="good">不变</td></tr>
+  <tr><td>更多 / 功能中心</td><td>顶栏 ⋯</td><td>dock 第 4 位</td><td>挪到拇指更容易够到的位置</td></tr>
+  <tr><td>提醒与时间表</td><td>顶栏铃铛（无角标、死状态）</td><td>顶栏铃铛（角标显示下一条时间 / 待办条数）+ 更多 › 常用（次级）</td><td>直达列表；行内点击编辑、左滑或长按删除</td></tr>
+  <tr><td>陪伴 · 听歌看剧</td><td>更多 ›「陪伴 · 一起听歌 / 看剧」按钮</td><td>更多 › 常用</td><td>升到常用组，摘要显示播放状态</td></tr>
+  <tr><td>晚晚的柜子</td><td>更多 › 按钮</td><td>更多 › 常用</td><td>摘要显示件数</td></tr>
+  <tr><td>小窗模式</td><td>dock 第 4 位</td><td>更多 › 常用（移动端）</td><td>窗口形态属低频，让出 dock 位；桌面端不需要，直接不显示</td></tr>
+  <tr><td>放到桌面 / 回到桌面</td><td>顶栏胶囊 + 设置开关</td><td>顶栏胶囊（桌面端）</td><td>主入口留在顶栏；设置内的同名开关保留在「桌面、浮窗与权限」</td></tr>
+  <tr><td>女声语音</td><td>设置 › 语音与通话</td><td>更多 › 设置 › 语音与通话</td><td>唯一入口（聊天「＋」的重复项已移除）</td></tr>
+  <tr><td>提示音</td><td>更多 › 开关</td><td>语音与通话（第 1 行）</td><td>与语音同主题，合并</td></tr>
+  <tr><td>自主学习 / 写小游戏</td><td>更多 › 开关 ×2</td><td>互动与主动</td><td>与「她主动惦记你」合成一组「她主动做什么」</td></tr>
+  <tr><td>2D / 3D 形象</td><td>设置 + 聊天「＋」</td><td>形象与换装</td><td>唯一入口</td></tr>
+  <tr><td>语音播报</td><td>设置 + 聊天「＋」</td><td>语音与通话</td><td>唯一入口</td></tr>
+  <tr><td>AI 模型 / 文生图</td><td>设置（第 1500px 起）</td><td>更多 › 设置 › AI 模型</td><td>1 次点击直达；聊天内「模型 · 管理模型…」也跳到这里</td></tr>
+  <tr><td>记忆与知识库</td><td>设置（第 5000px 起）</td><td>更多 › 设置 › 记忆与知识库</td><td>不再需要从头滚到底</td></tr>
+  <tr><td>Telegram 同步</td><td>设置（第 2000px+）</td><td>更多 › 设置 › 连接与同步</td><td>语义更明确</td></tr>
+  <tr><td>桌面 / 浮窗 / 权限</td><td>设置 › 桌面宠物 + 权限与系统操作</td><td>更多 › 设置 › 桌面、浮窗与权限</td><td>两个相邻区块合成一个分区</td></tr>
+  <tr><td>锁定位置</td><td>浮窗菜单 + 设置</td><td>浮窗菜单 + 桌面、浮窗与权限</td><td>保留两处（上下文不同），仍是同一个开关、双向同步</td></tr>
+  <tr><td>把她放回原位</td><td>更多 › 按钮</td><td>界面与背景</td><td>归到「位置/外观」主题</td></tr>
+  <tr><td>清空今天的提醒状态</td><td>更多 › 按钮</td><td>提醒页底部</td><td>和使用场景在一起</td></tr>
+  <tr><td>关于 / 版权</td><td>更多 › 常驻段落</td><td>更多 › 折叠区</td><td>默认收起</td></tr>
+  <tr><td>桌宠圆形按钮菜单</td><td>桌宠 / 浮窗</td><td>不变</td><td>该形态没有 dock，保持原样避免跨端割裂</td></tr>
+</table>
+
+<h2>五、界面截图（改造前 / 改造后）</h2>
+
+<h3>主界面 · 移动端 390×844</h3>
+<div class="shots">
+  <figure class="shot"><img src="before-home-mobile.png" alt="改造前主界面"><figcaption><b>改造前</b>：顶栏 2 个浮起图标（提醒、更多）+ dock 4 项，共 6 个入口</figcaption></figure>
+  <figure class="shot"><img src="after-home-mobile.png" alt="改造后主界面"><figcaption><b>改造后</b>：顶栏只剩时间，dock 4 项（聊天 / 换装 / 投喂 / 更多），共 4 个入口</figcaption></figure>
+</div>
+
+<h3>「更多」· 移动端</h3>
+<div class="shots">
+  <figure class="shot"><img src="before-more-mobile.png" alt="改造前更多"><figcaption><b>改造前</b>：3 个长说明开关 + 5 个同权重按钮 + 常驻关于段落</figcaption></figure>
+  <figure class="shot"><img src="after-more-mobile.png" alt="改造后更多"><figcaption><b>改造后</b>：常用 4 行 + 设置 9 行，每行带状态摘要，关于折叠</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="after-menu-narrow.png" alt="窄屏 360×640"><figcaption><b>窄屏 360×640</b>：行文案自动省略，不换行、不溢出</figcaption></figure>
+  <figure class="shot"><img src="after-mini-mobile.png" alt="小窗模式"><figcaption>小窗模式（现在从「更多 › 常用」进入）：今天列表 + 回到大窗保持原样</figcaption></figure>
+</div>
+
+<h3>设置 · 移动端</h3>
+<div class="shots">
+  <figure class="shot"><img src="before-settings-mobile.png" alt="改造前设置首屏"><figcaption><b>改造前</b>：单页 10 个区块，首屏只有一个区块</figcaption></figure>
+  <figure class="shot"><img src="after-settings-voice-mobile.png" alt="改造后语音与通话"><figcaption><b>改造后</b>：分区页「语音与通话」（页头带返回键），提示音已并入</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="before-settings-bottom-mobile.png" alt="改造前设置底部"><figcaption><b>改造前</b>：要滚到 ~5000px 才看到记忆与知识库</figcaption></figure>
+  <figure class="shot"><img src="after-settings-ai-mobile.png" alt="改造后 AI 模型分区"><figcaption><b>改造后</b>：AI 模型一张页，从「更多」1 次点击直达</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="after-settings-ui-mobile.png" alt="界面与背景分区"><figcaption>「界面与背景」：透明度 / 背景色 / 背景图 / 放回原位收在一页</figcaption></figure>
+  <figure class="shot"><img src="after-remind-mobile.png" alt="提醒页"><figcaption>提醒页：按钮改 2×2 网格，底部新增「清空今天的提醒状态」</figcaption></figure>
+</div>
+
+<h3>聊天「＋」面板 · 移动端</h3>
+<div class="shots">
+  <figure class="shot"><img src="before-chat-plus-mobile.png" alt="改造前加号面板"><figcaption><b>改造前</b>：9 项同权，「形象 · 2D 插画」「语音播报 · 开」撑成两行</figcaption></figure>
+  <figure class="shot"><img src="after-chat-plus-mobile.png" alt="改造后加号面板"><figcaption><b>改造后</b>：7 项，2 行整齐；两个全局状态开关移回设置</figcaption></figure>
+</div>
+
+<h3>桌面窗口 1440×900</h3>
+<div class="shots">
+  <figure class="shot"><img src="before-home-desktop.png" alt="改造前桌面"><figcaption><b>改造前</b>：顶栏 放到桌面 / 提醒 / 更多 三个胶囊，dock 三项</figcaption></figure>
+  <figure class="shot"><img src="after-home-desktop.png" alt="改造后桌面"><figcaption><b>改造后</b>：顶栏只留「放到桌面」，dock 胶囊四项（含更多）</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="before-more-desktop.png" alt="改造前桌面更多"><figcaption><b>改造前</b>：右侧抽屉里 3 开关 + 5 按钮平铺</figcaption></figure>
+  <figure class="shot"><img src="after-more-desktop.png" alt="改造后桌面更多"><figcaption><b>改造后</b>：抽屉内分组列表，13 行一屏看完（桌面端不显示小窗模式）</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="after-settings-look-mobile.png" alt="形象与换装分区（移动端）"><figcaption>移动端「形象与换装」：2D/3D 切换、尺寸、立绘、模型库、服装包收在一页</figcaption></figure>
+  <figure class="shot"><img src="after-settings-look-desktop.png" alt="形象与换装分区（桌面）"><figcaption>桌面端同一分区：沿用右侧抽屉，加宽后滑块与模型列表更好点</figcaption></figure>
+</div>
+
+<div class="note">
+  <b>截图说明：</b>桌面两张图是在无头 Chromium 中注入最小 <code>wanwanDesktop</code> 桥模拟 Electron 窗口（<code>body.desktop-app</code>）拍摄的。无头环境里 3D 模型会自己算出一个垂直偏移 <code>--dy</code>，截图时统一归零，否则只拍到腿部；这是无头渲染特有的现象，Electron 实机由真实 WebGL 计算，改造前后表现一致。
+</div>
+
+<h2>六、改动清单与验证</h2>
+<h3>改动文件</h3>
+<table>
+  <tr><th>文件</th><th>改动</th></tr>
+  <tr><td><code>index.html</code></td><td>顶栏移除「更多」，保留「放到桌面」并新增铃铛（第二轮）；dock 改为 聊天·换装·投喂·更多；样式与脚本版本号 +1</td></tr>
+  <tr><td><code>styles.css</code></td><td>新增 <code>.menu-group / .menu-card / .menu-row / .menu-ico / .menu-txt</code> 列表样式、<code>.set-pane</code> 分区显隐、<code>.sheet-back</code> 返回键、<code>.about-fold</code> 折叠区、<code>.sheet-actions.wrap</code> 2 列按钮；页头改为 flex 以容纳返回键</td></tr>
+  <tr><td><code>src/main.js</code></td><td>「更多」重写为分组功能中心；设置页按 <code>data-pane</code> 拆成 9 个分区并在同一 sheet 内切换；新增 <code>SETTINGS_PANES / showSettingsPane / setSheetBack / menuRow</code> 等；提示音、自主学习、写小游戏、放回原位、清空提醒状态迁位；聊天「＋」精简；<code>openSheet</code> 支持原地换内容并同步 <code>chat-open</code> 状态</td></tr>
+  <tr><td><code>assets3d/pet.js</code></td><td>按仓库约定用 <code>npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife</code> 重新生成，未手改产物</td></tr>
+</table>
+
+<h3>验证</h3>
+<ul>
+  <li><code>npm test</code>：telegram-desktop、chat-trim 两个离线回归全部 PASS。</li>
+  <li>浏览器自测脚本：遍历 9 个设置分区（每个分区只显示自己的 pane、返回键可回到「更多」）、常用 3 项（提醒 / 陪伴 / 柜子）、小窗模式、聊天「＋」面板、聊天内「管理模型…」跳到 AI 分区，全程 <code>window.onerror</code> 与 <code>unhandledrejection</code> 均为空。</li>
+  <li>移动端在 390×844 与 360×640 两种宽度验证；桌面在 1440×900 验证（窗口模式 + 工具栏抽屉）。</li>
+  <li>未改动：桌宠 / 悬浮窗圆形按钮菜单、小窗模式面板、提醒的全部能力、所有设置项本身（仅位置变化）。</li>
+</ul>
+
+<h2>七、第二轮：提醒入口前置（顶栏铃铛）</h2>
+<p>第一轮把提醒收进「更多」后，实际高频的「看一眼 / 改一条 / 删一条」多了一次跳转。这一轮把铃铛放回顶栏右侧，但只加这一个控件。</p>
+<ul>
+  <li><b>角标 = 状态</b>：有下一条定时提醒时显示时间（<code>22:40</code>）；只有一次性提醒时显示条数（<code>2</code>）；每日提醒关掉且没有一次性提醒时角标隐藏。角标随提醒改动、开关切换、定时 tick 自动刷新。</li>
+  <li><b>点击直达列表</b>：铃铛直接打开提醒页，不再经过「更多」；「更多 › 常用 › 提醒与时间表」保留为次级入口，并继续显示下一条提醒的摘要。</li>
+  <li><b>编辑</b>：点列表任意一行，下方表单自动填入该条的时间 / 称呼 / 台词 / 动作，改完保存即覆盖原条目（原逻辑已支持，本次补上可发现性提示）。</li>
+  <li><b>删除</b>：新增左滑删除（拖动超过 72px 松手即删，带滑出动画）与长按删除（650ms 后二次确认）。纵向滑动仍然交给列表滚动，不会误触；行尾原来的 ✕ 按钮保留。</li>
+  <li><b>顺带修掉遮挡</b>：提醒页打开时不再启用「人物 peek 浮在抽屉上」的样式，标题与首行不再被人物挡住。</li>
+</ul>
+
+<div class="shots">
+  <figure class="shot"><img src="after-home-mobile.png" alt="移动端顶栏铃铛"><figcaption><b>移动端</b>：顶栏右侧只有铃铛，角标 <code>22:40</code> 是下一条提醒</figcaption></figure>
+  <figure class="shot"><img src="after-bell-remind-mobile.png" alt="移动端提醒列表"><figcaption><b>点击后直达列表</b>：点一行编辑、左滑 / 长按删除，标题不再被遮挡</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="after-home-desktop.png" alt="桌面端顶栏铃铛"><figcaption><b>桌面端</b>：「放到桌面」胶囊右侧是铃铛 + 角标，顶栏没有其它新增控件</figcaption></figure>
+  <figure class="shot"><img src="after-bell-remind-desktop.png" alt="桌面端提醒抽屉"><figcaption>桌面端点击后为右侧抽屉，行内同样支持点行编辑 / 左滑或长按删除</figcaption></figure>
+</div>
+<div class="shots">
+  <figure class="shot"><img src="after-bell-swipe-mobile.png" alt="左滑删除后的列表"><figcaption>左滑删除 22:40「洗漱」后：列表少一条，角标自动变成下一条 <code>23:30</code></figcaption></figure>
+  <figure class="shot"><img src="after-more-mobile.png" alt="更多里的次级提醒入口"><figcaption>「更多 › 常用 › 提醒与时间表」保留为次级入口</figcaption></figure>
+</div>
+
+<h3>第二轮改动点</h3>
+<table>
+  <tr><th>位置</th><th>改动</th></tr>
+  <tr><td><code>index.html</code></td><td>顶栏 <code>.top-actions</code> 内新增 <code>#bellBtn</code>（铃铛图标 + <code>#bellBadge</code> 角标），未增加任何其它控件；<code>pet.js?v=79</code></td></tr>
+  <tr><td><code>styles.css</code></td><td>新增 <code>.bell-badge</code>（时间 / 条数角标）、<code>.sched li</code> 的滑动与滑出过渡、<code>.sched-hint</code> 操作提示</td></tr>
+  <tr><td><code>src/main.js</code></td><td>新增 <code>updateBellBadge()</code>（并在 <code>tickTopBar</code>、<code>saveReminders</code>、<code>saveOneShots</code>、提醒开关处调用）；<code>bind('#bellBtn', openSchedule)</code>；<code>renderSchedItems</code> 内新增指针手势（横滑删除 + 长按删除，纵向滚动不接管）；提醒页不启用 peek</td></tr>
+</table>
+
+<footer>
+  本轮只调整信息架构与呈现层级，功能集合与数据存储逻辑未变；如需继续收敛，可以考虑把「界面与背景 / 天气与场景」合并成「外观」，或把「连接与同步」并入「AI 模型」页尾。
+</footer>
+
+</div>
+</body>
+</html>
