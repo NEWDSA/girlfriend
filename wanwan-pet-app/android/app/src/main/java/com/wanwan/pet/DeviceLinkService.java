@@ -1,0 +1,840 @@
+package com.wanwan.pet;
+
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.util.Log;
+
+import androidx.core.content.ContextCompat;
+
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import okhttp3.Call;
+import okhttp3.Callback;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+
+/** 与电脑端保持一条双向任务长连接。投屏采集由 MirrorService 负责，触控注入不在本类中。 */
+public class DeviceLinkService extends Service {
+    private static final String TAG = "WanwanLink";
+    private static final String PREF = "wwp_link";
+    private static final String ACTION_RESTART = "com.wanwan.pet.link.RESTART";
+    private static final int NOTIFICATION_ID = 78;
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final long[] BACKOFF = {3000, 5000, 10000, 20000, 40000, 60000};
+
+    private static volatile DeviceLinkService instance;
+    private static volatile boolean connected;
+    private static volatile String statusText = "未连接";
+    private static volatile String lastError = "";
+    private static volatile String desktopName = "";
+    private static final org.json.JSONArray pendingOffers = new org.json.JSONArray();
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService tasks = Executors.newSingleThreadExecutor();
+    private final ExecutorService transfers = Executors.newCachedThreadPool();
+    private OkHttpClient http;
+    private WebSocket socket;
+    private WifiManager.WifiLock wifiLock;
+    private android.os.PowerManager.WakeLock wakeLock;
+    private int generation;
+    private int backoffIndex;
+    private boolean stopped;
+    private boolean authenticating;
+    private final java.util.LinkedHashMap<String, Long> seenTaskIds = new java.util.LinkedHashMap<>();
+    private String host = "";
+    private int port = 47820;
+
+    public static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREF, Context.MODE_PRIVATE);
+    }
+
+    public static boolean isEnabled(Context ctx) {
+        return prefs(ctx).getBoolean("enabled", false);
+    }
+
+    public static boolean isPaired(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        return !sp.getString("device_id", "").isEmpty() && !sp.getString("token", "").isEmpty();
+    }
+
+    public static void ensure(Context ctx) {
+        ensure(ctx, false);
+    }
+
+    private static void ensure(Context ctx, boolean restart) {
+        try {
+            if (isEnabled(ctx) && isPaired(ctx)) {
+                Intent intent = new Intent(ctx, DeviceLinkService.class);
+                if (restart) intent.setAction(ACTION_RESTART);
+                ContextCompat.startForegroundService(ctx, intent);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ensure failed: " + t.getClass().getSimpleName());
+        }
+    }
+
+    public static void setEnabled(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean("enabled", on).apply();
+        if (on) ensure(ctx);
+        else {
+            try { ctx.stopService(new Intent(ctx, DeviceLinkService.class)); } catch (Throwable ignored) {}
+            connected = false;
+            statusText = "已关闭";
+            emitState();
+        }
+    }
+
+    public static JSONObject stateJson(Context ctx) {
+        try {
+            SharedPreferences sp = prefs(ctx);
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            o.put("supported", true);
+            o.put("enabled", sp.getBoolean("enabled", false));
+            o.put("paired", isPaired(ctx));
+            o.put("connected", connected && instance != null);
+            o.put("connecting", instance != null && !connected);
+            o.put("host", sp.getString("host", ""));
+            o.put("port", sp.getInt("port", 47820));
+            o.put("deviceId", sp.getString("device_id", ""));
+            o.put("deviceName", sp.getString("device_name", android.os.Build.MODEL));
+            o.put("desktopName", desktopName);
+            o.put("status", statusText);
+            o.put("lastError", lastError);
+            o.put("mirrorActive", MirrorService.isActive());
+            o.put("controlEnabled", RemoteControlService.isEnabled(ctx));
+            o.put("controlConnected", RemoteControlService.isConnected());
+            return o;
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    static void emitState() {
+        try {
+            Context ctx = instance != null ? instance : null;
+            if (ctx == null) return;
+            JSONObject state = stateJson(ctx);
+            WanwanNative.pushToJs("window.__wanwanLinkState && window.__wanwanLinkState(" + state + ")");
+            NotificationHelper.refresh(ctx);
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        instance = this;
+        Notifier.channels(this);
+        http = new OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .pingInterval(20, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build();
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "wanwan-link");
+                wifiLock.setReferenceCounted(false);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "wanwan:device-link");
+                wakeLock.setReferenceCounted(false);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        try {
+            startForeground(NOTIFICATION_ID, Notifier.linkStatus(this, statusText));
+        } catch (Throwable t) {
+            Log.w(TAG, "startForeground failed: " + t.getClass().getSimpleName());
+        }
+        SharedPreferences sp = prefs(this);
+        host = sp.getString("host", "").trim();
+        port = sp.getInt("port", 47820);
+        if (!sp.getBoolean("enabled", false) || !isPaired(this) || host.isEmpty()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        acquireWifiLock();
+        // MainActivity.onCreate、配对成功和开机广播可能连续 ensure。已有连接/正在连接时
+        // 重复 startService 不应generation++并主动踢掉自己，否则启动后会出现 restart 竞争。
+        boolean restart = intent != null && ACTION_RESTART.equals(intent.getAction());
+        if (!restart && !stopped && generation > 0 && (connected || authenticating || socket != null)) {
+            Log.i(TAG, "onStartCommand ignored: link already active gen=" + generation);
+            return START_STICKY;
+        }
+        stopped = false;
+        generation++;
+        try { if (socket != null) socket.close(1000, "restart"); } catch (Exception ignored) {}
+        socket = null;
+        connect(generation);
+        return START_STICKY;
+    }
+
+    private void acquireWifiLock() {
+        try { if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire(); } catch (Throwable ignored) {}
+        try { if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(); } catch (Throwable ignored) {}
+    }
+
+    private void releaseWifiLock() {
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}
+        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) {}
+    }
+
+    private void connect(final int gen) {
+        if (stopped || gen != generation) return;
+        SharedPreferences sp = prefs(this);
+        host = sp.getString("host", host).trim();
+        port = sp.getInt("port", port);
+        if (host.isEmpty()) return;
+        connected = false;
+        authenticating = false;
+        statusText = "正在连接电脑…";
+        lastError = "";
+        emitState();
+        String url = "ws://" + host + ":" + port + "/v1/ws";
+        Request request;
+        try {
+            request = new Request.Builder().url(url).build();
+        } catch (Exception e) {
+            failLater(gen, "电脑地址格式不正确");
+            return;
+        }
+        try {
+            http.newWebSocket(request, new WebSocketListener() {
+                @Override public void onOpen(WebSocket webSocket, Response response) {
+                    if (gen != generation || stopped) {
+                        webSocket.close(1000, "stale");
+                        return;
+                    }
+                    socket = webSocket;
+                    authenticating = true;
+                    statusText = "正在验证配对…";
+                    JSONObject auth = new JSONObject();
+                    try {
+                        auth.put("type", "auth");
+                        auth.put("deviceId", prefs(DeviceLinkService.this).getString("device_id", ""));
+                        auth.put("token", prefs(DeviceLinkService.this).getString("token", ""));
+                        webSocket.send(auth.toString());
+                    } catch (Exception ignored) {}
+                    emitState();
+                }
+
+                @Override public void onMessage(WebSocket webSocket, String text) {
+                    if (gen != generation) return;
+                    handleMessage(webSocket, text);
+                }
+
+                @Override public void onClosing(WebSocket webSocket, int code, String reason) {
+                    webSocket.close(1000, null);
+                    onClosed(webSocket, code, reason);
+                }
+
+                @Override public void onClosed(WebSocket webSocket, int code, String reason) {
+                    if (gen != generation || stopped) {
+                        if (socket == webSocket) socket = null;
+                        return;
+                    }
+                    if (socket == webSocket) socket = null;
+                    connected = false;
+                    authenticating = false;
+                    if (code == 4003 || code == 4004) {
+                        lastError = code == 4004 ? "配对已被电脑移除" : "配对令牌无效";
+                        statusText = "需要重新配对";
+                        if (code == 4004) unpair(DeviceLinkService.this, false);
+                        prefs(DeviceLinkService.this).edit().putBoolean("enabled", false).apply();
+                        stopped = true;
+                        emitState();
+                        stopSelf();
+                        return;
+                    }
+                    statusText = "连接已断开，等待重连";
+                    emitState();
+                    MirrorService.stopOnDisconnect();
+                    scheduleRetry(gen);
+                }
+
+                @Override public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                    if (gen != generation || stopped) {
+                        if (socket == webSocket) socket = null;
+                        return;
+                    }
+                    if (socket == webSocket) socket = null;
+                    connected = false;
+                    authenticating = false;
+                    lastError = "无法连接电脑";
+                    statusText = "等待重连";
+                    emitState();
+                    MirrorService.stopOnDisconnect();
+                    scheduleRetry(gen);
+                }
+            });
+        } catch (Throwable t) {
+            failLater(gen, "连接失败");
+        }
+    }
+
+    private void failLater(int gen, String message) {
+        lastError = message;
+        statusText = "等待重连";
+        emitState();
+        scheduleRetry(gen);
+    }
+
+    private void scheduleRetry(final int gen) {
+        if (stopped || gen != generation) return;
+        final long delay = BACKOFF[Math.min(backoffIndex++, BACKOFF.length - 1)];
+        handler.removeCallbacksAndMessages(null);
+        handler.postDelayed(() -> {
+            if (!stopped && gen == generation) connect(gen);
+        }, delay);
+    }
+
+    private void handleMessage(final WebSocket ws, String raw) {
+        try {
+            JSONObject msg = new JSONObject(raw);
+            String type = msg.optString("type", "");
+            if ("ready".equals(type)) {
+                connected = true;
+                authenticating = false;
+                backoffIndex = 0;
+                desktopName = msg.optString("desktopName", "我的电脑");
+                statusText = "已连接 " + desktopName;
+                lastError = "";
+                emitState();
+                sendControlStatus();
+                return;
+            }
+            if ("pong".equals(type)) return;
+            if ("rtc-signal".equals(type)) {
+                String direction = msg.optString("direction", "");
+                if ("phone-screen".equals(direction)) {
+                    MirrorService.onRtcSignal(msg);
+                } else if ("pc-screen".equals(direction)) {
+                    WanwanNative.pushToJs("window.__wanwanLinkEvent && window.__wanwanLinkEvent(" + msg + ")");
+                }
+                return;
+            }
+            if ("rtc-signal-error".equals(type)) {
+                WanwanNative.pushToJs("window.__wanwanLinkEvent && window.__wanwanLinkEvent(" + msg + ")");
+                return;
+            }
+            if ("ping".equals(type)) {
+                JSONObject pong = new JSONObject().put("type", "pong");
+                ws.send(pong.toString());
+                return;
+            }
+            if ("control".equals(type)) {
+                final String requestId = msg.optString("requestId", "");
+                final String action = msg.optString("action", "");
+                final JSONObject args = msg.optJSONObject("args");
+                if (requestId.isEmpty() || action.isEmpty()) return;
+                RemoteControlService.performAction(action, args == null ? new JSONObject() : args,
+                        (ok, message) -> sendControlResult(ws, requestId, ok, message));
+                return;
+            }
+            if ("task".equals(type)) {
+                final String id = msg.optString("id", "");
+                final String action = msg.optString("action", "");
+                final JSONObject args = msg.optJSONObject("args");
+                if (id.isEmpty() || action.isEmpty()) return;
+                synchronized (seenTaskIds) {
+                    long now = System.currentTimeMillis();
+                    java.util.Iterator<java.util.Map.Entry<String, Long>> it = seenTaskIds.entrySet().iterator();
+                    while (it.hasNext()) {
+                        if (now - it.next().getValue() > 24 * 60 * 60 * 1000L) it.remove();
+                    }
+                    if (seenTaskIds.containsKey(id)) {
+                        JSONObject duplicate = new JSONObject();
+                        duplicate.put("type", "task-result");
+                        duplicate.put("id", id);
+                        duplicate.put("ok", true);
+                        duplicate.put("message", "duplicate-ignored");
+                        duplicate.put("duplicate", true);
+                        ws.send(duplicate.toString());
+                        return;
+                    }
+                    seenTaskIds.put(id, now);
+                    if (seenTaskIds.size() > 1000) {
+                        java.util.Iterator<String> oldest = seenTaskIds.keySet().iterator();
+                        if (oldest.hasNext()) { oldest.next(); oldest.remove(); }
+                    }
+                }
+                tasks.execute(() -> executeTask(ws, id, action, args == null ? new JSONObject() : args));
+                return;
+            }
+            if ("task-result".equals(type)) {
+                String id = msg.optString("id", "");
+                JSONObject result = new JSONObject();
+                result.put("type", "result");
+                result.put("requestId", id);
+                result.put("ok", msg.optBoolean("ok", false));
+                result.put("message", msg.optString("message", ""));
+                WanwanNative.pushToJs("window.__wanwanLinkResult && window.__wanwanLinkResult(" + result + ")");
+                return;
+            }
+            if ("file-offer".equals(type) || "file-decision".equals(type)
+                    || "media-result".equals(type) || "media-state".equals(type)
+                    || "pc-screen".equals(type) || "pc-control-result".equals(type)
+                    || "relay".equals(type)) {
+                if ("file-offer".equals(type)) {
+                    synchronized (pendingOffers) {
+                        pendingOffers.put(msg);
+                        while (pendingOffers.length() > 20) pendingOffers.remove(0);
+                    }
+                }
+                WanwanNative.pushToJs("window.__wanwanLinkEvent && window.__wanwanLinkEvent(" + msg + ")");
+                if ("file-offer".equals(type) && !FloatingPetService.appForeground) {
+                    JSONObject file = msg.optJSONObject("file");
+                    String name = file != null ? file.optString("name", "文件") : "文件";
+                    Notifier.show(this, "电脑发来文件", name + " · 打开晚晚的设备互联页确认接收");
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "bad message: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void executeTask(WebSocket ws, String id, String action, JSONObject args) {
+        boolean ok;
+        String message;
+        try {
+            switch (action) {
+                case "phone.ping":
+                    ok = true;
+                    message = "手机在线";
+                    break;
+                case "phone.notify": {
+                    String title = clip(args.optString("title", "来自电脑的任务"), 80);
+                    String body = clip(args.optString("body", ""), 1000);
+                    if (body.isEmpty()) { ok = false; message = "通知内容为空"; break; }
+                    Notifier.show(this, title, body);
+                    ok = true;
+                    message = "手机已显示通知";
+                    break;
+                }
+                case "phone.speak": {
+                    String text = clip(args.optString("text", ""), 4000);
+                    if (text.isEmpty()) { ok = false; message = "播报内容为空"; break; }
+                    Tts.init(getApplicationContext());
+                    Tts.speak(text);
+                    ok = true;
+                    message = "已交给手机语音播报";
+                    break;
+                }
+                case "phone.openUrl": {
+                    String url = safeHttpUrl(args.optString("url", ""));
+                    if (url.isEmpty()) { ok = false; message = "只允许 HTTP/HTTPS 网址"; break; }
+                    boolean foreground = FloatingPetService.appForeground;
+                    if (!foreground) Notifier.showLink(this, "电脑发来一个链接", url, url, false);
+                    if (foreground) {
+                        Intent open = new Intent(this, WebBrowserActivity.class);
+                        open.putExtra(WebBrowserActivity.EXTRA_URL, url);
+                        open.putExtra(WebBrowserActivity.EXTRA_TITLE, "电脑发来的网页");
+                        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(open);
+                        message = "已在手机上打开网页";
+                    } else {
+                        message = "已显示通知，点击后打开网页";
+                    }
+                    ok = true;
+                    break;
+                }
+                case "phone.forwardToWanwan": {
+                    String text = clip(args.optString("text", ""), 4000);
+                    if (text.isEmpty()) { ok = false; message = "文字内容为空"; break; }
+                    if (FloatingPetService.appForeground && MainActivity.mainWebView != null) {
+                        String promptId = "p_" + System.currentTimeMillis() + "_" + (int) (Math.random() * 10000);
+                        JSONObject pending = new JSONObject().put("id", promptId).put("text", text);
+                        prefs(this).edit().putString("pending_prompt", pending.toString()).apply();
+                        JSONObject event = new JSONObject().put("id", promptId).put("text", text);
+                        WanwanNative.pushToJs("window.__wanwanLinkPrompt && window.__wanwanLinkPrompt(" + event + ")");
+                        message = "已交给手机端晚晚";
+                    } else {
+                        String promptId = "p_" + System.currentTimeMillis() + "_" + (int) (Math.random() * 10000);
+                        JSONObject pending = new JSONObject().put("id", promptId).put("text", text);
+                        prefs(this).edit().putString("pending_prompt", pending.toString()).apply();
+                        Notifier.showPrompt(this, text);
+                        message = "手机在后台，已显示通知；点击后交给晚晚";
+                    }
+                    ok = true;
+                    break;
+                }
+                case "phone.mirrorStart": {
+                    String uploadUrl = args.optString("uploadUrl", "");
+                    String uploadToken = args.optString("uploadToken", "");
+                    JSONObject r = MirrorService.startFromLink(this, uploadUrl, uploadToken,
+                            args.optInt("fps", 10), args.optInt("maxWidth", 960), args.optInt("quality", 60),
+                            args.optString("transport", "auto"));
+                    ok = r.optBoolean("ok", false);
+                    message = r.optString("message", ok ? "已请求投屏" : "投屏启动失败");
+                    break;
+                }
+                case "phone.mirrorStop": {
+                    MirrorService.stopFromLink(this);
+                    ok = true;
+                    message = "手机投屏已停止";
+                    break;
+                }
+                case "phone.openControlSettings": {
+                    boolean opened = WanwanNative.openAccessibilitySettings(this);
+                    ok = opened;
+                    message = opened ? "已打开手机无障碍设置，请手动启用晚晚远程触控" : "无法打开无障碍设置";
+                    break;
+                }
+                default:
+                    ok = false;
+                    message = "手机暂不支持这个动作";
+            }
+        } catch (Exception e) {
+            ok = false;
+            message = "执行失败：" + e.getClass().getSimpleName();
+        }
+        try {
+            JSONObject result = new JSONObject();
+            result.put("type", "task-result");
+            result.put("id", id);
+            result.put("ok", ok);
+            result.put("message", message);
+            ws.send(result.toString());
+        } catch (Exception ignored) {}
+    }
+
+    public static String safeHttpUrl(String raw) {
+        try {
+            String s = raw == null ? "" : raw.trim();
+            android.net.Uri u = android.net.Uri.parse(s);
+            String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(java.util.Locale.ROOT);
+            if ((scheme.equals("http") || scheme.equals("https")) && u.getHost() != null) return s;
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private static String clip(String s, int max) {
+        if (s == null) return "";
+        s = s.trim();
+        return s.length() <= max ? s : s.substring(0, max);
+    }
+
+    /** 由 WebView 调用；requestId 用于把电脑端结果回传给具体 Promise。 */
+    public boolean sendTask(String requestId, String action, String argsJson) {
+        WebSocket ws = socket;
+        if (!connected || ws == null) return false;
+        try {
+            JSONObject args = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+            JSONObject msg = new JSONObject();
+            msg.put("type", "task");
+            msg.put("id", requestId);
+            msg.put("action", action);
+            msg.put("args", args);
+            return ws.send(msg.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean sendTaskFromContext(Context ctx, String requestId, String action, String argsJson) {
+        DeviceLinkService s = instance;
+        return s != null && s.sendTask(requestId, action, argsJson);
+    }
+
+    /** 高频电脑触控指令：与任务历史分离，requestId 用于匹配逐条执行结果。 */
+    public static boolean sendPcControlFromContext(Context ctx, String requestId, String action, String argsJson) {
+        DeviceLinkService s = instance;
+        WebSocket ws = s != null ? s.socket : null;
+        if (s == null || !s.connected || ws == null) return false;
+        try {
+            JSONObject args = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+            JSONObject msg = new JSONObject();
+            msg.put("type", "pc-control");
+            msg.put("requestId", requestId);
+            msg.put("action", action);
+            msg.put("args", args);
+            // 高频移动的合并/序号字段由 Web 输入状态机提供，不能在原生桥丢失。
+            if (args.has("noAck") || args.has("__noAck")) {
+                msg.put("noAck", args.optBoolean("noAck", args.optBoolean("__noAck", false)));
+                args.remove("noAck");
+                args.remove("__noAck");
+            }
+            if (args.has("seq") || args.has("__seq")) {
+                msg.put("seq", args.optLong("seq", args.optLong("__seq", 0)));
+                args.remove("seq");
+                args.remove("__seq");
+            }
+            return ws.send(msg.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static String takePendingOffers() {
+        synchronized (pendingOffers) {
+            String raw = pendingOffers.toString();
+            while (pendingOffers.length() > 0) pendingOffers.remove(0);
+            return raw;
+        }
+    }
+
+    /** 无障碍服务连接状态变化时通知电脑，并刷新手机面板。 */
+    public static void sendControlStatus() {
+        try {
+            Context ctx = instance;
+            if (ctx != null) {
+                JSONObject payload = RemoteControlService.statusJson(ctx);
+                payload.put("type", "status");
+                JSONObject msg = new JSONObject();
+                msg.put("type", "relay");
+                msg.put("kind", "control-status");
+                msg.put("payload", payload);
+                sendRawFromContext(ctx, msg.toString());
+                emitState();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void sendControlResult(WebSocket ws, String requestId, boolean ok, String message) {
+        try {
+            JSONObject result = new JSONObject();
+            result.put("type", "control-result");
+            result.put("requestId", requestId);
+            result.put("ok", ok);
+            result.put("message", clipStatic(message, 300));
+            ws.send(result.toString());
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean sendRawFromContext(Context ctx, String json) {
+        DeviceLinkService s = instance;
+        if (s == null || !s.connected || s.socket == null) return false;
+        try { return s.socket.send(json); } catch (Exception e) { return false; }
+    }
+
+    public static void sendRtcReady(String direction) {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "rtc-ready");
+            msg.put("direction", direction);
+            sendRawFromContext(instance, msg.toString());
+        } catch (Exception ignored) {}
+    }
+
+    /** 投屏服务把尺寸、授权或采集中断状态通过 relay 告知电脑端。 */
+    public static void sendMirrorStatus(String state, String message) {
+        sendMirrorStatus(state, message, 0, 0);
+    }
+
+    public static void sendMirrorStatus(String state, String message, int width, int height) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("type", "status");
+            payload.put("state", state);
+            payload.put("message", message == null ? "" : clipStatic(message, 300));
+            if (width > 0 && height > 0) {
+                payload.put("width", width);
+                payload.put("height", height);
+            }
+            JSONObject msg = new JSONObject();
+            msg.put("type", "relay");
+            msg.put("kind", "mirror-status");
+            msg.put("payload", payload);
+            sendRawFromContext(instance, msg.toString());
+            emitState();
+        } catch (Exception ignored) {}
+    }
+
+    /** 实际成功上报的帧统计，不把目标 fps 当成实际 fps。 */
+    public static void sendMirrorStats(double actualFps, int frames, long bytes, int lastFrameBytes) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("type", "stats");
+            payload.put("actualFps", actualFps);
+            payload.put("frames", frames);
+            payload.put("bytes", bytes);
+            payload.put("lastFrameBytes", lastFrameBytes);
+            JSONObject msg = new JSONObject();
+            msg.put("type", "relay");
+            msg.put("kind", "mirror-stats");
+            msg.put("payload", payload);
+            sendRawFromContext(instance, msg.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private static String clipStatic(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max);
+    }
+
+    public static JSONObject mediaControl(Context ctx, String action, long position) {
+        return MediaWatchService.control(ctx, action, position);
+    }
+
+    public static void downloadFile(Context ctx, String requestId, String url, String name, long size) {
+        Context app = ctx.getApplicationContext();
+        DeviceLinkService service = instance;
+        if (service == null) {
+            try {
+                JSONObject r = new JSONObject();
+                r.put("ok", false); r.put("requestId", requestId); r.put("error", "service-stopped");
+                WanwanNative.pushToJs("window.__wanwanLinkDownloadDone && window.__wanwanLinkDownloadDone(" + r + ")");
+            } catch (Exception ignored) {}
+            return;
+        }
+        service.transfers.execute(() -> {
+            try {
+                JSONObject result = LinkTransfer.download(app, url, name, size, (done, total) -> {
+                    try {
+                        JSONObject p = new JSONObject();
+                        p.put("requestId", requestId);
+                        p.put("done", done); p.put("total", total);
+                        WanwanNative.pushToJs("window.__wanwanLinkDownloadProgress && window.__wanwanLinkDownloadProgress(" + p + ")");
+                    } catch (Exception ignored) {}
+                });
+                result.put("requestId", requestId);
+                result.put("name", name);
+                WanwanNative.pushToJs("window.__wanwanLinkDownloadDone && window.__wanwanLinkDownloadDone(" + result + ")");
+                Notifier.show(app, "文件已接收", name + " · 可在设备互联页打开");
+            } catch (Exception e) {
+                try {
+                    JSONObject r = new JSONObject();
+                    r.put("ok", false); r.put("requestId", requestId);
+                    r.put("error", e.getClass().getSimpleName());
+                    WanwanNative.pushToJs("window.__wanwanLinkDownloadDone && window.__wanwanLinkDownloadDone(" + r + ")");
+                } catch (Exception ignored) {}
+                Notifier.show(app, "文件接收失败", name);
+            }
+        });
+    }
+
+    public static JSONObject pair(Context ctx, String host, int port, String code, String name) {
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .build();
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject body = new JSONObject();
+            body.put("code", code);
+            body.put("name", name);
+            body.put("model", Build.BRAND + " " + Build.MODEL);
+            Request request = new Request.Builder()
+                    .url("http://" + host + ":" + port + "/v1/pair")
+                    .post(RequestBody.create(body.toString(), JSON))
+                    .build();
+            try (Response response = client.newCall(request).execute()) {
+                String raw = response.body() != null ? response.body().string() : "{}";
+                JSONObject data = new JSONObject(raw);
+                if (response.isSuccessful() && data.optBoolean("ok")) {
+                    SharedPreferences.Editor e = prefs(ctx).edit()
+                            .putString("host", host)
+                            .putInt("port", port)
+                            .putString("device_id", data.getString("deviceId"))
+                            .putString("token", data.getString("token"))
+                            .putString("desktop_name", data.optString("desktopName", ""))
+                            .putBoolean("enabled", true);
+                    e.commit();
+                    ensure(ctx, true);
+                    out.put("ok", true);
+                    out.put("desktopName", data.optString("desktopName", "我的电脑"));
+                } else {
+                    out.put("ok", false);
+                    out.put("error", data.optString("error", "pair-failed"));
+                }
+            }
+        } catch (Exception e) {
+            try {
+                out.put("ok", false);
+                out.put("error", "cannot-connect");
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    public static void unpair(Context ctx, boolean clearHost) {
+        MirrorService.stopOnDisconnect();
+        synchronized (pendingOffers) {
+            while (pendingOffers.length() > 0) pendingOffers.remove(0);
+        }
+        SharedPreferences.Editor e = prefs(ctx).edit()
+                .remove("device_id")
+                .remove("token")
+                .putBoolean("enabled", false);
+        if (clearHost) e.remove("host").remove("desktop_name");
+        e.apply();
+        desktopName = "";
+        connected = false;
+        statusText = "未配对";
+        lastError = "";
+    }
+
+    public static String takePendingPrompt(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        String raw = sp.getString("pending_prompt", "");
+        if (!raw.isEmpty()) sp.edit().remove("pending_prompt").apply();
+        return raw;
+    }
+
+    public static void clearPendingPrompt(Context ctx, String id) {
+        try {
+            JSONObject p = new JSONObject(prefs(ctx).getString("pending_prompt", ""));
+            if (id == null || id.equals(p.optString("id"))) {
+                prefs(ctx).edit().remove("pending_prompt").apply();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    public void onDestroy() {
+        stopped = true;
+        generation++;
+        handler.removeCallbacksAndMessages(null);
+        MirrorService.stopOnDisconnect();
+        try { if (socket != null) socket.close(1000, "service-stop"); } catch (Exception ignored) {}
+        socket = null;
+        connected = false;
+        releaseWifiLock();
+        tasks.shutdownNow();
+        transfers.shutdownNow();
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+            else stopForeground(true);
+        } catch (Throwable ignored) {}
+        if (instance == this) instance = null;
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+
+    private static final class NotificationHelper {
+        static void refresh(Context ctx) {
+            try {
+                if (instance == null) return;
+                android.app.NotificationManager nm = (android.app.NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.notify(NOTIFICATION_ID, Notifier.linkStatus(ctx, statusText));
+            } catch (Throwable ignored) {}
+        }
+    }
+}

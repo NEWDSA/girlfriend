@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>晚晚屏幕采集</title>
+</head>
+<body>
+  <video id="source" muted playsinline autoplay></video>
+  <script>
+    const { ipcRenderer } = require('electron');
+    const pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+    let sessionId = '';
+    let direction = 'pc-screen';
+    let stream = null;
+    let sender = null;
+    let closed = false;
+    let statsTimer = null;
+
+    function send(signal) {
+      if (!sessionId || closed) return;
+      ipcRenderer.send('ww-rtc-host-signal', { sessionId, direction, signal });
+    }
+
+    async function start(options) {
+      sessionId = String(options.sessionId || '');
+      try {
+        console.log('getDisplayMedia start');
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: {
+            frameRate: { ideal: options.fps || 30, max: options.fps || 30 },
+            width: { ideal: options.maxWidth || 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+        if (closed) { stream.getTracks().forEach(t => t.stop()); return; }
+        console.log('getDisplayMedia ok', stream.getVideoTracks().length);
+        const video = document.getElementById('source');
+        video.srcObject = stream;
+        await video.play().catch(() => {});
+        const track = stream.getVideoTracks()[0];
+        sender = pc.addTrack(track, stream);
+        const params = sender.getParameters();
+        if (params.encodings && params.encodings.length) {
+          params.encodings[0].maxBitrate = options.maxBitrate || 6000000;
+          params.encodings[0].maxFramerate = options.fps || 30;
+          params.encodings[0].priority = 'high';
+          params.degradationPreference = 'maintain-framerate';
+          sender.setParameters(params).catch(() => {});
+        }
+        track.addEventListener('ended', () => stop('source-ended'));
+        ipcRenderer.send('ww-rtc-host-ready', { sessionId, width: track.getSettings().width || 0, height: track.getSettings().height || 0 });
+        statsTimer = setInterval(async () => {
+          try {
+            const reports = await pc.getStats();
+            let outbound = null;
+            let pair = null;
+            reports.forEach(r => {
+              if (r.type === 'outbound-rtp' && r.kind === 'video') outbound = r;
+              if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r;
+            });
+            if (outbound) {
+              ipcRenderer.send('ww-rtc-host-stats', {
+                sessionId,
+                fps: outbound.framesPerSecond || 0,
+                bitrateKbps: Math.round((outbound.bytesSent || 0) * 8 / 1000),
+                rttMs: Math.round((pair?.currentRoundTripTime || 0) * 1000),
+                width: outbound.frameWidth || track.getSettings().width || 0,
+                height: outbound.frameHeight || track.getSettings().height || 0,
+              });
+            }
+          } catch {}
+        }, 1000);
+      } catch (error) {
+        ipcRenderer.send('ww-rtc-host-error', { sessionId, message: String(error && error.message || error).slice(0, 200) });
+        stop('capture-failed', false);
+      }
+    }
+
+    pc.addEventListener('icecandidate', event => {
+      if (!event.candidate) return;
+      send({
+        type: 'ice', candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid || '', sdpMLineIndex: event.candidate.sdpMLineIndex || 0,
+      });
+    });
+    pc.addEventListener('connectionstatechange', () => {
+      ipcRenderer.send('ww-rtc-host-state', { sessionId, state: pc.connectionState });
+      if (pc.connectionState === 'failed') ipcRenderer.send('ww-rtc-host-error', { sessionId, message: 'RTC connection failed' });
+    });
+
+    ipcRenderer.on('ww-rtc-host-offer', async (_event, envelope) => {
+      try {
+        sessionId = String(envelope.sessionId || sessionId);
+        const signal = envelope.signal || {};
+        if (signal.type === 'offer') {
+          await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          send({ type: 'answer', sdp: answer.sdp });
+        } else if (signal.type === 'ice' && signal.candidate) {
+          await pc.addIceCandidate({ candidate: signal.candidate, sdpMid: signal.sdpMid || '', sdpMLineIndex: signal.sdpMLineIndex || 0 });
+        } else if (signal.type === 'bye') {
+          stop('peer-bye', false);
+        }
+      } catch (error) {
+        ipcRenderer.send('ww-rtc-host-error', { sessionId, message: String(error && error.message || error).slice(0, 200) });
+      }
+    });
+
+    function stop(reason, notify = true) {
+      if (closed) return;
+      closed = true;
+      clearInterval(statsTimer);
+      try { if (notify) send({ type: 'bye' }); } catch {}
+      try { stream?.getTracks().forEach(t => t.stop()); } catch {}
+      try { pc.close(); } catch {}
+      ipcRenderer.send('ww-rtc-host-closed', { sessionId, reason });
+    }
+    ipcRenderer.on('ww-rtc-host-stop', () => stop('desktop-stop', false));
+    ipcRenderer.on('ww-rtc-host-start', (_event, options) => { void start(options || {}); });
+    window.__wwRtcHostStart = start;
+  </script>
+</body>
+</html>

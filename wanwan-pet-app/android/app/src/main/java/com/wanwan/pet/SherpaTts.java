@@ -33,11 +33,21 @@ public final class SherpaTts {
     public interface Callback { void onDone(JSONObject result); }
 
     public interface GenCallback { void onAudio(float[] samples, int rate, Throwable error); }
+    public interface CancelCheck { boolean cancelled(); }
 
     /** 通话回路用：直接返回 PCM 样本（不写 wav），在合成线程回调。 */
     public static void generateAsync(String text, GenCallback cb) {
+        generateAsync(text, null, cb);
+    }
+
+    /** @param cancelCheck 在排队任务真正开始合成前检查；被打断的旧句子不再占用单线程合成器。 */
+    public static void generateAsync(String text, CancelCheck cancelCheck, GenCallback cb) {
         exec.execute(() -> {
             try {
+                if (cancelCheck != null && cancelCheck.cancelled()) {
+                    cb.onAudio(null, 0, null);
+                    return;
+                }
                 OfflineTts t = ensure();
                 com.k2fsa.sherpa.onnx.GeneratedAudio g = t.generate(text, defaultSid(), 1.0f);
                 scheduleUnload();

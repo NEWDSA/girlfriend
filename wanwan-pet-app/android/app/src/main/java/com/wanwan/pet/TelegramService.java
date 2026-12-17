@@ -362,6 +362,7 @@ public class TelegramService extends Service {
         if (!aiLocal && !WanwanNative.consumePaidRequest(this)) {
             throw new AiException("paid-budget-exceeded");
         }
+        AiProfile profile = AiProfile.fromPrefs(aiSp, "ai_");
         String[] cfg = {aiBase, aiModel, aiKey == null ? "" : aiKey};
 
         JSONArray messages = new JSONArray();
@@ -382,7 +383,8 @@ public class TelegramService extends Service {
         body.put("model", cfg[1]);
         body.put("messages", messages);
         body.put("temperature", 0.9);
-        body.put("max_tokens", 500);
+        if (profile != null) profile.applyRequestOptions(body, aiLocal ? 512 : 500);
+        else body.put("max_tokens", 500);
 
         String base = cfg[0] == null ? "" : cfg[0].replaceAll("/+$", "");
         HttpURLConnection conn = null;
@@ -427,6 +429,7 @@ public class TelegramService extends Service {
                 }
                 text = sb.toString().trim();
             }
+            text = ModelText.clean(text);
             if (text.isEmpty()) throw new AiException("ai-empty-reply");
             return text;
         } catch (AiException e) {

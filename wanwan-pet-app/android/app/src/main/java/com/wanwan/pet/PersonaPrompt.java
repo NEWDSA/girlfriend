@@ -37,27 +37,65 @@ final class PersonaPrompt {
     }
 
     static String forVoice(Context ctx) {
-        return build(ctx, "voiceRules");
+        return build(ctx, "voiceRules", "voice");
     }
 
     static String forNotification(Context ctx) {
-        return build(ctx, "notificationRules");
+        return build(ctx, "notificationRules", "notification");
     }
 
     static String forTelegram(Context ctx) {
-        return build(ctx, "")
+        return build(ctx, "", "telegram")
                 + "\n\n现在正在 Telegram 私聊。直接输出简短、自然的中文回复，"
                 + "像平时聊天一样回应他；不要调用工具，不要输出卡片、按钮、标记语言或解释。";
     }
 
-    private static String build(Context ctx, String rulesKey) {
+    /** 通话的精简提示词额外带一小段今日生活与记忆，让她有自己的事可讲。 */
+    static String forCall(Context ctx, String fallback) {
+        String base = forLocal(ctx, "call", fallback);
+        JSONObject snapshot = readSnapshot(ctx);
+        String context = snapshot == null ? "" : snapshot.optString("context", "").trim();
+        if (context.isEmpty()) return base;
+        String life = "\n\n【你最近的生活和记忆，打电话时可以自然讲给他听】\n"
+                + limit(context, 2400);
+        // 用户的自定义追加规则仍保持在最终 system 末尾。
+        int customAt = base.indexOf("\n\n【用户自定义规则】");
+        if (customAt < 0) return base + life;
+        return base.substring(0, customAt) + life + base.substring(customAt);
+    }
+
+    /** 本地小模型只保留短身份、可选自定义核心和追加规则，不带入完整生活/知识库上下文。 */
+    static String forLocal(Context ctx, String scene, String fallback) {
+        JSONObject snapshot = readSnapshot(ctx);
+        JSONObject prompt = snapshot == null ? null : snapshot.optJSONObject("prompt");
+        StringBuilder sb = new StringBuilder(fallback == null ? "" : fallback.trim());
+        if (prompt != null && prompt.optBoolean("advanced", false)) {
+            String customCore = prompt.optString("core", "").trim();
+            if (!customCore.isEmpty()) {
+                sb.append("\n\n【用户自定义核心人设（优先于默认身份与表达习惯）】\n")
+                        .append(limit(customCore, 1600));
+            }
+        }
+        String rules = customRules(prompt, scene);
+        if (!rules.isEmpty()) sb.append("\n\n【用户自定义规则】\n").append(rules);
+        return sb.toString();
+    }
+
+    private static String build(Context ctx, String rulesKey, String scene) {
         JSONObject snapshot = readSnapshot(ctx);
         JSONObject defaults = readAsset(ctx);
+        JSONObject prompt = snapshot == null ? null : snapshot.optJSONObject("prompt");
 
-        // 安装包内的 persona.json 始终是最新版；快照 core 仅作为资源缺失时的兜底。
-        String core = firstNonEmpty(
-                fieldFromAsset(defaults, "core"),
-                snapshot == null ? "" : snapshot.optString("core", ""));
+        // 默认核心始终优先使用安装包内的最新 persona.json；高级覆盖启用时改用用户文本。
+        String core = "";
+        if (prompt != null && prompt.optBoolean("advanced", false)) {
+            core = prompt.optString("core", "").trim();
+        }
+        if (core.isEmpty()) {
+            core = firstNonEmpty(
+                    fieldFromAsset(defaults, "core"),
+                    snapshot == null ? "" : snapshot.optString("core", ""));
+        }
         // 写游戏开关关闭时，后台也不注入 gameHobby 这段（很长），省 token 并避免她主动提写游戏。
         // 主界面会在切换开关时同步快照；这里读同一个 SharedPreferences 作为双保险。
         boolean gameWrite = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
@@ -86,7 +124,25 @@ final class PersonaPrompt {
             sb.append(context);
         }
         if (!rules.isEmpty()) sb.append("\n\n").append(rules.trim());
+        String custom = customRules(prompt, scene);
+        if (!custom.isEmpty()) sb.append("\n\n【用户自定义规则】\n").append(custom);
         return sb.toString();
+    }
+
+    private static String customRules(JSONObject prompt, String scene) {
+        if (prompt == null) return "";
+        try {
+            JSONObject scenes = prompt.optJSONObject("scenes");
+            if (scenes == null || !scenes.optBoolean(scene, true)) return "";
+            return limit(prompt.optString("append", "").trim(), 12000);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String limit(String value, int max) {
+        if (value == null) return "";
+        return value.length() <= max ? value : value.substring(0, max);
     }
 
     private static JSONObject readSnapshot(Context ctx) {

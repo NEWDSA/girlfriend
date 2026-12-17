@@ -43,8 +43,11 @@ public final class CallEngine {
     private AcousticEchoCanceler aec;
     private NoiseSuppressor ns;
     private int bargeHits;
+    private volatile CallRecorder recorder;
 
     public CallEngine(Context ctx, Listener l) { this.ctx = ctx; this.listener = l; }
+
+    public void setRecorder(CallRecorder recorder) { this.recorder = recorder; }
 
     public void start() throws Exception {
         asr.start(ctx, new SherpaAsr.Listener() {
@@ -79,6 +82,8 @@ public final class CallEngine {
                 int n = record.read(sbuf, 0, sbuf.length);
                 if (n <= 0) continue;
                 for (int i = 0; i < n; i++) fbuf[i] = sbuf[i] / 32768f;
+                CallRecorder rec = recorder;
+                if (rec != null) rec.recordUser(sbuf, n);
                 try {
                     // 短读时只送实际读到的样本，避免重复识别 fbuf 尾部残留
                     asr.feed(fbuf, n);
@@ -159,6 +164,8 @@ public final class CallEngine {
                 .build();
         outTrack = t;
         t.play();
+        CallRecorder rec = recorder;
+        if (rec != null) rec.beginAssistantTrack();
         int off = 0, chunk = 2048;
         short[] tmp = new short[chunk];
         while (off < s.length && running.get() && playing.get()) {
@@ -166,7 +173,8 @@ public final class CallEngine {
             System.arraycopy(s, off, tmp, 0, n);
             int w = t.write(tmp, 0, n);
             if (w < 0) break;
-            off += n;
+            if (rec != null) rec.recordAssistant(tmp, w, rate);
+            off += w;
         }
         try { t.stop(); } catch (Exception ignored) {}
         t.release();
@@ -174,6 +182,16 @@ public final class CallEngine {
     }
 
     public boolean isPlaying() { return playing.get(); }
+
+    /** 正在播放或还有已合成句子排队；沉默检测不能在多句回复之间误判为说完。 */
+    public boolean isSpeakingOrQueued() {
+        return playing.get() || !pcmQueue.isEmpty();
+    }
+
+    /** 已有可识别的 partial，通常表示用户正在说话或刚说完，暂不主动抢话。 */
+    public boolean userProbablySpeaking() {
+        return asr.hasPartial();
+    }
 
     public void stop() {
         running.set(false);

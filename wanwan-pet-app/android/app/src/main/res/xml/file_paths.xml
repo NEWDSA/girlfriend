@@ -3,6 +3,7 @@
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
     <files-path name="wanwan_files" path="." />
+    <files-path name="call_recordings" path="call-recordings/" />
     <external-files-path name="wanwan_ext_files" path="." />
     <external-cache-path name="wanwan_ext_cache" path="." />
 </paths>

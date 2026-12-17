@@ -80,6 +80,13 @@ export function onPetState(cb) {
   if (isElectron && window.wanwanDesktop.onPetState) window.wanwanDesktop.onPetState(cb);
 }
 
+export function desktopLoginItem(op) {
+  if (!isElectron || !window.wanwanDesktop.loginItem) {
+    return Promise.resolve({ ok: false, supported: false, error: 'unsupported' });
+  }
+  return window.wanwanDesktop.loginItem(op);
+}
+
 export async function androidOverlay(on) {
   // 浮窗页里 Capacitor.Plugins 是空的，但 WanwanNative 一定在；关停止直接走原生桥
   const nb = window.WanwanNative;

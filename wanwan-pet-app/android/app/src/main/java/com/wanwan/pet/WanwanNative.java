@@ -46,9 +46,29 @@ public class WanwanNative {
     private final Context ctx;
     private final FloatingPetService svc;
 
+    // 内部浏览器状态：WebBrowserActivity 在 onResume/onPause 时维护，主界面 AI 层可查询
+    public static volatile String sBrowserUrl = null;
+    public static volatile String sBrowserTitle = null;
+
     public WanwanNative(Context ctx, FloatingPetService svc) {
         this.ctx = ctx.getApplicationContext();
         this.svc = svc;
+    }
+
+    /** 查询内部浏览器当前状态（null 表示浏览器没开/已关）。主界面 AI 层调用。 */
+    @JavascriptInterface
+    public String browserState() {
+        try {
+            String url = sBrowserUrl;
+            if (url == null || url.isEmpty()) return "null";
+            String title = sBrowserTitle == null ? "" : sBrowserTitle;
+            return "{\"ok\":true,\"url\":" + quote(url) + ",\"title\":" + quote(title) + "}";
+        } catch (Throwable t) { return "null"; }
+    }
+
+    private static String quote(String s) {
+        if (s == null) return "\"\"";
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
     // ---------- 原有能力 ----------
@@ -61,6 +81,12 @@ public class WanwanNative {
     @JavascriptInterface
     public void setSystemBarIconStyle(String style) {
         MainActivity.setSystemBarAppearance("dark".equals(style));
+    }
+
+    /** 电脑实时画面的 CSS 全屏开关；只控制系统栏可见性，不停止远控会话。 */
+    @JavascriptInterface
+    public void setRemoteFullscreen(boolean on, boolean landscape) {
+        MainActivity.setRemoteFullscreen(on, landscape);
     }
 
     /** 状态栏高度（dp，WebView 里 1 CSS px = 1 dp）。前端顶部悬浮 UI 用它避开状态栏触摸区域。 */
@@ -107,6 +133,84 @@ public class WanwanNative {
             o.put("ok", true);
             o.put("on", ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).getBoolean("quiet_call", true));
             return o.toString();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    // ---------- 通话录音与文字记录 ----------
+    @JavascriptInterface
+    public String callRecordPref() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            o.put("on", ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE)
+                    .getBoolean("call_record", true));
+            return o.toString();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public String setCallRecordPref(boolean on) {
+        try {
+            ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                    .putBoolean("call_record", on).apply();
+            return ok();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public String callRecordOp(String op, String id, String arg) {
+        try {
+            String action = op == null ? "" : op;
+            switch (action) {
+                case "list": return CallRecordings.listJson(ctx);
+                case "get": return CallRecordings.getJson(ctx, id);
+                case "delete": return CallRecordings.delete(ctx, id);
+                case "shareText": return CallRecordings.share(ctx, id, "text");
+                case "shareAudio": return CallRecordings.share(ctx, id, "audio");
+                case "play": return CallRecordings.play(ctx, id);
+                case "stop": return CallRecordings.stop();
+                default: return err("unknown-op");
+            }
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    // ---------- 系统电话 / SIM 实验性代接 ----------
+    @JavascriptInterface
+    public String phoneSystemStatus() {
+        try {
+            JSONObject o = SimPhoneController.status(ctx);
+            o.put("ok", true);
+            o.put("telecomSupported", Build.VERSION.SDK_INT >= 26);
+            o.put("telecomOn", ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE)
+                    .getBoolean("telecom_integration", false));
+            return o.toString();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public void requestPhonePermissions() {
+        try {
+            if (MainActivity.current != null) MainActivity.current.requestPhoneFeatures();
+            else start(new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Exception ignored) {}
+    }
+
+    @JavascriptInterface
+    public String setSimAutoAnswer(boolean on) {
+        try {
+            SimPhoneController.setEnabled(ctx, on);
+            return phoneSystemStatus();
+        } catch (Exception e) { return err(String.valueOf(e)); }
+    }
+
+    @JavascriptInterface
+    public String setTelecomIntegration(boolean on) {
+        try {
+            ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                    .putBoolean("telecom_integration", on).apply();
+            if (on && Build.VERSION.SDK_INT >= 26) WanwanConnectionService.register(ctx);
+            if (!on && Build.VERSION.SDK_INT >= 26) WanwanConnectionService.end();
+            return phoneSystemStatus();
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
 
@@ -418,7 +522,8 @@ public class WanwanNative {
         try {
             SherpaTts.init(ctx);
             JSONObject cfg = new JSONObject(configJson == null ? "{}" : configJson);
-            if (cfg.optString("base").isEmpty() || cfg.optString("key").isEmpty()) return err("no-llm-config");
+            if (cfg.optString("base").isEmpty()
+                    || (cfg.optString("key").isEmpty() && !cfg.optBoolean("local", false))) return err("no-llm-config");
             if (!ModelManager.groupReady("asr") || !ModelManager.groupReady("tts")) return err("model-not-ready");
             if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
@@ -698,7 +803,7 @@ public class WanwanNative {
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
 
-    /** 聊天里的网页链接：在应用内浏览器打开；AI 的 phone_open_url 仍走系统浏览器。 */
+    /** 聊天链接与 AI 的网页打开操作：统一进入应用内浏览器；系统浏览器仅由网页工具栏手动切换。 */
     @JavascriptInterface
     public String openWebPage(String url, String title) {
         try {
@@ -716,6 +821,223 @@ public class WanwanNative {
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
 
+    // ---------- 设备互联：配对、后台长连接、双向任务 ----------
+    @JavascriptInterface
+    public String linkStatus() {
+        return DeviceLinkService.stateJson(ctx).toString();
+    }
+
+    @JavascriptInterface
+    public String linkPair(String host, int port, String code) {
+        String h = host == null ? "" : host.trim();
+        if (!h.matches("[A-Za-z0-9.\\-]{1,253}")) {
+            return "{\"ok\":false,\"error\":\"bad-host\"}";
+        }
+        if (port < 1 || port > 65535) port = 47820;
+        String c = code == null ? "" : code.trim();
+        if (!c.matches("[0-9]{6}")) return "{\"ok\":false,\"error\":\"bad-code\"}";
+        return DeviceLinkService.pair(ctx, h, port, c, Build.BRAND + " " + Build.MODEL).toString();
+    }
+
+    @JavascriptInterface
+    public String linkSetEnabled(boolean on) {
+        DeviceLinkService.setEnabled(ctx, on);
+        return DeviceLinkService.stateJson(ctx).toString();
+    }
+
+    @JavascriptInterface
+    public String linkUnpair() {
+        try { ctx.stopService(new Intent(ctx, DeviceLinkService.class)); } catch (Throwable ignored) {}
+        DeviceLinkService.unpair(ctx, true);
+        return DeviceLinkService.stateJson(ctx).toString();
+    }
+
+    @JavascriptInterface
+    public boolean linkSend(String requestId, String action, String argsJson) {
+        return DeviceLinkService.sendTaskFromContext(ctx, requestId, action, argsJson);
+    }
+
+    @JavascriptInterface
+    public boolean linkSendPcControl(String requestId, String action, String argsJson) {
+        return DeviceLinkService.sendPcControlFromContext(ctx, requestId, action, argsJson);
+    }
+
+    /** WebView 只发送 pc-screen 方向的 RTC 信封；手机屏幕发布端不经过此桥。 */
+    @JavascriptInterface
+    public boolean linkSendRtcSignal(String json) {
+        try {
+            JSONObject msg = new JSONObject(json == null ? "{}" : json);
+            if (!"rtc-signal".equals(msg.optString("type"))
+                    || !"pc-screen".equals(msg.optString("direction"))) return false;
+            return DeviceLinkService.sendRawFromContext(ctx, msg.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 手机 WebView 通过同源 https://localhost 路径读取电脑 JPEG，绕过混合内容限制。 */
+    @JavascriptInterface
+    public String linkPcFrameUrl(String deviceId, String grant) {
+        try {
+            if (deviceId == null || !deviceId.matches("dev_[a-f0-9]{8,32}")
+                    || grant == null || grant.length() < 20 || grant.length() > 200) return "";
+            return "https://localhost/__ww_pc_frame?action=snapshot&device=" + Uri.encode(deviceId)
+                    + "&grant=" + Uri.encode(grant) + "&t=" + System.currentTimeMillis();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    @JavascriptInterface
+    public String linkMedia(String action, long position) {
+        return DeviceLinkService.mediaControl(ctx, action, position).toString();
+    }
+
+    @JavascriptInterface
+    public String linkTakePendingOffers() {
+        return DeviceLinkService.takePendingOffers();
+    }
+
+    @JavascriptInterface
+    public boolean linkRaw(String json) {
+        return DeviceLinkService.sendRawFromContext(ctx, json);
+    }
+
+    @JavascriptInterface
+    public void linkDownload(String requestId, String url, String name, long size) {
+        DeviceLinkService.downloadFile(ctx, requestId, url, name, size);
+    }
+
+    @JavascriptInterface
+    public String linkOpenFile(String path, String name) {
+        try {
+            LinkTransfer.open(ctx, path, name);
+            return ok();
+        } catch (Exception e) { return err("open-failed"); }
+    }
+
+    @JavascriptInterface
+    public String linkExportDownloads(String path, String name) {
+        try {
+            Uri uri = LinkTransfer.exportToDownloads(ctx, new File(path), name);
+            JSONObject o = new JSONObject();
+            o.put("ok", uri != null);
+            if (uri != null) o.put("uri", uri.toString());
+            return o.toString();
+        } catch (Exception e) { return err("export-failed"); }
+    }
+
+    @JavascriptInterface
+    public String linkTakePendingPrompt() {
+        return DeviceLinkService.takePendingPrompt(ctx);
+    }
+
+    @JavascriptInterface
+    public String linkMirrorActive() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            o.put("active", MirrorService.isActive());
+            return o.toString();
+        } catch (Exception e) { return err("mirror-status-failed"); }
+    }
+
+    @JavascriptInterface
+    public String linkMirrorStop() {
+        MirrorService.stopFromLink(ctx);
+        return ok();
+    }
+
+    @JavascriptInterface
+    public String linkControlStatus() {
+        try {
+            JSONObject o = RemoteControlService.statusJson(ctx);
+            o.put("ok", true);
+            return o.toString();
+        } catch (Exception e) { return err("control-status-failed"); }
+    }
+
+    @JavascriptInterface
+    public boolean linkOpenAccessibilitySettings() {
+        return openAccessibilitySettings(ctx);
+    }
+
+    static boolean openAccessibilitySettings(Context context) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+            return true;
+        } catch (Exception e) { return false; }
+    }
+
+    @JavascriptInterface
+    public void linkClearPrompt(String id) {
+        DeviceLinkService.clearPendingPrompt(ctx, id);
+    }
+
+    @JavascriptInterface
+    public boolean bootRestoreEnabled() {
+        return ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE)
+                .getBoolean("boot_restore_on", true);
+    }
+
+    @JavascriptInterface
+    public boolean setBootRestoreEnabled(boolean on) {
+        return ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE)
+                .edit().putBoolean("boot_restore_on", on).commit();
+    }
+
+    /** 国产 ROM 的“允许自启动”没有统一 API，也查询不到授权状态；只能尽量直达厂商页面。 */
+    @JavascriptInterface
+    public boolean openAutoStartSettings() {
+        String manufacturer = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase(Locale.ROOT);
+        String[][] components;
+        if (manufacturer.contains("xiaomi") || manufacturer.contains("redmi") || manufacturer.contains("poco")) {
+            components = new String[][]{
+                    {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+                    {"com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity"},
+            };
+        } else if (manufacturer.contains("huawei") || manufacturer.contains("honor")) {
+            components = new String[][]{
+                    {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                    {"com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"},
+            };
+        } else if (manufacturer.contains("oppo") || manufacturer.contains("realme") || manufacturer.contains("oneplus")) {
+            components = new String[][]{
+                    {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+                    {"com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"},
+                    {"com.oplus.safecenter", "com.oplus.safecenter.startupapp.StartupAppListActivity"},
+            };
+        } else if (manufacturer.contains("vivo") || manufacturer.contains("iqoo")) {
+            components = new String[][]{
+                    {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"},
+                    {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+            };
+        } else if (manufacturer.contains("meizu")) {
+            components = new String[][]{
+                    {"com.meizu.safe", "com.meizu.safe.security.SHOW_APPSEC"},
+            };
+        } else if (manufacturer.contains("samsung")) {
+            components = new String[][]{
+                    {"com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"},
+            };
+        } else {
+            components = new String[0][];
+        }
+        for (String[] c : components) {
+            try {
+                Intent intent = new Intent();
+                intent.setClassName(c[0], c[1]);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                return true;
+            } catch (Exception ignored) {}
+        }
+        // 找不到厂商专属页面时退回应用详情，让用户手动进入电池/权限设置。
+        return openSettings("app-details").contains("\"ok\":true");
+    }
+
     @JavascriptInterface
     public String openSettings(String panel) {
         String a;
@@ -725,6 +1047,15 @@ public class WanwanNative {
             case "display": a = Settings.ACTION_DISPLAY_SETTINGS; break;
             case "sound": a = Settings.ACTION_SOUND_SETTINGS; break;
             case "battery": a = Settings.ACTION_BATTERY_SAVER_SETTINGS; break;
+            case "battery-optimization": a = Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS; break;
+            case "app-details":
+                try {
+                    a = Settings.ACTION_APPLICATION_DETAILS_SETTINGS;
+                    Intent detail = new Intent(a, Uri.parse("package:" + ctx.getPackageName()));
+                    start(detail);
+                    return ok();
+                } catch (Exception ignored) { a = Settings.ACTION_APPLICATION_SETTINGS; }
+                break;
             case "apps": a = Settings.ACTION_APPLICATION_SETTINGS; break;
             case "location": a = Settings.ACTION_LOCATION_SOURCE_SETTINGS; break;
             case "date": a = Settings.ACTION_DATE_SETTINGS; break;
@@ -735,6 +1066,17 @@ public class WanwanNative {
             case "storage": a = Settings.ACTION_INTERNAL_STORAGE_SETTINGS; break;
             case "write-settings": a = Settings.ACTION_MANAGE_WRITE_SETTINGS; break;
             case "usage": a = Settings.ACTION_USAGE_ACCESS_SETTINGS; break;
+            case "accessibility": a = Settings.ACTION_ACCESSIBILITY_SETTINGS; break;
+            case "manage-default-dialer":
+                // 自管理通话不需要默认拨号角色；这里仅给用户查看系统电话应用设置。
+                try {
+                    Intent dialerSetting = new Intent("android.telecom.action.CHANGE_DEFAULT_DIALER");
+                    start(dialerSetting);
+                    return ok();
+                } catch (Exception ignored) {
+                    a = Settings.ACTION_SETTINGS;
+                }
+                break;
             default: a = Settings.ACTION_SETTINGS;
         }
         try {
@@ -851,10 +1193,16 @@ public class WanwanNative {
     @JavascriptInterface
     public String vibrate(int ms) {
         try {
-            Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            Vibrator v;
+            if (Build.VERSION.SDK_INT >= 31) {
+                android.os.VibratorManager vm = (android.os.VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                v = vm != null ? vm.getDefaultVibrator() : null;
+            } else {
+                v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            }
             if (v == null || !v.hasVibrator()) return err("no-vibrator");
             int dur = Math.max(20, Math.min(2000, ms));
-            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
+            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(dur, 255));
             else v.vibrate(dur);
             return ok();
         } catch (Exception e) { return err(String.valueOf(e)); }
@@ -1137,10 +1485,10 @@ public class WanwanNative {
             saveAiProfile(ed, "ai_fb_", fallback);
             // 配置被取消或删除时必须清掉旧值，否则原生后台仍会继续请求旧地址。
             if (primary == null) {
-                ed.remove("ai_base").remove("ai_model").remove("ai_key").remove("ai_local");
+                clearAiProfile(ed, "ai_");
             }
             if (fallback == null) {
-                ed.remove("ai_fb_base").remove("ai_fb_model").remove("ai_fb_key").remove("ai_fb_local");
+                clearAiProfile(ed, "ai_fb_");
             }
             ed.putInt("ai_paid_limit", root.optInt("paidLimit", 0));
             ed.putLong("ai_config_at", System.currentTimeMillis()).apply();
@@ -1155,10 +1503,25 @@ public class WanwanNative {
         String model = p.optString("model", "");
         String key = p.optString("key", "");
         boolean local = p.optBoolean("local", false);
+        boolean compact = p.optBoolean("compact", local);
+        boolean disableThinking = p.optBoolean("disableThinking", local);
+        int historyLimit = p.optInt("historyLimit", local ? 6 : 0);
+        int maxTokens = p.optInt("maxTokens", local ? 512 : 0);
         ed.putString(prefix + "base", base)
           .putString(prefix + "model", model)
           .putString(prefix + "key", key)
-          .putBoolean(prefix + "local", local);
+          .putBoolean(prefix + "local", local)
+          .putBoolean(prefix + "compact", compact)
+          .putBoolean(prefix + "disableThinking", disableThinking)
+          .putInt(prefix + "historyLimit", historyLimit)
+          .putInt(prefix + "maxTokens", maxTokens);
+    }
+
+    private static void clearAiProfile(SharedPreferences.Editor ed, String prefix) {
+        ed.remove(prefix + "base").remove(prefix + "model").remove(prefix + "key")
+          .remove(prefix + "local").remove(prefix + "compact")
+          .remove(prefix + "disableThinking").remove(prefix + "historyLimit")
+          .remove(prefix + "maxTokens");
     }
 
     /** Service 侧读取主 LLM API 配置；返回 null 表示未配置 */
@@ -1173,13 +1536,17 @@ public class WanwanNative {
     }
 
     private static String[] readAiProfile(SharedPreferences sp, String prefix) {
-        String base = sp.getString(prefix + "base", "");
-        String model = sp.getString(prefix + "model", "");
-        String key = sp.getString(prefix + "key", "");
-        boolean local = sp.getBoolean(prefix + "local", false);
-        if (base == null || base.isEmpty() || model == null || model.isEmpty()) return null;
-        if ((key == null || key.isEmpty()) && !local) return null;
-        return new String[]{base, model, key == null ? "" : key, Boolean.toString(local)};
+        AiProfile p = AiProfile.fromPrefs(sp, prefix);
+        return p == null ? null : new String[]{p.base, p.model, p.key, Boolean.toString(p.local)};
+    }
+
+    /** 原生通话/语音使用完整模型选项；旧四字符串接口继续保留给其他调用方。 */
+    public static AiProfile aiProfile(Context ctx) {
+        return AiProfile.fromPrefs(ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE), "ai_");
+    }
+
+    public static AiProfile fallbackAiProfile(Context ctx) {
+        return AiProfile.fromPrefs(ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE), "ai_fb_");
     }
 
     private static String usageMonth() {
@@ -1230,23 +1597,21 @@ public class WanwanNative {
     }
 
     // ---------- 后台语音陪伴 ----------
+    /** 主 WebView 把已有 localStorage 选择迁移/同步给开机广播；不直接启动服务。 */
+    @JavascriptInterface
+    public void setBackgroundVoicePreference(boolean on) {
+        ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                .putBoolean("bg_voice_on", on).apply();
+    }
+
     @JavascriptInterface
     public String startBackgroundVoice() {
         try {
-            // 通话中禁止启动后台语音——两个 CallEngine 同时跑会叠音
-            if (CallActivity.active()) return err("通话中无法启动后台语音");
-            // 权限：RECORD_AUDIO 没授权直接拒绝（Service 不能弹权限框，只能 Activity 来）
-            if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO)
-                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                return err("请先在设置里授权麦克风");
-            }
-            String[] cfg = aiConfig(ctx);
-            if (cfg == null) return err("请先在设置页配置 AI 模型");
-            if (!SherpaAsr.ready(ctx)) return err("ASR 模型未就绪");
-            if (!SherpaTts.ready()) return err("TTS 模型未就绪");
-            Intent i = new Intent(ctx, BackgroundVoiceService.class);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i);
-            else ctx.startService(i);
+            String precondition = backgroundVoicePrecondition(ctx);
+            if (precondition != null) return err(precondition);
+            ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                    .putBoolean("bg_voice_on", true).apply();
+            startBackgroundVoiceService(ctx);
             return ok();
         } catch (Exception e) { return err(String.valueOf(e)); }
     }
@@ -1254,6 +1619,8 @@ public class WanwanNative {
     @JavascriptInterface
     public String stopBackgroundVoice() {
         try {
+            ctx.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                    .putBoolean("bg_voice_on", false).apply();
             Intent i = new Intent(ctx, BackgroundVoiceService.class);
             ctx.stopService(i);
             return ok();
@@ -1263,6 +1630,30 @@ public class WanwanNative {
     @JavascriptInterface
     public boolean backgroundVoiceRunning() {
         return BackgroundVoiceService.instance != null;
+    }
+
+    static String backgroundVoicePrecondition(Context context) {
+        if (CallActivity.active()) return "通话中无法启动后台语音";
+        if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) return "请先在设置里授权麦克风";
+        if (aiConfig(context) == null) return "请先在设置页配置 AI 模型";
+        if (!SherpaAsr.ready(context)) return "ASR 模型未就绪";
+        SherpaTts.init(context);
+        if (!SherpaTts.ready()) return "TTS 模型未就绪";
+        return null;
+    }
+
+    static void startBackgroundVoiceService(Context context) {
+        context.getSharedPreferences("wwp", Context.MODE_PRIVATE).edit()
+                .putBoolean("boot_voice_pending", false).apply();
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(20260402);
+        } catch (Throwable ignored) {}
+        Intent i = new Intent(context, BackgroundVoiceService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i);
+        else context.startService(i);
     }
 
     // ---------- 使用时长守护：连着玩满阈值就提醒 ----------

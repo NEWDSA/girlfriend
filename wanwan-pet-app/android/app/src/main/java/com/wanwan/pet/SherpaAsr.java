@@ -1,6 +1,7 @@
 package com.wanwan.pet;
 
 import android.content.Context;
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.k2fsa.sherpa.onnx.EndpointConfig;
@@ -40,6 +41,8 @@ public final class SherpaAsr {
     private OnlineStream stream;
     private Listener listener;
     private volatile String lastPartial = "";
+    private volatile long lastPartialAt = 0L;
+    private volatile long lastSoundAt = 0L;
     private boolean autoEndpoint = true;
     private boolean inputFinished = false;
 
@@ -119,6 +122,8 @@ public final class SherpaAsr {
             this.listener = l;
             this.stream = recognizer.createStream("");
             this.lastPartial = "";
+            this.lastPartialAt = 0L;
+            this.lastSoundAt = 0L;
             this.autoEndpoint = segmentAtEndpoint;
             this.inputFinished = false;
             // VAD 是跨会话单例，进入新一轮前清掉上一轮的语音状态
@@ -133,6 +138,8 @@ public final class SherpaAsr {
             stream = null;
             listener = null;
             lastPartial = "";
+            lastPartialAt = 0L;
+            lastSoundAt = 0L;
             inputFinished = false;
             try { if (vad != null) vad.reset(); } catch (Throwable ignored) {}
         }
@@ -149,7 +156,12 @@ public final class SherpaAsr {
         final int count = Math.min(n, window.length);
         final float[] samples = count == window.length ? window : new float[count];
         if (samples != window) System.arraycopy(window, 0, samples, 0, count);
+        double energy = 0;
+        for (float sample : samples) energy += sample * sample;
+        double rms = Math.sqrt(energy / samples.length);
         synchronized (DECODE_LOCK) {
+            long now = SystemClock.uptimeMillis();
+            if (rms >= 0.015) lastSoundAt = now;
             Vad v = vad;
             // silero v4 只接受固定 512 样本窗；不足一帧时跳过 VAD，ASR 仍可接收任意长度
             if (v != null && samples.length == WINDOW) {
@@ -160,17 +172,25 @@ public final class SherpaAsr {
             if (r == null || s == null || inputFinished) return;
             s.acceptWaveform(samples, 16000);
             while (r.isReady(s)) r.decode(s);
-            if (r.isEndpoint(s) && autoEndpoint) {
-                String text = r.getResult(s).getText().trim();
+            String text = r.getResult(s).getText().trim();
+            if (!text.equals(lastPartial)) {
+                lastPartial = text;
+                lastPartialAt = text.isEmpty() ? 0L : now;
+                if (!text.isEmpty() && listener != null) listener.onPartial(text);
+            }
+            boolean endpoint = r.isEndpoint(s) && autoEndpoint;
+            // 某些 ROM/模型组合不触发内置 endpoint。识别文本已稳定且麦克风安静约 0.9 秒时，
+            // 主动结束本段，避免通话一直停在 partial、LLM 永远收不到用户这句话。
+            if (!endpoint && autoEndpoint && !lastPartial.isEmpty()
+                    && now - lastPartialAt >= 1200L && now - lastSoundAt >= 900L) {
+                Log.i(TAG, "silence-stable endpoint: " + text);
+                endpoint = true;
+            }
+            if (endpoint) {
                 r.reset(s);
                 lastPartial = "";
+                lastPartialAt = 0L;
                 if (!text.isEmpty() && listener != null) listener.onFinal(text);
-            } else {
-                String text = r.getResult(s).getText().trim();
-                if (!text.equals(lastPartial)) {
-                    lastPartial = text;
-                    if (!text.isEmpty() && listener != null) listener.onPartial(text);
-                }
             }
         }
     }
@@ -211,6 +231,12 @@ public final class SherpaAsr {
     /** 当前是否已识别出真实文字——纯能量（回声/噪声）不算用户开口。 */
     public boolean hasPartial() {
         return !lastPartial.isEmpty();
+    }
+
+    /** 最近 thresholdMs 内是否有明显麦克风声音，用于避免在用户连续说话时抢话。 */
+    public boolean hasRecentSound(long thresholdMs) {
+        long at = lastSoundAt;
+        return at > 0 && SystemClock.uptimeMillis() - at < thresholdMs;
     }
 
     // ---- 兼容旧接口（通话用）：start 内部会调 initOnce，stop 只 endSession 不 shutdown ----

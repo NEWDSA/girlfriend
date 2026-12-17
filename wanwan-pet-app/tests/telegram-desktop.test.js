@@ -83,6 +83,15 @@ async function waitFor(fn, timeout = 1800) {
     history: [{ who: 'me', text: '普通上下文' }],
   })).ok, true);
 
+  const tgMessages = bot.buildAiMessages('测试', []);
+  assert.strictEqual(tgMessages[0].role, 'system');
+  assert(tgMessages[0].content.includes('你是晚晚'));
+  assert(tgMessages[0].content.includes('今天在家'));
+  await bot.handle('syncContext', {
+    persona: JSON.stringify({ core: '你是晚晚', context: '今天在家', telegramCustom: '\n\n【用户自定义规则】\nTelegram 专属测试规则' }),
+  });
+  assert(bot.buildAiMessages('测试', [])[0].content.includes('Telegram 专属测试规则'));
+
   const pair = await bot.handle('startPair', {});
   updates.push(message('/start WRONG', 42, 10));
   await bot.handle('setEnabled', { enabled: true });

@@ -7,9 +7,10 @@
     "bundle": "powershell -ExecutionPolicy Bypass -File build.ps1 bundle",
     "desktop": "electron .",
     "dist:win": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win",
+    "dist:win-installer": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win-installer",
     "android:sync": "powershell -ExecutionPolicy Bypass -File build.ps1 android-sync",
     "android:apk": "powershell -ExecutionPolicy Bypass -File build.ps1 android-apk",
-    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js"
+    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/prompt-center.test.js && node tests/skill-center.test.js && node tests/prompt-brain.test.js && node tests/device-link.test.js && node --test tests/rtc-signaling.test.js && node tests/pc-input.test.js && node tests/remote-viewport.test.js && node tests/phone-control-panel.test.js && node tests/remote-input.test.js && node tests/code-projects.test.js && node tests/code-runtime.test.js && node tests/code-tools.test.js"
   },
   "keywords": [],
   "author": "",
@@ -23,6 +24,7 @@
     },
     "files": [
       "desktop/**/*",
+      "!desktop/**/*.test.js",
       "wanwan-pet/index.html",
       "wanwan-pet/styles.css",
       "wanwan-pet/manifest.webmanifest",
@@ -30,28 +32,57 @@
       "wanwan-pet/assets2d/**/*",
       "wanwan-pet/assets3d/alina.glb",
       "wanwan-pet/assets3d/pet.js",
+      "wanwan-pet/assets3d/code-workspace.js",
       "package.json"
     ],
     "asar": true,
     "win": {
       "target": [
+        "nsis",
         "portable"
       ],
       "icon": "wanwan-pet/assets/icon-512.png"
     },
     "portable": {
       "artifactName": "wanwan-desktop-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "晚晚",
+      "artifactName": "wanwan-setup-${version}.exe"
     }
   },
   "dependencies": {
     "@capacitor/android": "^6.2.4",
     "@capacitor/core": "^6.2.4",
     "@capacitor/geolocation": "^6.1.1",
+    "@codemirror/lang-css": "6.3.1",
+    "@codemirror/lang-html": "6.4.11",
+    "@codemirror/lang-java": "6.0.2",
+    "@codemirror/lang-javascript": "6.2.4",
+    "@codemirror/lang-json": "6.0.2",
+    "@codemirror/lang-markdown": "6.5.1",
+    "@codemirror/lang-python": "6.2.1",
+    "@codemirror/lang-sql": "6.10.0",
+    "@codemirror/lang-xml": "6.1.0",
+    "@codemirror/language": "6.11.3",
+    "@codemirror/legacy-modes": "6.5.2",
+    "@codemirror/search": "6.5.11",
+    "@codemirror/state": "6.5.2",
+    "@codemirror/view": "6.38.8",
+    "@lezer/highlight": "1.2.3",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@pixiv/three-vrm": "^3.6.1",
+    "codemirror": "6.0.2",
     "esbuild": "^0.28.2",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^6.5.438",
-    "three": "^0.180.0"
+    "three": "^0.180.0",
+    "ws": "^8.18.3"
   },
   "devDependencies": {
     "@capacitor/cli": "^6.2.4",

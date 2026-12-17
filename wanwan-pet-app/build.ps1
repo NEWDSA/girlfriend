@@ -5,7 +5,7 @@
 
 param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet("bundle", "android-sync", "android-apk", "dist-win")]
+    [ValidateSet("bundle", "android-sync", "android-apk", "dist-win", "dist-win-installer")]
     [string]$Target
 )
 
@@ -84,9 +84,12 @@ try {
 
     switch ($Target) {
         "bundle" {
-            Write-Host "[1/1] esbuild bundle..." -ForegroundColor Cyan
+            Write-Host "[1/2] esbuild main bundle..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/pet.js
-            if ($LASTEXITCODE -ne 0) { throw "esbuild failed (exit=$LASTEXITCODE)" }
+            if ($LASTEXITCODE -ne 0) { throw "esbuild main failed (exit=$LASTEXITCODE)" }
+            Write-Host "[2/2] esbuild desktop code workspace..." -ForegroundColor Cyan
+            & npx esbuild wanwan-pet/src/code-workspace.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/code-workspace.js
+            if ($LASTEXITCODE -ne 0) { throw "esbuild code workspace failed (exit=$LASTEXITCODE)" }
         }
 
         "android-sync" {
@@ -97,15 +100,17 @@ try {
 
         "android-apk" {
             $env:JAVA_HOME = "E:\girlfriend\toolchain\jdk\jdk-17.0.21.1+2"
-            Write-Host "[1/3] esbuild bundle..." -ForegroundColor Cyan
+            Write-Host "[1/4] esbuild main + desktop code workspace..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/pet.js
-            if ($LASTEXITCODE -ne 0) { throw "esbuild failed (exit=$LASTEXITCODE)" }
+            if ($LASTEXITCODE -ne 0) { throw "esbuild main failed (exit=$LASTEXITCODE)" }
+            & npx esbuild wanwan-pet/src/code-workspace.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/code-workspace.js
+            if ($LASTEXITCODE -ne 0) { throw "esbuild code workspace failed (exit=$LASTEXITCODE)" }
 
-            Write-Host "[2/3] cap sync android..." -ForegroundColor Cyan
+            Write-Host "[2/4] cap sync android..." -ForegroundColor Cyan
             & npx cap sync android
             if ($LASTEXITCODE -ne 0) { throw "cap sync failed (exit=$LASTEXITCODE)" }
 
-            Write-Host "[3/3] gradlew assembleDebug..." -ForegroundColor Cyan
+            Write-Host "[3/4] gradlew assembleDebug..." -ForegroundColor Cyan
             Set-Location (Join-Path $ProjectRoot "android")
             & .\gradlew.bat assembleDebug
             if ($LASTEXITCODE -ne 0) { throw "gradle failed (exit=$LASTEXITCODE)" }
@@ -113,8 +118,14 @@ try {
         }
 
         "dist-win" {
-            Write-Host "[1/1] electron-builder --win portable..." -ForegroundColor Cyan
-            & npx electron-builder --win portable
+            Write-Host "[1/1] electron-builder --win..." -ForegroundColor Cyan
+            & npx electron-builder --win
+            if ($LASTEXITCODE -ne 0) { throw "electron-builder failed (exit=$LASTEXITCODE)" }
+        }
+
+        "dist-win-installer" {
+            Write-Host "[1/1] electron-builder --win nsis..." -ForegroundColor Cyan
+            & npx electron-builder --win nsis
             if ($LASTEXITCODE -ne 0) { throw "electron-builder failed (exit=$LASTEXITCODE)" }
         }
     }
