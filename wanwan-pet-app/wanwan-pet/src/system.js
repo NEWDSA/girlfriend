@@ -1,5 +1,6 @@
 import { isElectron, isCapApp, isPhoneApp, nativeBridge, deviceKind, isMobileUA, openWebPage } from './platform.js';
-import { getText, htmlToText, pageTitle, extractStreamUrls, searchMediaSite as _searchMediaSite } from './net.js';
+import { getText, htmlToText, pageTitle, extractStreamUrls } from './net.js';
+import * as cmsSource from './cms-source.js';
 import { searchImages, searchVideos } from './wardrobe.js';
 import { mediaContextBlock } from './media-watch.js';
 import { videoContextBlock, addToLibrary } from './video-player.js';
@@ -24,8 +25,7 @@ export function browserContextBlock() {
 - 页面标题：${shortTitle || '(未命名)'}
 - URL：${s.url}
 - 注意：内部浏览器是独立窗口/WebView，主界面无法直接读取页面 DOM 内容（浏览器大多有 X-Frame-Options / iframe 隔离）。
-  如果你想进一步了解这个页面里具体是什么内容，可以对上面的 URL 调用 web_fetch 试试——静态 HTML 能读到的内容都会返回给你，动态加载的内容可能拿不到。
-  如果 hostname 是 fofoyy / nnyy / nbyy / ddys 这几个聚合影视站，你可以对播放页 URL 调 web_fetch，返回结果里的 streams 字段会附带挖到的 m3u8/mp4 直链，挖到就 add_to_library 让他在晚晚播放器里看，挖不到就如实告诉他。
+  如果你想进一步了解这个页面里具体是什么内容，可以对上面的 URL 调用 web_fetch 试试——静态 HTML 能读到的内容都会返回给你，动态加载的内容可能拿不到；若页面里含 m3u8/mp4 直链，返回结果的 streams 字段会附上，挖到就 add_to_library 让他在晚晚播放器里看，挖不到就如实告诉他。
   你也可以直接跟他聊"你在${hostname}看${shortTitle}？"这种自然的话，不用每次都去 web_fetch。`;
   } catch { return ''; }
 }
@@ -177,7 +177,7 @@ const UI_TOOLS = [
   F('media_watch_status', '查询他此刻正在听的音乐或看的视频（读取系统媒体会话：歌名/剧名、歌手、播放状态、进度、来源 App）。他问"我在听什么歌""这首歌谁唱的""我看到第几集了"，或你想确认当前播放内容时调用。陪伴开关关闭、未授权或没有播放时会如实返回，不要编造。'),
 
   // —— 聚合影视站 ——
-  F('search_media_site', '在国内常用的免费聚合影视站（fofoyy/nnyy/nbyy/ddys）里搜索电视剧/电影/动漫。返回 [{site, title, playUrl}] 候选。AI 拿到后，对感兴趣的候选可以用 web_fetch 打开 playUrl，结果里会附带"挖到的直链"(m3u8/mp4)；挖到了直链就直接加到片库让他在晚晚播放器里看，挖不到就把 playUrl 发给 pc_open / phone_open_url 在应用内浏览器里看。', { query: S('片名/剧名/关键词，如"狂飙""灵境行者""复仇者联盟"') }, ['query']),
+  F('search_media_site', '在他自己配置的片源（看片 →「＋片源」里添加的采集接口/清单）里跨源搜索电视剧/电影/动漫。返回 [{site, title, playUrl, poster, meta}] 候选。结果里的 playUrl 是 cms:// 引用，不要对它调用 web_fetch；把片名和来源告诉他，让他在看片发现页里打开即可。没配片源时会返回空结果，提醒他先去添加片源地址。', { query: S('片名/剧名/关键词，如"狂飙""灵境行者""复仇者联盟"') }, ['query']),
 
   // —— 自主学习 / 知识库 ——
   F('kb_add_entry', '把一条有价值的资料存进你的本地知识库，之后聊到相关话题时你会自动检索参考。什么时候该存：a) 他让你 web_fetch 看了某个网页/文档，里面有值得长期参考的内容（比如他的项目资料、技术文档、攻略、菜谱）；b) 聊天中他告诉你一些需要长期记住的知识（比如"我这个项目用的是XX框架，部署在XX上"）；c) 你自己觉得某段对话或资料未来可能用到。不要把无关的日常闲聊存进去，只存有信息量的条目。先用 kb_list_entries 查看已有分类；category 只能传已有分类 id 或名称，不能新建，不确定就留空进入未分类。', { title: S('资料标题/一句话概括，比如"MES PLC交互点表模板"或"他的项目技术栈"，不超过 40 字'), content: S('要存的完整正文，最多 6000 字；web_fetch 返回的 text 字段直接传进来就行'), category: S('可选：已有分类 id 或精确名称；不要自己创造分类，留空为未分类'), note: S('可选的备注，比如来源网址或简短说明，不超过 100 字') }, ['title', 'content']),
@@ -261,6 +261,14 @@ async function fetchFromDesktop(path, opts = {}) {
   const url = `${peer.url}${path}`;
   const headers = { 'Content-Type': 'application/json' };
   if (peer.token) headers['Authorization'] = `Bearer ${peer.token}`;
+  else if (isPhoneApp && nativeBridge?.linkAuthHeader) {
+    // 安卓配对 token 存在原生 SharedPreferences 里，只把 Authorization 头交给前端，
+    // 不把 token 落到 localStorage，也不在日志里出现。
+    try {
+      const nativeAuth = String(nativeBridge.linkAuthHeader() || '');
+      if (nativeAuth.startsWith('Bearer ')) headers['Authorization'] = nativeAuth;
+    } catch {}
+  }
   const res = await fetch(url, {
     method: opts.method || 'GET',
     headers: { ...headers, ...opts.headers },
@@ -495,9 +503,6 @@ async function phoneScreenshot() {
 
 // ---------- 网页/搜图工具实现（全平台可用，桌面/手机走原生网络层，网页端有代理兜底） ----------
 
-/** 聚合影视站主机名单：打开这些站时自动尝试挖 m3u8/mp4 直链 */
-const MEDIA_SITE_HOSTS = /fofoyy\.com|nnyy\.in|nbyy\.cc|ddys\.(io|so|lol|homes|beauty)/i;
-
 async function webFetchTool(args) {
   const url = String(args.url || '').trim();
   if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'bad-url', note: 'url 必须是完整的 http(s) 链接' };
@@ -507,15 +512,11 @@ async function webFetchTool(args) {
     const text = htmlToText(raw, 8000);
     if (!text) return { ok: false, error: 'empty-page', note: '页面打开了但没读到正文内容' };
     const out = { ok: true, title, text, note: text.length >= 8000 ? '内容较长，已截断到 8000 字' : '' };
-    // 聚合影视站：顺手挖真实播放直链（桌面/手机端 getText 拿完整 HTML，纯 Web 端走 jina.ai 代理时挖不到，返回 []）
-    if (MEDIA_SITE_HOSTS.test(url)) {
-      const streams = extractStreamUrls(raw);
-      if (streams.length) {
-        out.streams = streams;
-        out.note += `；挖到 ${streams.length} 条直链：m3u8=${streams.filter(u => /\.m3u8/i.test(u)).length} 条，mp4=${streams.filter(u => /\.mp4/i.test(u)).length} 条。调用 video-player 模块把 m3u8/mp4 加进片库，或让 pc_open / phone_open_url 在应用内浏览器里打开原始播放页`;
-      } else {
-        out.note += '；这是聚合影视站页面，但没挖到直链（播放器可能由浏览器里的 JS 动态加载，需在应用内浏览器看）。让 pc_open / phone_open_url 直接打开这个播放页';
-      }
+    // 通用能力：任意页面都顺手挖播放直链，不内置站点名单（桌面/手机端 getText 拿完整 HTML，纯 Web 端走 jina.ai 代理时挖不到，返回 []）
+    const streams = extractStreamUrls(raw);
+    if (streams.length) {
+      out.streams = streams;
+      out.note += `；挖到 ${streams.length} 条直链：m3u8=${streams.filter(u => /\.m3u8/i.test(u)).length} 条，mp4=${streams.filter(u => /\.mp4/i.test(u)).length} 条。可以把 m3u8/mp4 加进片库用晚晚播放器看`;
     }
     return out;
   } catch (e) {
@@ -556,18 +557,22 @@ async function searchMediaSiteTool(args) {
   const query = String(args.query || '').trim();
   if (!query) return { ok: false, error: 'empty-query' };
   try {
-    const results = await _searchMediaSite(query);
+    const r = await cmsSource.search(query, { limit: 20 });
+    const results = (r.list || []).slice(0, 20).map(x => ({
+      site: x.siteLabel || x.sourceLabel, title: x.title,
+      playUrl: x.playUrl, poster: x.poster, meta: x.meta,
+    }));
     if (!results.length) {
-      return { ok: true, count: 0, results: [], note: '四个聚合站都没搜到关键词相关的结果（可能是静态 HTML 里没渲染，也可能关键词不对）。建议换关键词试试，或直接让用户打开 fofoyy.com / nnyy.in / nbyy.cc / ddys.io 在应用内浏览器里找。' };
+      return { ok: true, count: 0, results: [], note: '没从已配置的片源里搜到结果。提醒他先在「看片 → ＋片源」里添加采集接口地址或清单 URL，或换个关键词试试；别编结果。' };
     }
     return {
       ok: true,
       count: results.length,
       results,
-      note: '挑一个候选，对它的 playUrl 调用 web_fetch 打开——web_fetch 会自动尝试挖 m3u8/mp4 直链并附在 streams 字段里。挖到了直链就用 add_to_library 加进片库让他在晚晚播放器里看；挖不到就把 playUrl 发给 pc_open / phone_open_url 在应用内浏览器里看。',
+      note: '结果来自他自己配置的片源，playUrl 是 cms:// 引用，不要对它调用 web_fetch。把片名和对应片源告诉他，让他在看片发现页里打开即可。',
     };
   } catch (e) {
-    return { ok: false, error: String(e && e.message || e), note: '聚合站搜索失败。可能是网络/VPN 问题或 ddys 需要科学上网。如实告诉用户，别编结果' };
+    return { ok: false, error: String(e && e.message || e), note: '片源搜索失败，可能是接口不可达。如实告诉用户，别编结果' };
   }
 }
 
@@ -781,11 +786,7 @@ ${kbSection}`;
 - 录音是成对的：先 record_start，等用户说停或合适时机再 record_stop 拿到文件。
 - 不做危险操作：不删系统文件、不改注册表、不格式化、不执行来路不明的命令；卸载/结束进程只针对用户明确点名的目标。
 
-【常用影视 / 内容站 · 网址映射】当他只说短名、别称或"片源"名、没说完整网址时，用下面的映射直接打开：
-- fofoyy / fofo → https://www.fofoyy.com/
-- nnyy → https://nnyy.in/
-- nbyy → https://www.nbyy.cc/
-- ddys → https://ddys.io/
+【常用内容平台 · 网址映射】当他只说短名、别称、没说完整网址时，用下面的映射直接打开（片源地址不在这里，由他在「看片 → ＋片源」里自己添加）：
 - 爱奇艺 / iqiyi → https://www.iqiyi.com/
 - 优酷 / youku → https://www.youku.com/
 - 腾讯视频 / vqq / 腾讯 → https://v.qq.com/

@@ -151,7 +151,7 @@ public class MediaWatchService extends NotificationListenerService {
         evaluate();
     }
 
-    /** 核心：重新计算当前会话，推前端 + 后台 LLM 事件触发 */
+    /** 核心：重新计算当前会话，推前端 + 后台 LLM 事件触发 + relay 给电脑 */
     private void evaluate() {
         List<MediaController> list;
         try { list = msm.getActiveSessions(listenerComponent); } catch (Exception e) { return; }
@@ -160,6 +160,12 @@ public class MediaWatchService extends NotificationListenerService {
             if (!"__none__".equals(lastPushKey)) {
                 lastPushKey = "__none__";
                 WanwanNative.pushToJs("window.__wanwanMediaUpdate && window.__wanwanMediaUpdate({active:false})");
+                // 告诉电脑端手机这边现在没在放任何东西
+                try {
+                    JSONObject wrap = new JSONObject();
+                    wrap.put("active", false);
+                    DeviceLinkService.sendRelay("media-sync", wrap);
+                } catch (Exception ignored) {}
             }
             prevState = "inactive";
             prevTitle = "";
@@ -173,7 +179,8 @@ public class MediaWatchService extends NotificationListenerService {
         String curState = media.optString("state", "unknown");
 
         // 1) 推前端 WebView
-        if (!key.equals(lastPushKey)) {
+        boolean changed = !key.equals(lastPushKey);
+        if (changed) {
             lastPushKey = key;
             JSONObject wrap = new JSONObject();
             try {
@@ -181,6 +188,8 @@ public class MediaWatchService extends NotificationListenerService {
                 wrap.put("media", media);
             } catch (Exception ignored) {}
             WanwanNative.pushToJs("window.__wanwanMediaUpdate && window.__wanwanMediaUpdate(" + wrap + ")");
+            // 同步给电脑端：手机在看/听什么，让电脑端的晚晚也能知道。
+            DeviceLinkService.sendRelay("media-sync", wrap);
         }
 
         // 2) 后台 LLM 事件：App 在后台 + 陪伴开关开着 + 有变化

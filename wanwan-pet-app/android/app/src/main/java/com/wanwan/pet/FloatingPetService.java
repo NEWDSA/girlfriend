@@ -55,15 +55,54 @@ public class FloatingPetService extends Service {
 
     public boolean hasOverlayView() { return web != null; }
 
-    /** 没有使用时长守护时，关闭悬浮层后仍按旧行为停掉前台服务；提醒由 AlarmManager 负责。 */
+    /** 显式后台运行模式：关闭界面/划掉任务后仍保持前台服务与隐藏渲染层。 */
+    public static boolean backgroundModeEnabled(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_BACKGROUND_MODE, false);
+    }
+
+    public static void setBackgroundMode(Context ctx, boolean on) {
+        Context app = ctx.getApplicationContext();
+        app.getSharedPreferences(PREFS, MODE_PRIVATE)
+                .edit().putBoolean(KEY_BACKGROUND_MODE, on).apply();
+        if (on) {
+            if (instance != null) instance.ensureBackgroundWeb();
+            try {
+                Intent i = new Intent(app, FloatingPetService.class);
+                // 只为后台模式拉起时不要顺手弹出悬浮窗（用户开没开悬浮桌宠由 ov_enabled 决定）。
+                i.putExtra("guard_only", !overlayEnabled(app));
+                startServiceCompat(app, i);
+            } catch (Throwable t) {
+                Log.w("WanwanUsage", "bg start: " + t);
+            }
+        } else {
+            if (instance != null) {
+                instance.releaseBackgroundWeb();
+                instance.refreshPresenceNotification();
+            }
+            stopIfNoUsageGuard(app);
+        }
+    }
+
+    /** 启动前台服务；调用方已在前台或开机广播等允许场景。 */
+    public static void startServiceCompat(Context ctx, Intent i) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i);
+        else ctx.startService(i);
+    }
+
+    /** 没有使用时长守护、没有悬浮桌宠、也没有开启后台模式时，才按旧行为停掉前台服务。 */
     public static void stopIfNoUsageGuard(Context ctx) {
-        if (!UsageGuard.isOn(ctx) || !UsageGuard.hasPermission(ctx)) {
+        boolean keep = backgroundModeEnabled(ctx) || overlayEnabled(ctx)
+                || (UsageGuard.isOn(ctx) && UsageGuard.hasPermission(ctx));
+        if (!keep) {
             ctx.stopService(new Intent(ctx, FloatingPetService.class));
         }
     }
 
     private WindowManager wm;
     private volatile WebView web;
+    // 后台运行模式的隐藏渲染层：不挂到 WindowManager，只负责承载前端主动引擎与事件处理。
+    private volatile WebView bgWeb;
     private WindowManager.LayoutParams params;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -82,6 +121,7 @@ public class FloatingPetService extends Service {
     private static final String PREFS = "wwp";
     private static final String KEY_OVERLAY_ENABLED = "ov_enabled";
     private static final String KEY_OVERLAY_MIGRATED = "ov_enabled_migrated";
+    private static final String KEY_BACKGROUND_MODE = "bg_mode_on";
     private volatile float originX, originY;
     private int clipX = 0, clipY = 0, clipW = CANVAS_W, clipH = CANVAS_H;
     // 浮窗整体缩放（0.6~1.6）：只放大 WebView 渲染，页面画布仍是 320×480，
@@ -108,6 +148,8 @@ public class FloatingPetService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         startForeground(1, Notifier.presence(this));
         running = true;
+        boolean bgOn = backgroundModeEnabled(this);
+        if (bgOn) ensureBackgroundWeb(); else releaseBackgroundWeb();
         // 开机/升级后只为跑使用时长守护而启动时，不弹出悬浮桌宠打扰用户；
         // 主 App 在前台时同样不弹，等 onPause 回桌面再显示。
         // 即使用户开过悬浮窗后临时进主 App，也必须等 onPause 且开关仍为开启才恢复。
@@ -117,11 +159,82 @@ public class FloatingPetService extends Service {
             setOverlayVisible(true);
         }
         ReminderScheduler.scheduleNext(this);
+        if (bgOn) ReminderScheduler.scheduleHeartbeat(this);
         if (!guardRunning) {
             guardRunning = true;
             ui.postDelayed(guardTick, UsageGuard.SAMPLE_MS);
         }
         return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        // 后台模式：划掉最近任务后不 stopSelf，保持 START_STICKY 前台服务与隐藏渲染层。
+        if (backgroundModeEnabled(this)) ensureBackgroundWeb();
+    }
+
+    /** 刷新常驻通知文案（后台模式开关变化时调用）。 */
+    public void refreshPresenceNotification() {
+        ui.post(() -> {
+            try { startForeground(1, Notifier.presence(this)); } catch (Throwable ignored) {}
+        });
+    }
+
+    /** 电信/待机等场景：确保后台模式隐藏渲染层存在，不依赖悬浮窗权限。 */
+    public void ensureBackgroundWeb() {
+        if (Looper.myLooper() != Looper.getMainLooper()) { ui.post(this::ensureBackgroundWeb); return; }
+        if (!backgroundModeEnabled(this) || bgWeb != null) return;
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            WebView.setWebContentsDebuggingEnabled(true);
+        WebView v = buildPetWebView(false, false);
+        bgWeb = v;
+        v.loadUrl("https://localhost/assets/public/index.html?mode=pet&bg=1");
+    }
+
+    public void releaseBackgroundWeb() {
+        if (Looper.myLooper() != Looper.getMainLooper()) { ui.post(this::releaseBackgroundWeb); return; }
+        WebView w = bgWeb;
+        bgWeb = null;
+        if (w != null) {
+            try { w.stopLoading(); } catch (Throwable ignored) {}
+            try { w.destroy(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 创建挂载本地资源的 WebView：overlay=悬浮桌宠，false=后台隐藏渲染层。 */
+    private WebView buildPetWebView(boolean overlay, boolean withTouch) {
+        WebView v = new WebView(this);
+        WebSettings s = v.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        if (overlay) {
+            // 浮窗页需要 meta viewport 生效（width=320, initial-scale=1），页面才能锁死在 320×480 画布上供窗口裁剪
+            s.setUseWideViewPort(true);
+            s.setLoadWithOverviewMode(false);
+            s.setTextZoom(100);
+            // 禁用 WebView 自带的页面捏合缩放，否则“锁定位置”拦不住两指缩放
+            s.setSupportZoom(false);
+            s.setBuiltInZoomControls(false);
+        }
+        // file:// 下 WebView 禁止 fetch/XHR，GLB 模型会加载失败；
+        // 改用与主应用相同的 https://localhost 本地资源域，localStorage 也互通
+        final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+                .setDomain("localhost")
+                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                .build();
+        v.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                return assetLoader.shouldInterceptRequest(request.getUrl());
+            }
+        });
+        v.setBackgroundColor(overlay ? Color.TRANSPARENT : Color.BLACK);
+        v.addJavascriptInterface(new WanwanNative(this, this), "WanwanNative");
+        if (withTouch) v.setOnTouchListener(dragListener);
+        return v;
     }
 
     public static void fireReminder(String key, String body) {
@@ -138,12 +251,13 @@ public class FloatingPetService extends Service {
         final String text = JSONObject.quote(body == null ? "" : body);
         final String k = JSONObject.quote(key == null ? "" : key);
         ui.post(() -> {
-            if (web == null) {
+            WebView target = web != null ? web : bgWeb;
+            if (target == null) {
                 Tts.speak(body);
                 return;
             }
             try {
-                web.evaluateJavascript(
+                target.evaluateJavascript(
                         "window.__wanwanFire && window.__wanwanFire(" + k + ", " + text + ")", null);
             } catch (Throwable t) {
                 Log.w("WanwanUsage", "pet js: " + t);
@@ -160,35 +274,8 @@ public class FloatingPetService extends Service {
             if (web != null || !Settings.canDrawOverlays(this)) return;
             if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
                 WebView.setWebContentsDebuggingEnabled(true);
-            web = new WebView(this);
-            WebSettings s = web.getSettings();
-            s.setJavaScriptEnabled(true);
-            s.setDomStorageEnabled(true);
-            s.setMediaPlaybackRequiresUserGesture(false);
-            s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-            // 浮窗页需要 meta viewport 生效（width=320, initial-scale=1），页面才能锁死在 320×480 画布上供窗口裁剪
-            s.setUseWideViewPort(true);
-            s.setLoadWithOverviewMode(false);
-            s.setTextZoom(100);
-            // 禁用 WebView 自带的页面捏合缩放，否则“锁定位置”拦不住两指缩放
-            s.setSupportZoom(false);
-            s.setBuiltInZoomControls(false);
-            // file:// 下 WebView 禁止 fetch/XHR，GLB 模型会加载失败；
-            // 改用与主应用相同的 https://localhost 本地资源域，localStorage 也互通
-            final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
-                    .setDomain("localhost")
-                    .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
-                    .build();
-            web.setWebViewClient(new WebViewClient() {
-                @Override
-                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                    return assetLoader.shouldInterceptRequest(request.getUrl());
-                }
-            });
-            web.setBackgroundColor(Color.TRANSPARENT);
-            web.addJavascriptInterface(new WanwanNative(this, this), "WanwanNative");
+            web = buildPetWebView(true, true);
             web.loadUrl("https://localhost/assets/public/index.html?mode=pet");
-            web.setOnTouchListener(dragListener);
 
             int type = Build.VERSION.SDK_INT >= 26
                     ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -286,8 +373,9 @@ public class FloatingPetService extends Service {
     public void pushJs(String script) {
         ui.post(() -> {
             WebView w = web;
-            if (w == null) return;
-            try { w.evaluateJavascript(script, null); } catch (Throwable ignored) {}
+            if (w != null) { try { w.evaluateJavascript(script, null); } catch (Throwable ignored) {} }
+            WebView bg = bgWeb;
+            if (bg != null && bg != w) { try { bg.evaluateJavascript(script, null); } catch (Throwable ignored) {} }
         });
     }
 
@@ -381,6 +469,7 @@ public class FloatingPetService extends Service {
         instance = null;
         ui.removeCallbacksAndMessages(null);
         setOverlayVisible(false);
+        releaseBackgroundWeb();
         Tts.stop();
         super.onDestroy();
     }

@@ -144,7 +144,7 @@ class McpManager {
         return { ok: false, error: 'unknown-transport' };
       }
 
-      const client = new Client({ name: 'wanwan-pet', version: '1.2.0' }, { capabilities: {} });
+      const client = new Client({ name: 'wanwan-pet', version: '1.2.1' }, { capabilities: {} });
       client.onerror = (err) => console.error(`[MCP ${cfg.name}] client error:`, err?.message || err);
 
       await Promise.race([

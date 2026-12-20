@@ -1,0 +1,16 @@
+[
+  { "key": "wujin", "name": "无尽资源", "kind": "cms", "api": "https://api.wujinapi.com/api.php/provide/vod/" },
+  { "key": "wujin2", "name": "无尽资源(备)", "kind": "cms", "api": "https://api.wujinapi.me/api.php/provide/vod/" },
+  { "key": "shandian", "name": "闪电资源", "kind": "cms", "api": "https://sdzyapi.com/api.php/provide/vod/" },
+  { "key": "jinying", "name": "金鹰资源", "kind": "cms", "api": "https://jinyingzy.com/api.php/provide/vod/" },
+  { "key": "hongniu", "name": "红牛资源", "kind": "cms", "api": "https://www.hongniuzy2.com/api.php/provide/vod/" },
+  { "key": "haohua", "name": "豪华资源", "kind": "cms", "api": "https://hhzyapi.com/api.php/provide/vod/" },
+  { "key": "huya", "name": "虎牙资源", "kind": "cms", "api": "https://www.huyaapi.com/api.php/provide/vod/" },
+  { "key": "zy360", "name": "360资源", "kind": "cms", "api": "https://360zy5.com/api.php/provide/vod/" },
+  { "key": "uku88", "name": "U酷资源", "kind": "cms", "api": "https://api.ukuapi88.com/api.php/provide/vod/" },
+  { "key": "guangsu", "name": "光速资源", "kind": "cms", "api": "https://api.guangsuapi.com/api.php/provide/vod/" },
+  { "key": "maotai", "name": "茅台资源", "kind": "cms", "api": "https://caiji.maotaizy.cc/api.php/provide/vod/" },
+  { "key": "haowai", "name": "海外看", "kind": "cms", "api": "https://haiwaikan.com/api.php/provide/vod/" },
+  { "key": "sdfh", "name": "闪电(快域)", "kind": "cms", "api": "http://sdzyapi.com/api.php/provide/vod/from/sdm3u8" },
+  { "key": "ckzy", "name": "CK资源", "kind": "cms", "api": "https://ckzy.me/api.php/provide/vod/" }
+]

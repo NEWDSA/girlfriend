@@ -2,6 +2,7 @@
 // desktop → Electron 主进程 IPC 'fetch'；phone → CapacitorHttp 已把 fetch 换成原生实现；
 // web → 直接 fetch，文本类失败时退到 r.jina.ai 代理。
 import { isElectron, isPhoneApp } from './platform.js';
+import { headersForUrl } from './http-headers.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
@@ -13,9 +14,18 @@ function b64ToBlob(b64, mime) {
 }
 
 // 拿任意 URL 的原始字节（Blob）。桌面走桥，其余走（可能已被原生化的）fetch。
-export async function getBlob(url, timeoutMs = 20000, referrer = '') {
+// extraHeaders：调用方附加请求头。会与 per-host 规则（http-headers.js）合并，
+// 后者覆盖前者 —— 站点专用 UA 这类规则优先于调用方的通用头。
+export async function getBlob(url, timeoutMs = 20000, referrer = '', extraHeaders = null) {
+  const custom = headersForUrl(url);
+  const headers = { 'User-Agent': UA, ...(custom || {}), ...(extraHeaders || {}) };
   if (isElectron) {
-    const r = await window.wanwanDesktop.sys('fetch', { url, ...(referrer ? { referrer } : {}) });
+    // 把调用方的超时一并带给主进程；此前主进程写死 25s，探测类请求的 10s 超时形同虚设
+    const r = await window.wanwanDesktop.sys('fetch', {
+      url, timeoutMs,
+      ...(referrer ? { referrer } : {}),
+      ...(Object.keys(headers).length ? { headers } : {}),
+    });
     if (!r || !r.ok) throw new Error('net-' + ((r && r.error) || 'bridge-failed'));
     return b64ToBlob(r.base64 || '', r.contentType || '');
   }
@@ -23,7 +33,6 @@ export async function getBlob(url, timeoutMs = 20000, referrer = '') {
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     // Referer 在普通浏览器里属于受限请求头，会被忽略；安卓原生网络层会保留它，用于绕过部分防盗链。
-    const headers = { 'User-Agent': UA };
     if (referrer && (isElectron || isPhoneApp)) headers.Referer = referrer;
     const res = await fetch(url, { signal: ctrl.signal, headers });
     if (!res.ok) throw new Error('http-' + res.status);
@@ -32,9 +41,9 @@ export async function getBlob(url, timeoutMs = 20000, referrer = '') {
 }
 
 // 拿网页原始文本（HTML/JSON）。web 端直连失败时退到 r.jina.ai（返回 markdown 正文）。
-export async function getText(url, timeoutMs = 20000, referrer = '') {
+export async function getText(url, timeoutMs = 20000, referrer = '', extraHeaders = null) {
   try {
-    const b = await getBlob(url, timeoutMs, referrer);
+    const b = await getBlob(url, timeoutMs, referrer, extraHeaders);
     const t = await b.text();
     if (t && t.trim()) return t;
     throw new Error('empty-body');
@@ -124,53 +133,194 @@ function isLikelyStream(url) {
   return true;
 }
 
-/**
- * 聚合影视站通用搜索：给一个搜索词，同时查多个站的搜索接口/搜索页，
- * 返回 [{site, title, playUrl}] 候选列表（playUrl 是播放页 URL，不是 mp4 直链）。
- * 注意：聚合站搜索页大多走服务器渲染 + 客户端 JS 动态展示，静态 HTML 里能挖到多少不确定。
- * 本函数尽力而为，返回多少算多少；AI 拿到后可以对每个 playUrl 再抓一次 extractStreamUrls() 挖直链，
- * 挖不到就直接 pc_open / phone_open_url 让用户在应用内浏览器里看。
- */
-export async function searchMediaSite(keyword, opts = {}) {
-  const sites = opts.sites || DEFAULT_MEDIA_SITES;
-  const results = [];
-  for (const s of sites) {
-    try {
-      const list = await _searchOneSite(s, keyword);
-      for (const r of list) results.push({ site: s.name, ...r });
-    } catch (e) {
-      // 单个站失败不影响其他
-    }
-  }
-  return results;
-}
-
-export const DEFAULT_MEDIA_SITES = [
-  { name: 'fofoyy', label: 'FoFoYY', searchUrl: q => `https://www.fofoyy.com/search?searchKey=${encodeURIComponent(q)}`, host: 'fofoyy.com' },
-  { name: 'nnyy', label: '努努影院', searchUrl: q => `https://nnyy.in/search/?searchword=${encodeURIComponent(q)}`, host: 'nnyy.in' },
-  { name: 'nbyy', label: 'NBYY', searchUrl: q => `https://www.nbyy.cc/search?searchKey=${encodeURIComponent(q)}`, host: 'nbyy.cc' },
-  { name: 'ddys', label: 'DDYS', searchUrl: q => `https://ddys.so/search/${encodeURIComponent(q)}`, host: 'ddys.io' },
+// 看片发现页的分类定义（通用常量，不含任何站点地址）
+// 分类 key: 'movie' 电影 / 'tv' 电视剧 / 'anime' 动漫 / 'variety' 综艺
+export const MEDIA_CATEGORIES = [
+  { key: 'movie',   label: '🎬 电影' },
+  { key: 'tv',      label: '📺 电视剧' },
+  { key: 'anime',   label: '🎨 动漫' },
+  { key: 'variety', label: '🎤 综艺' },
 ];
 
-async function _searchOneSite(site, keyword) {
-  const html = await getText(site.searchUrl(keyword), 15000, `https://${site.host}/`);
+// ---------- 详情页解析：播放源选择器 + 剧集列表 ----------
+
+/**
+ * 解析聚合影视站详情页 HTML，返回结构化信息：
+ * {
+ *   title, year, area, poster, desc, director, actors,
+ *   sources: [{ name, episodes: [{ name, url, stream? }] }],  // 播放源（爱奇艺/腾讯/优酷）
+ *   streams: [m3u8/mp4 直链],                                  // 直接挖到的直链
+ *   iframeUrl: 第一个 iframe 播放器的 src,                     // 降级用
+ * }
+ */
+export function parseDetailPage(html, pageUrl = '') {
+  const src = String(html || '');
+  if (!src) return null;
+
+  const out = {
+    title: '', year: '', area: '', poster: '', desc: '',
+    director: '', actors: '',
+    sources: [], streams: [], iframeUrl: '',
+  };
+
+  // --- 基础信息 ---
+  // 标题：<h1>/<h2> 或 title 属性
+  const h1 = src.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  if (h1) out.title = htmlToText(h1[1], 60).trim();
+  if (!out.title) {
+    const m = src.match(/<title[^>]*>([^<]{1,80})</i);
+    if (m) out.title = decodeEntities(m[1].replace(/[-|_].*$/, '').trim());
+  }
+  // 年份
+  const yearM = out.title.match(/\((\d{4})\)/) || src.match(/(\d{4})年/);
+  if (yearM) out.year = yearM[1];
+  // 海报
+  const posterM = src.match(/<img[^>]+(?:poster|cover|thumb)[^>]+src\s*=\s*(["'`])([^"'`]+)\1/i)
+    || src.match(/<img[^>]+src\s*=\s*(["'`])([^"'`]+)\1[^>]*(?:poster|cover|thumb)/i);
+  if (posterM) {
+    let p = posterM[2];
+    if (p.startsWith('/')) p = new URL(p, pageUrl || 'https://dummy').href;
+    out.poster = p;
+  }
+  // 简介
+  const descM = src.match(/剧情简介[：:]\s*([\s\S]{10,500}?)(?=<\/|<div|<p)/);
+  if (descM) out.desc = htmlToText(descM[1], 400).trim();
+
+  // --- 直链 ---
+  out.streams = extractStreamUrls(src);
+
+  // --- iframe 播放器（第一个） ---
+  const iframeM = src.match(/<iframe[^>]+src\s*=\s*(["'`])([^"'`]+)\1/i);
+  if (iframeM) {
+    let iu = iframeM[2];
+    if (iu.startsWith('//')) iu = 'https:' + iu;
+    else if (iu.startsWith('/')) iu = new URL(iu, pageUrl || 'https://dummy').href;
+    out.iframeUrl = iu;
+  }
+
+  // --- 播放源选择器 + 剧集列表 ---
+  // 聚合站详情页的结构：
+  //   <div class="source-tabs"> 或 <ul class="tabs">  —— 播放源选择（爱奇艺/腾讯/优酷/正片/备用）
+  //     <li data-source="0">正片</li>
+  //   <div class="episodes"> —— 剧集列表
+  //     <a href=".../play/1-1.html">第01集</a>
+  //
+  // 解析策略：
+  // 1. 找播放源 tab：<a>/<li>/<span> 里包含关键词（正片、备用、爱奇艺、腾讯、优酷、线路、云播等）
+  // 2. 每个 tab 对应一组剧集 <a>
+  // 3. 同一组剧集 URL 通常有规律：play/{id}-{ep}-{source}.html
+
+  // 先把 HTML 按 tab 分割解析。简单起见：
+  // 用"播放线路"或"播放源"附近的区域开始，往后找所有 tab + 对应的剧集链接。
+  // 通用正则：匹配 tab 按钮 + 其后面紧跟的一组剧集 <a>
+
+  // 真实站点的剧集按钮常由 JS 驱动，先从内嵌脚本推出每集的数据接口地址。
+  const episodeApi = _detectEpisodeApi(src, pageUrl);
+
+  // 方案 A：找所有 tab-like 元素（class 带 tab/source/sort/play）
+  const TAB_RE = /<(?:a|li|span|button|div)[^>]*(?:class|id)\s*=\s*(["'`])([^"'`]*(?:tab|source|play|sort|线路|源)[^"'`]*)\1[^>]*>([\s\S]{0,80}?)<\/(?:a|li|span|button|div)>/gi;
+  const tabCandidates = [];
+  let tm;
+  while ((tm = TAB_RE.exec(src)) !== null) {
+    const label = htmlToText(tm[3], 30).trim();
+    // 剧集按钮（class 里含 play 且文本是"第N集"）不是播放源 tab，排除掉，
+    // 否则每集都会被误判成一个源，详情页会变成几十个只有一个按钮的"源"。
+    if (/^(?:第\s*\d+\s*[集话]|\d+)$/i.test(label)) continue;
+    if (/\b(?:ep_slug|slug)\s*=/.test(tm[0])) continue;
+    if (label && label.length <= 15 && /[\u4e00-\u9fa5]|线路|源|正片|备用|爱奇艺|腾讯|优酷/.test(label)) {
+      tabCandidates.push({ label, index: tm.index });
+    }
+  }
+
+  // 如果没找到明确 tab，尝试关键词"播放线路"附近的内容
+  if (tabCandidates.length === 0) {
+    const playArea = src.match(/播放线路[\s\S]{0,2000}/i) || src.match(/播放源[\s\S]{0,2000}/i) || src.match(/线路[\s\S]{0,1000}/i);
+    if (playArea) {
+      // 从区域里抓剧集链接
+      const epLinks = _extractEpisodeLinks(playArea[0], pageUrl, episodeApi);
+      if (epLinks.length) {
+        out.sources.push({ name: '播放源', episodes: epLinks });
+      }
+    }
+  } else {
+    // 按 tab index 排序，每个 tab 之间的区域就是它的剧集
+    tabCandidates.sort((a, b) => a.index - b.index);
+    for (let i = 0; i < tabCandidates.length; i++) {
+      const tab = tabCandidates[i];
+      const startIdx = tab.index;
+      const endIdx = i + 1 < tabCandidates.length ? tabCandidates[i + 1].index : startIdx + 3000;
+      const chunk = src.slice(startIdx, endIdx);
+      const episodes = _extractEpisodeLinks(chunk, pageUrl, episodeApi);
+      if (episodes.length) {
+        out.sources.push({ name: tab.label || '播放源', episodes });
+      }
+    }
+  }
+
+  // 兜底：整篇抓一次。若比按 tab 分组更全，用它替换，
+  // 避免剧集被切碎到多个"源"里，每个源只剩几集。
+  const allEps = _extractEpisodeLinks(src, pageUrl, episodeApi);
+  const groupedCount = out.sources.reduce((n, s) => n + s.episodes.length, 0);
+  if (allEps.length && (!out.sources.length || allEps.length > groupedCount)) {
+    out.sources = [{ name: '播放源', episodes: allEps }];
+  }
+
+  return out;
+}
+
+/** 从详情页内嵌脚本识别剧集数据接口模板（通用写法，不针对具体站点）。
+ *  常见形式：var url = '/xxx/{0}/{1}'.replace('{0}', '数字id').replace('{1}', ep_slug)
+ *  返回带 {slug} 占位符的绝对 URL，供每集直接请求拿 m3u8。
+ */
+function _detectEpisodeApi(html, baseUrl) {
+  const m = String(html || '').match(
+    /var\s+url\s*=\s*(['"])([^'"]+\{0\}[^'"]*\{1\}[^'"]*)\1\s*\.\s*replace\(\s*['"]\{0\}['"]\s*,\s*['"](\d+)['"]\s*\)/i
+  );
+  if (!m) return '';
+  let origin = '';
+  try { origin = new URL(baseUrl || 'https://dummy').origin; } catch { return ''; }
+  return origin + m[2].replace('{0}', m[3]).replace('{1}', '{slug}');
+}
+
+/** 从一段 HTML 里提取剧集链接：常规 <a href="/play/...">第01集</a>，
+ *  以及 JS 驱动的剧集按钮 <li ep_slug="ep1"> / <li slug="ep1">第01集</li>。
+ */
+function _extractEpisodeLinks(html, baseUrl, apiTpl = '') {
   const out = [];
-  // 命中 <a href="/xxx/yyy"> 里带 title 属性或纯文本的标题
-  // 聚合站搜索结果通常是 /dongman/123456 或 /dianying/abc123 这种路径
-  const LINK_RE = /<a[^>]+href\s*=\s*(["'`])(\/[^"'`]+)\1[^>]*>([\s\S]*?)<\/a>/gi;
+  const seen = new Set();
+  // 1) 常规剧集链接：href 含 play / vod / video 关键词
+  const EP_RE = /<a[^>]+href\s*=\s*(["'`])([^"'`]+)\1[^>]*>([\s\S]*?)<\/a>/gi;
   let m;
-  while ((m = LINK_RE.exec(html)) !== null) {
+  while ((m = EP_RE.exec(html)) !== null) {
     const path = m[2];
-    const text = htmlToText(m[3], 60).trim();
-    if (!text || text.length < 2) continue;
-    // 过滤非内容链接（分类、分页、导航）
-    if (/^(\/search|\/index|\/css|\/js|\/static|\/uploads)/.test(path)) continue;
-    if (/page|prev|next|下一页|上一页/.test(text)) continue;
-    const playUrl = path.startsWith('http') ? path : `https://${site.host}${path}`;
-    // 简单去重
-    if (out.some(x => x.playUrl === playUrl)) continue;
-    out.push({ title: text, playUrl });
-    if (out.length >= 8) break;
+    const label = htmlToText(m[3], 30).trim();
+    if (!label || label.length < 1) continue;
+    if (!/(play|vod|video|\/\d+[-_\/]\d+)/i.test(path)) continue;
+    // 常规剧集链接的文案必须带集数标记，排除 "supports HTML5 video" 之类的说明文字
+    if (!/第|集|话|EP|S\d+E\d+/i.test(label)) continue;
+    if (/(page|prev|next|换源|切换|播放|全屏)/.test(label)) continue;
+    let url = path.startsWith('http') ? path : `https://${new URL(baseUrl || 'https://dummy', baseUrl).host}${path}`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push({ name: label, url });
+    if (out.length >= 50) break;
+  }
+
+  // 2) JS 驱动的剧集按钮：slug 在 <li> 上，文本在 <a> 里。
+  //    这类剧集没有独立页面，用上面识别出的接口模板生成每集 URL。
+  if (apiTpl && out.length < 50) {
+    const LI_RE = /<li\b([^>]*\b(?:ep_slug|slug)\s*=\s*(["'`])([^"'`]+)\2[^>]*)>([\s\S]*?)<\/li>/gi;
+    let lm;
+    while ((lm = LI_RE.exec(html)) !== null) {
+      const slug = lm[3];
+      const label = htmlToText(lm[4], 30).trim();
+      if (!label || !/第|集|话|EP|S\d+E\d+/i.test(label)) continue;
+      const url = apiTpl.replace('{slug}', encodeURIComponent(slug));
+      if (seen.has(url)) continue;
+      seen.add(url);
+      out.push({ name: label, url });
+      if (out.length >= 50) break;
+    }
   }
   return out;
 }

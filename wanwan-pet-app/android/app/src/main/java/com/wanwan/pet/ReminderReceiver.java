@@ -22,7 +22,14 @@ public class ReminderReceiver extends BroadcastReceiver {
             return;
         }
         if (ACTION_TICK.equals(action)) {
-            // 主动引擎心跳：交给页面决定发什么
+            // 主动引擎心跳：后台模式确保承载用的前台服务/隐藏 WebView 存活，再交给页面决定发什么
+            if (FloatingPetService.backgroundModeEnabled(ctx) && !FloatingPetService.running) {
+                try {
+                    Intent svc = new Intent(ctx, FloatingPetService.class);
+                    svc.putExtra("guard_only", true);
+                    FloatingPetService.startServiceCompat(ctx, svc);
+                } catch (Throwable ignored) {}
+            }
             WanwanNative.pushToJs("window.__wanwanTick && window.__wanwanTick()");
             ReminderScheduler.scheduleHeartbeat(ctx);
             return;

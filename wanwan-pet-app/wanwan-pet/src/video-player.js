@@ -4,7 +4,7 @@
 import { openWebPage } from './platform.js';
 
 const STORE_KEY = 'wwp-video-library';     // 自建片库 localStorage 键
-const STORE_VERSION = 7;                   // v7：清空所有预置垃圾，只留用户自己加的
+const STORE_VERSION = 8;                   // v8：v7 曾误清所有条目，v8 保留 source='manual' 的用户项
 const LAST_VIDEO_KEY = 'wwp-video-last';   // 上次播放的视频
 
 let current = null;          // 当前播放状态（供 AI 上下文）
@@ -16,9 +16,14 @@ function loadLibrary() {
     if (!raw) return defaultLibrary();
     const lib = JSON.parse(raw);
     if (!Array.isArray(lib?.items)) return defaultLibrary();
-    // STORE_VERSION 7：彻底全清，丢弃所有旧条目（预置测试垃圾 + 可能的用户条目）
     if ((lib.version || 0) < STORE_VERSION) {
+      // 迁移：只保留用户亲手加的（source='manual'），清掉早期预置的测试条目（没有 source 或 source !== 'manual'）。
+      // 注意 v7 的实现曾直接全清——那是个 bug，v8 修回来。
+      const kept = lib.items.filter(it => it && it.source === 'manual');
       const fresh = defaultLibrary();
+      fresh.items = kept;
+      if (kept.length) fresh.cats.push(...new Set(kept.map(it => it.cat).filter(Boolean)));
+      fresh.version = STORE_VERSION;
       saveLibrary(fresh);
       return fresh;
     }
@@ -102,24 +107,86 @@ const DIRECT_STREAM_RE = /\.(m3u8|mp4|m4v)(\?|$)/i;       // 直链判定
  * container: DOM 元素（sheetBody 里的 stage）
  * item: {url, title, poster}
  *   - url 以 .m3u8/.mp4 结尾 → 原生 <video> 播放器（hls.js 加载 m3u8）
- *   - url 是聚合站播放页（fofoyy/nnyy/nbyy/ddys）或普通网页 → iframe embed + 降级按钮
+ *   - url 是播放页或普通网页 → iframe embed + 降级按钮
  * onState: 状态回调 (state) => {}
  */
 let _hlsInstance = null;
+let _hlsLoadPromise = null;
+let _playToken = 0;
+const HLS_CDN_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js';
+const _hlsLoaderCache = new WeakMap();
+
+// CapacitorHttp 会把 fetch/XHR 改写到 https://localhost/_capacitor_http_interceptor_?u=...
+// hls.js 用 response.url 解析 m3u8 里的相对地址，不还原会让分片地址错成 localhost。
+function decodeCapacitorUrl(url) {
+  const u = String(url || '');
+  if (!u || u.indexOf('/_capacitor_http_interceptor_') < 0) return url;
+  try {
+    const target = new URL(u, location.href).searchParams.get('u') || '';
+    if (target.startsWith('http://') || target.startsWith('https://')) return target;
+  } catch {}
+  return url;
+}
+
+function getBridgeAwareLoader(Hls) {
+  if (_hlsLoaderCache.has(Hls)) return _hlsLoaderCache.get(Hls);
+  const Base = Hls.DefaultConfig && Hls.DefaultConfig.loader;
+  if (!Base) return undefined;
+  class BridgeAwareLoader extends Base {
+    load(context, config, callbacks) {
+      const onSuccess = callbacks && callbacks.onSuccess;
+      if (typeof onSuccess !== 'function') return super.load(context, config, callbacks);
+      const wrapped = Object.assign({}, callbacks, {
+        onSuccess(resp, stats, ctx, networkDetails) {
+          try { if (resp && resp.url) resp.url = decodeCapacitorUrl(resp.url); } catch {}
+          return onSuccess(resp, stats, ctx, networkDetails);
+        },
+      });
+      return super.load(context, config, wrapped);
+    }
+  }
+  _hlsLoaderCache.set(Hls, BridgeAwareLoader);
+  return BridgeAwareLoader;
+}
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) { resolve(); return; }
+    const existing = Array.from(document.scripts).find(s => s.src === src);
+    if (existing && existing.dataset.wwLoaded === '1') { resolve(); return; }
+    if (existing) existing.remove();
     const s = document.createElement('script');
     s.src = src; s.async = true;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error('Failed to load ' + src));
+    s.onload = () => { s.dataset.wwLoaded = '1'; resolve(); };
+    s.onerror = () => { s.remove(); reject(new Error('Failed to load ' + src)); };
     document.head.appendChild(s);
   });
 }
 
+async function ensureHls() {
+  if (window.Hls) return window.Hls;
+  if (!_hlsLoadPromise) {
+    _hlsLoadPromise = (async () => {
+      try {
+        const local = new URL('assets3d/hls.min.js', document.baseURI).href;
+        await loadScript(local);
+      } catch {}
+      if (!window.Hls) {
+        try { await loadScript(HLS_CDN_URL); } catch {}
+      }
+      if (!window.Hls) { _hlsLoadPromise = null; return null; }
+      return window.Hls;
+    })();
+  }
+  return _hlsLoadPromise;
+}
+
+function noopController() {
+  return { stop() {}, seekTo() {}, pause() {}, resume() {}, element: null };
+}
+
 export async function playIn(container, item, onState) {
   stop();
+  const token = _playToken;
   container.innerHTML = '';
 
   const wrap = document.createElement('div');
@@ -142,28 +209,33 @@ export async function playIn(container, item, onState) {
     video.setAttribute('x5-enable-player-controls', 'true');
     if (item.poster) video.poster = item.poster;
 
-    // HLS 支持：iOS Safari 原生支持 .m3u8，Chrome/Android 需要 hls.js
+    // HLS 支持：优先 hls.js（Chrome/Android WebView/Electron），
+    // 不支持 MSE 的 iOS Safari 再回退原生 HLS。
+    // 注意不能先信 canPlayType：安卓 WebView 会返回 maybe 但实际播不了 m3u8。
     const isHls = /\.m3u8($|\?)/i.test(item.url);
-    const nativeHls = video.canPlayType('application/vnd.apple.mpegurl');
     _hlsInstance = null;
 
-    if (isHls && !nativeHls) {
-      try {
-        if (window.Hls) {
-          _hlsInstance = new window.Hls();
+    if (isHls) {
+      const Hls = await ensureHls();
+      if (token !== _playToken) return noopController();
+      if (Hls && Hls.isSupported()) {
+        try {
+          const Loader = getBridgeAwareLoader(Hls);
+          _hlsInstance = new Hls(Loader ? { loader: Loader } : undefined);
+          _hlsInstance.on(Hls.Events.ERROR, (_evt, data) => {
+            if (!data || !data.fatal) return;
+            if (wrap.querySelector('.ww-video-error')) return;
+            const err = document.createElement('div');
+            err.className = 'ww-video-error';
+            err.textContent = '视频加载失败 · 链接可能已失效或跨域受限';
+            wrap.appendChild(err);
+          });
           _hlsInstance.loadSource(item.url);
           _hlsInstance.attachMedia(video);
-        } else {
-          await loadScript('https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js');
-          if (window.Hls && window.Hls.isSupported()) {
-            _hlsInstance = new window.Hls();
-            _hlsInstance.loadSource(item.url);
-            _hlsInstance.attachMedia(video);
-          } else {
-            video.src = item.url;
-          }
+        } catch {
+          video.src = item.url;
         }
-      } catch {
+      } else {
         video.src = item.url;
       }
     } else {
@@ -272,6 +344,7 @@ export async function playIn(container, item, onState) {
     video.addEventListener('loadedmetadata', () => push(true));
     video.addEventListener('error', () => {
       push(true);
+      if (wrap.querySelector('.ww-video-error')) return;
       const err = document.createElement('div');
       err.className = 'ww-video-error';
       err.textContent = '视频加载失败 · 链接可能已失效或跨域受限';
@@ -310,6 +383,7 @@ export async function playIn(container, item, onState) {
 }
 
 export function stop() {
+  _playToken++;
   if (current) {
     const st = { ...current, state: 'stopped', ts: Date.now() };
     for (const cb of listeners) { try { cb(st); } catch {} }

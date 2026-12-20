@@ -56,6 +56,7 @@ public class WanwanOverlayPlugin extends Plugin {
         o.put("enabled", FloatingPetService.overlayEnabled(getContext()));
         o.put("migrated", FloatingPetService.overlayStateMigrated(getContext()));
         o.put("granted", Settings.canDrawOverlays(getContext()));
+        o.put("background", FloatingPetService.backgroundModeEnabled(getContext()));
         call.resolve(o);
     }
 

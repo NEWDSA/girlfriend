@@ -15,7 +15,7 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 // 按模型名猜默认能力，用户可在设置里改
 export function guessCaps(model) {
   const m = String(model || '').toLowerCase();
-  const image = /(vl|vision|gpt-4o|gpt-4\.1|gpt-5|glm-4v|glm-4\.5v|gemini|claude|qvq|internvl|step-1v|doubao.*(vision|seed)|o[134](?:-|$))/.test(m);
+  const image = /(vl|vision|gpt-4o|gpt-4\.1|gpt-5|glm-4v|glm-4\.5v|gemini|claude|qvq|internvl|step-1v|doubao.*(vision|seed)|deepseek-flash|deepseek-v4-flash|o[134](?:-|$))/.test(m);
   // 模型名只能猜测多模态；工具/记忆整理是否可用最终以用户按实际服务勾选为准。
   return { image, video: image, file: true, tools: true, memory: true };
 }
@@ -43,6 +43,9 @@ export function normalizeProfile(p) {
   return {
     ...p,
     provider,
+    // 接入来源：预设 id 表示由「选服务商快速导入」创建，空字符串表示手动填写。
+    // 用于编辑弹窗还原到用户当初的接入方式，避免仅凭 base URL 误判 tab。
+    presetId: p.presetId || '',
     local,
     caps: {
       image: has('image') ? oldCaps.image : guessed.image,
@@ -55,8 +58,14 @@ export function normalizeProfile(p) {
     historyLimit: intField(p.historyLimit, local ? LOCAL_MAX_HISTORY : 0, 100),
     maxTokens: intField(p.maxTokens, local ? (has('tools') && oldCaps.tools ? 1200 : LOCAL_MAX_TOKENS) : 0, 32000),
     compact: typeof p.compact === 'boolean' ? p.compact : local,
-    disableThinking: typeof p.disableThinking === 'boolean' ? p.disableThinking : local,
+    disableThinking: typeof p.disableThinking === 'boolean'
+      ? p.disableThinking
+      : (local || /^deepseek-(?:flash|v4-flash)/i.test(String(p.model || ''))),
   };
+}
+
+function isDeepSeekFlashModel(model) {
+  return /^deepseek-(?:flash|v4-flash)/i.test(String(model || ''));
 }
 
 function privateModelBase(base) {
@@ -84,6 +93,24 @@ function migrateQwenLocalDefaults(list) {
   return list;
 }
 
+function migrateDeepSeekFlashThinking(list) {
+  // DeepSeek V4.1-Flash 默认思考，且 reasoning 与正文共用 max_tokens：
+  // 带工具时要 8000 token 会被思考吃光、正文为空、工具参数截断。新版用 thinking:{type:'disabled'} 关闭；
+  // 这里对仍在用 flash 且未手动改过开关的旧档案做一次性默认关闭，用户仍可在模型设置里打开。
+  if (store.get('deepseekFlashThinkingFixV1', false)) return list;
+  let changed = false;
+  for (const p of list) {
+    if (!p || p.local) continue;
+    if (!isDeepSeekFlashModel(p.model)) continue;
+    if (p.disableThinking === true) continue;
+    p.disableThinking = true;
+    changed = true;
+  }
+  if (changed) store.set('profiles', list);
+  store.set('deepseekFlashThinkingFixV1', true);
+  return list;
+}
+
 export function getProfiles() {
   let list = store.get('profiles', null);
   if (!list) {
@@ -95,7 +122,7 @@ export function getProfiles() {
     }
     store.set('profiles', list);
   }
-  return migrateQwenLocalDefaults(list.map(normalizeProfile));
+  return migrateDeepSeekFlashThinking(migrateQwenLocalDefaults(list.map(normalizeProfile)));
 }
 
 /**
@@ -108,12 +135,12 @@ export const PRESET_PROVIDERS = [
   {
     id: 'deepseek',
     label: 'DeepSeek（深度求索）',
-    hint: '官网 platform.deepseek.com 免费额度充足',
+    hint: 'platform.deepseek.com 申请 Key · 当前为 V4.1-Flash / V4-Pro，按量计费；flash 支持看图（可在编辑里手动打开）',
     provider: 'openai',
     base: 'https://api.deepseek.com/v1',
     models: [
-      'deepseek-chat',
-      'deepseek-reasoner',
+      'deepseek-flash',       // DeepSeek-V4.1-Flash-1214，支持非思考/思考与图像理解
+      'deepseek-v4-pro',      // DeepSeek-V4-Pro-0813，纯文字、思考模式
     ],
     caps: { image: false, video: false, file: true, tools: true, memory: true },
     embedModel: '',
@@ -432,12 +459,56 @@ function historyLimit(cfg) {
 }
 function dailyMaxTokens(cfg, requested) {
   const n = Number.parseInt(cfg && cfg.maxTokens, 10);
-  const wanted = Number(requested) || LOCAL_MAX_TOKENS;
-  // maxTokens 是日常回复上限；0 表示跟随通话/聊天等场景默认值。
-  return Number.isFinite(n) && n > 0 ? Math.min(wanted, n) : wanted;
+  const fallback = Number(requested) > 0 ? Number(requested) : LOCAL_MAX_TOKENS;
+  // maxTokens 是用户在模型设置里调节的输出 Token 上限：
+  // >0 时直接生效（调大或调小都可以），0 表示按聊天/主动消息等场景默认值。
+  if (Number.isFinite(n) && n > 0) return Math.max(64, Math.min(32000, n));
+  return fallback;
+}
+function toolMaxTokensFor(cfg, fallback = 8000) {
+  // 工具参数（写小游戏/存资料）不能因为普通回复上限调小而被截断；但用户把上限调大时允许工具也用更长输出。
+  const n = Number.parseInt(cfg && cfg.maxTokens, 10);
+  return Number.isFinite(n) && n > fallback ? Math.min(32000, n) : fallback;
+}
+function isDeepSeekProfile(cfg) {
+  const m = String(cfg && cfg.model || '').toLowerCase();
+  const b = String(cfg && cfg.base || '').toLowerCase();
+  return /deepseek/.test(m) || /deepseek/.test(b);
+}
+function isReasoningProfile(cfg) {
+  const m = String(cfg && cfg.model || '').toLowerCase();
+  return isDeepSeekProfile(cfg) || /(?:reasoner|reasoning|thinking|qwq|(?:^|[\/_.-])o[134](?:$|[\/_.-])|\br1\b)/.test(m);
 }
 function thinkingDisabled(cfg) {
   return !!cfg && cfg.disableThinking === true;
+}
+
+function errorDetailText(e) {
+  const raw = String((e && e.detail) || '').trim();
+  if (!raw) return '';
+  try {
+    const j = JSON.parse(raw);
+    const m = (j && j.error && (j.error.message || j.error)) || j.message || j.msg || '';
+    if (m) return String(typeof m === 'string' ? m : JSON.stringify(m)).replace(/\s+/g, ' ').slice(0, 160);
+  } catch {}
+  return raw.replace(/\s+/g, ' ').slice(0, 120);
+}
+function describeModelError(e) {
+  const status = Number(e && e.status) || 0;
+  const detail = errorDetailText(e);
+  if (e && e.code === 'paid-budget') return { code: 'paid-budget', label: '本月付费请求已达上限', detail };
+  if (status) {
+    const hint = (status === 401 || status === 403) ? 'API Key 无效或没有权限'
+      : status === 402 ? '账户余额 / 额度不足'
+      : status === 404 ? '模型名或接口地址不对'
+      : status === 429 ? '请求太频繁或被限流'
+      : status >= 500 ? '模型服务暂时不可用'
+      : '请求参数被接口拒绝';
+    return { code: 'http-' + status, label: `HTTP ${status} · ${hint}`, detail };
+  }
+  if (e && e.name === 'AbortError') return { code: 'timeout', label: '请求超时', detail };
+  if (e && e.message === 'empty') return { code: 'empty-response', label: '模型没有返回正式正文（可能思考占满了输出额度）', detail };
+  return { code: 'network', label: '网络或接口异常', detail: detail || String((e && e.message) || e || '').slice(0, 120) };
 }
 
 function messageContentText(content) {
@@ -575,7 +646,7 @@ export function consumePaidRequest(cfg) {
   store.set('paidUsage', u);
 }
 
-const TOOL_INTENT_RE = /(?:搜(?:一下|索)|谷歌|google|youtube|B站|bilibili|查(?:一下|查)?(?:资料|最新|新闻|天气|股价|路线|地址)|网页|链接|位置|地图|导航|打车|闹钟|提醒我|定时|倒计时|打开|关闭|调(?:大|小|亮|暗|音量|亮度)|音量|亮度|手电筒|安装|卸载|发送|发给|打(?:电话|给)|自拍|语音|文件|附件|换装|换衣服|场景|知识库|备忘录|日程|订单|外卖|淘宝|购物|片源|fofoyy|nnyy|nbyy|ddys|爱奇艺|优酷|腾讯视频|芒果|搜狐)/i;
+const TOOL_INTENT_RE = /(?:搜(?:一下|索)|谷歌|google|youtube|B站|bilibili|查(?:一下|查)?(?:资料|最新|新闻|天气|股价|路线|地址)|网页|链接|位置|地图|导航|打车|闹钟|提醒我|定时|倒计时|打开|关闭|调(?:大|小|亮|暗|音量|亮度)|音量|亮度|手电筒|安装|卸载|发送|发给|打(?:电话|给)|自拍|语音|文件|附件|换装|换衣服|换(?:成|个)?(?:背景|场景|天气)|背景|场景|知识库|备忘录|日程|订单|外卖|淘宝|购物|片源|爱奇艺|优酷|腾讯视频|芒果|搜狐|整理|表格|点表|敲(?:一下|敲)?屏幕|(?:写|做|生成|开发|编|来|弄|画)(?:一?[个份款张段])?[^。！？\n]{0,12}(?:游戏|小游戏|网页|页面|程序|脚本|工具|表格|文档|文件|代码|应用|小程序|动画))/i;
 const CODE_TASK_RE = /(?:改代码|修改代码|写代码|读代码|看看代码|项目代码|代码工作区|code_[a-z]|(?:修(?:复|下|一下|改)?|排查|解决)[^。！？\n]{0,16}(?:bug|报错|异常|错误)|重构|实现\s*(?:一个|这个)?\s*(?:函数|接口|页面|组件)|运行\s*(?:测试|构建|npm|node)|打开\s*(?:trae|vscode|ide))/i;
 
 /** 主动消息通常只给一次回答机会，仅在明确要执行动作时暴露工具。 */
@@ -928,21 +999,27 @@ function prepareRequestBody(cfg, body, scene = '') {
   // maxTokens 只限制日常回复；工具参数/文件生成使用独立的长输出额度，避免 220 截断 JSON。
   if (cap > 0 && !toolRequest) b.max_tokens = Math.min(Number(b.max_tokens) || cap, cap);
   if (thinkingDisabled(cfg)) {
-    // llama.cpp/PocketPal 还需要 reasoning_format=auto，把推理隔离到 reasoning_content；
-    // 仅发 enable_thinking=false 时，部分 GGUF 模板仍会把 Thinking Process 混入 content。
-    b.reasoning_format = 'auto';
-    b.chat_template_kwargs = { ...(b.chat_template_kwargs || {}), enable_thinking: false };
-    if (Array.isArray(b.messages)) {
-      // 某些旧模板不读取 chat_template_kwargs；/no_think 是 Qwen 用户消息里的第二道开关。
-      b.messages = b.messages.map(m => m && m.role === 'system'
-        ? { ...m, content: messageContentText(m.content) + '\n只输出最终回复，不要输出思考过程。' }
-        : m);
-      for (let i = b.messages.length - 1; i >= 0; i--) {
-        const m = b.messages[i];
-        if (!m || m.role !== 'user') continue;
-        if (typeof m.content === 'string') b.messages[i] = { ...m, content: m.content + '\n/no_think' };
-        else if (Array.isArray(m.content)) b.messages[i] = { ...m, content: [...m.content, { type: 'text', text: '\n/no_think' }] };
-        break;
+    if (isDeepSeekProfile(cfg)) {
+      // DeepSeek V4 思考模型：reasoning_content 与正文共用 max_tokens，用 thinking.type=disabled 关闭思考。
+      // 不要给 DeepSeek 发 llama.cpp / Qwen 的 reasoning_format、chat_template_kwargs、/no_think。
+      b.thinking = { type: 'disabled' };
+    } else {
+      // llama.cpp/PocketPal 还需要 reasoning_format=auto，把推理隔离到 reasoning_content；
+      // 仅发 enable_thinking=false 时，部分 GGUF 模板仍会把 Thinking Process 混入 content。
+      b.reasoning_format = 'auto';
+      b.chat_template_kwargs = { ...(b.chat_template_kwargs || {}), enable_thinking: false };
+      if (Array.isArray(b.messages)) {
+        // 某些旧模板不读取 chat_template_kwargs；/no_think 是 Qwen 用户消息里的第二道开关。
+        b.messages = b.messages.map(m => m && m.role === 'system'
+          ? { ...m, content: messageContentText(m.content) + '\n只输出最终回复，不要输出思考过程。' }
+          : m);
+        for (let i = b.messages.length - 1; i >= 0; i--) {
+          const m = b.messages[i];
+          if (!m || m.role !== 'user') continue;
+          if (typeof m.content === 'string') b.messages[i] = { ...m, content: m.content + '\n/no_think' };
+          else if (Array.isArray(m.content)) b.messages[i] = { ...m, content: [...m.content, { type: 'text', text: '\n/no_think' }] };
+          break;
+        }
       }
     }
   }
@@ -1195,7 +1272,8 @@ export async function chat(text, history, atts = [], opts = {}) {
   };
   // 带工具时允许长输出：send_file 写小游戏 / kb_add_entry 存资料需要几千 token，
   // 沿用 500 会把工具参数截断成非法 JSON（表现为"写不了游戏"）。纯聊天仍用 500。
-  let toolMaxTokens = 8000;
+  // 用户在模型设置里把输出上限调到 8000 以上时，工具输出也允许跟着调大。
+  let toolMaxTokens = toolMaxTokensFor(activeCfg);
   // 小游戏启动校验失败后的自动回修：把错误 + 原代码交给模型，最多再生成 2 次。
   const MAX_GAME_REPAIRS = 2;
   let gameRepairs = 0;
@@ -1223,7 +1301,9 @@ export async function chat(text, history, atts = [], opts = {}) {
       model: activeCfg.model, messages: msgs,
       temperature: temp == null ? 0.9 : temp,
       max_tokens: withTools ? toolMaxTokens : dailyMaxTokens(activeCfg, local ? LOCAL_MAX_TOKENS : 500),
-      presence_penalty: 0.6, frequency_penalty: 0.5,
+      // 推理/思考模型的惩罚项没有意义，部分服务还会因此报错；统一置 0。
+      presence_penalty: isReasoningProfile(activeCfg) ? 0 : 0.6,
+      frequency_penalty: isReasoningProfile(activeCfg) ? 0 : 0.5,
     };
     if (withTools) { body.tools = tools; body.tool_choice = 'auto'; }
     await chargedCall(activeCfg);
@@ -1237,7 +1317,7 @@ export async function chat(text, history, atts = [], opts = {}) {
   }
 
   try {
-    let useTools = supportsTools(activeCfg);
+    let useTools = supportsTools(activeCfg) && toolIntent;
     for (let round = 0; round < 5; round++) {
       let msg;
       try {
@@ -1360,14 +1440,23 @@ export async function chat(text, history, atts = [], opts = {}) {
       return { t, e: exprFor(t), api: true, truncated };
     }
     if (lastGameFailure) return { t: gameGiveUpText(), e: 'dejected', api: true, gameFailed: true };
-    return null;
+    return {
+      t: '刚才连续调用了 5 轮工具还是没能收尾，我先停下来了，免得一直重复操作。你可以换个说法再发一次，或者把需求拆小一点。',
+      e: 'dejected', api: true, modelError: 'tool-loop-exhausted', errorCode: 'tool-loop-exhausted',
+      errorLabel: '工具调用 5 轮未收尾',
+    };
   } catch (e) {
-    if (e && e.code === 'paid-budget') return { t: budgetBlockedNotice, e: 'dejected', api: false, budgetBlocked: true };
+    if (e && e.code === 'paid-budget') return { t: budgetBlockedNotice, e: 'dejected', api: false, budgetBlocked: true, modelError: 'paid-budget' };
     if (isLocalProfile(activeCfg) && /context|n_ctx|too many tokens|tokens exceed|上下文|超出.*(?:长度|限制)/i.test(String(e && e.detail || ''))) {
-      return { t: 'PocketPal 的上下文长度不够，这次请求被拒绝了。请在模型设置里把上下文长度从 2048 调到 4096 并重新加载模型；我也已经只保留最近几条消息。', e: 'dejected', api: false, modelError: 'context-exceeded' };
+      return { t: 'PocketPal 的上下文长度不够，这次请求被拒绝了。请在模型设置里把上下文长度从 2048 调到 4096 并重新加载模型；我也已经只保留最近几条消息。', e: 'dejected', api: false, modelError: 'context-exceeded', errorCode: 'context-exceeded' };
     }
-    if (command?.skill) return { t: `技能「${command.skill.name}」已经载入，但模型请求没有成功。检查网络或模型接口后再试一次，我不会假装已经完成。`, e: 'dejected', api: false };
-    return null;
+    if (command?.skill) return { t: `技能「${command.skill.name}」已经载入，但模型请求没有成功。检查网络或模型接口后再试一次，我不会假装已经完成。`, e: 'dejected', api: false, modelError: 'skill-request-failed', errorCode: 'skill-request-failed', errorLabel: '模型请求失败', errorDetail: errorDetailText(e) };
+    const info = describeModelError(e);
+    try { console.warn('[brain] chat failed:', info.code, info.label, info.detail || ''); } catch {}
+    return {
+      t: '', e: 'dejected', api: false,
+      modelError: info.code, errorCode: info.code, errorLabel: info.label, errorDetail: info.detail,
+    };
   }
 }
 
@@ -1405,7 +1494,7 @@ export async function proactiveChat(reason, opts = {}) {
       temperature: reason === 'kbCheck' ? 0.7 : 1.05,
       max_tokens: reason === 'kbCheck' ? 400 : dailyMaxTokens(activeCfg, local ? LOCAL_MAX_TOKENS : 120),
     };
-    if (withTools) body.max_tokens = 1200;
+    if (withTools) body.max_tokens = toolMaxTokensFor(activeCfg, 1200);
     if (withTools) { body.tools = tools; body.tool_choice = 'auto'; }
     if (!paidCharged && !local) { consumePaidRequest(activeCfg); paidCharged = true; }
     const j = await postChat(activeCfg, body, local ? LOCAL_TIMEOUT_MS : (withTools ? 120000 : 30000), 'proactive');
@@ -1449,7 +1538,8 @@ export async function proactiveChat(reason, opts = {}) {
       return { t, e: exprFor(t), api: true };
     }
     return null;
-  } catch {
+  } catch (e) {
+    try { console.warn('[brain] proactive failed:', describeModelError(e).code); } catch {}
     return null;
   }
 }
@@ -1583,7 +1673,11 @@ export async function learnFromChat(history) {
         { role: 'user', content: dlg },
       ],
       temperature: 0.2, max_tokens: 200,
-      ...(cfg.disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+      ...(cfg.disableThinking
+        ? (isDeepSeekProfile(cfg)
+          ? { thinking: { type: 'disabled' } }
+          : { chat_template_kwargs: { enable_thinking: false } })
+        : {}),
     };
     const res = await fetch(url, {
       method: 'POST',
@@ -1616,13 +1710,22 @@ export async function learnFromChat(history) {
 export async function testApi(cfg = getApi()) {
   if (!profileReady(cfg)) return { ok: false, msg: cfg.local ? '先把地址和模型填全（本地 Key 可留空）' : '先把地址、Key、模型填全；本机/自托管服务可勾选“本地部署”后留空 Key' };
   try {
+    // 思考模型（DeepSeek 新版默认开启思考、effort=high）会把小额度的 token 全用在思维链上，
+    // 只返回 reasoning_content 而 content 为空；原本 64 会把「已连通」误判成失败。
     const j = await postChat(cfg, {
-      model: cfg.model, messages: [{ role: 'user', content: '回复"嗯"一个字' }], max_tokens: 64,
-    }, cfg.local ? 180000 : 15000);
+      model: cfg.model, messages: [{ role: 'user', content: '回复"嗯"一个字' }], max_tokens: cfg.local ? 64 : 512,
+    }, cfg.local ? 180000 : 30000);
     if (!j.choices) return { ok: false, msg: '返回格式不对' };
     const choice = j.choices[0];
     const message = choice && choice.message;
-    if (!message || (!cleanModelText(message.content) && !(Array.isArray(message.tool_calls) && message.tool_calls.length))) {
+    const hasText = !!cleanModelText(message && message.content);
+    const hasToolCalls = !!(message && Array.isArray(message.tool_calls) && message.tool_calls.length);
+    if (!message || (!hasText && !hasToolCalls)) {
+      // reasoning_content 是思考模型返回的思维链，说明接口本身已通，不算连接失败。
+      const reasoning = message && typeof message.reasoning_content === 'string' ? message.reasoning_content.trim() : '';
+      if (reasoning) {
+        return { ok: true, msg: '连接成功；该模型默认开启思考模式，测试回复只返回了思维链。日常聊天可在模型设置里关闭「关闭思考模式」开关或调大「输出 Token 上限」。' };
+      }
       return { ok: false, msg: '接口已连通，但没有返回正式正文；请关闭思考模式、调大上下文后重试。' };
     }
     const names = [];

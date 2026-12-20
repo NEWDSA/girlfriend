@@ -827,6 +827,16 @@ public class WanwanNative {
         return DeviceLinkService.stateJson(ctx).toString();
     }
 
+    /** 只返回 Authorization 头，不暴露 token 本身；用于手机端访问桌面 MCP 接口。 */
+    @JavascriptInterface
+    public String linkAuthHeader() {
+        try {
+            return DeviceLinkService.authHeader(ctx);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     @JavascriptInterface
     public String linkPair(String host, int port, String code) {
         String h = host == null ? "" : host.trim();
@@ -837,6 +847,36 @@ public class WanwanNative {
         String c = code == null ? "" : code.trim();
         if (!c.matches("[0-9]{6}")) return "{\"ok\":false,\"error\":\"bad-code\"}";
         return DeviceLinkService.pair(ctx, h, port, c, Build.BRAND + " " + Build.MODEL).toString();
+    }
+
+    /** 免码连接第一步：向电脑取一次性挑战值。 */
+    @JavascriptInterface
+    public String linkTrustChallenge(String host, int port, String deviceId) {
+        String h = host == null ? "" : host.trim();
+        if (!h.matches("[A-Za-z0-9.\\-]{1,253}")) return "{\"ok\":false,\"error\":\"bad-host\"}";
+        if (port < 1 || port > 65535) port = 47820;
+        String id = deviceId == null ? "" : deviceId.trim();
+        if (id.isEmpty()) return "{\"ok\":false,\"error\":\"need-device-id\"}";
+        return DeviceLinkService.trustedChallenge(ctx, h, port, id).toString();
+    }
+
+    /** 免码连接第二步：本地用设备私钥签挑战，换 24 小时短时 token。 */
+    @JavascriptInterface
+    public String linkTrustedConnect(String host, int port, String deviceId, String nonce) {
+        String h = host == null ? "" : host.trim();
+        if (!h.matches("[A-Za-z0-9.\\-]{1,253}")) return "{\"ok\":false,\"error\":\"bad-host\"}";
+        if (port < 1 || port > 65535) port = 47820;
+        String id = deviceId == null ? "" : deviceId.trim();
+        if (id.isEmpty()) return "{\"ok\":false,\"error\":\"need-device-id\"}";
+        String n = nonce == null ? "" : nonce.trim();
+        if (n.isEmpty()) return "{\"ok\":false,\"error\":\"need-nonce\"}";
+        return DeviceLinkService.trustedConnect(ctx, h, port, id, n).toString();
+    }
+
+    /** 局域网发现：广播探测同网段的电脑，返回地址与已配对设备名，不含 token。 */
+    @JavascriptInterface
+    public String linkDiscover() {
+        return DeviceLinkService.discover(ctx, 2200).toString();
     }
 
     @JavascriptInterface
@@ -974,6 +1014,52 @@ public class WanwanNative {
     @JavascriptInterface
     public void linkClearPrompt(String id) {
         DeviceLinkService.clearPendingPrompt(ctx, id);
+    }
+
+    // ---------- 后台运行模式 ----------
+    @JavascriptInterface
+    public boolean getBackgroundMode() {
+        return FloatingPetService.backgroundModeEnabled(ctx);
+    }
+
+    @JavascriptInterface
+    public String setBackgroundMode(boolean on) {
+        try {
+            FloatingPetService.setBackgroundMode(ctx, on);
+            return backgroundModeStatus();
+        } catch (Exception e) {
+            return err(String.valueOf(e));
+        }
+    }
+
+    @JavascriptInterface
+    public String backgroundModeStatus() {
+        try {
+            JSONObject o = new JSONObject();
+            boolean on = FloatingPetService.backgroundModeEnabled(ctx);
+            o.put("ok", true);
+            o.put("enabled", on);
+            o.put("running", FloatingPetService.running);
+            o.put("overlay", FloatingPetService.overlayEnabled(ctx));
+            boolean ignoring = true;
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.os.PowerManager pm = (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                ignoring = pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+            }
+            o.put("batteryIgnoring", ignoring);
+            return o.toString();
+        } catch (Exception e) {
+            return err(String.valueOf(e));
+        }
+    }
+
+    @JavascriptInterface
+    public boolean openBatteryOptimizationSettings() {
+        try {
+            return openSettings("battery-optimization").contains("\"ok\":true");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @JavascriptInterface

@@ -45,6 +45,32 @@ function Release-Lock {
     }
 }
 
+function Get-AppVersion {
+    $json = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'package.json'), [System.Text.Encoding]::UTF8)
+    $pkg = $json | ConvertFrom-Json
+    return [string]$pkg.version
+}
+
+function Copy-ReleaseArtifacts {
+    param([ValidateSet("android", "win")][string]$Kind)
+    $version = Get-AppVersion
+    $workspace = Split-Path $ProjectRoot -Parent
+    $prefix = "$([char]0x665A)$([char]0x665A)"
+    if ($Kind -eq "android") {
+        $src = Join-Path $ProjectRoot 'android/app/build/outputs/apk/debug/app-debug.apk'
+        $dst = Join-Path $workspace "$prefix-Android-$version.apk"
+        if (-not (Test-Path $src)) { throw "APK not found: $src" }
+        Copy-Item $src $dst -Force
+        Write-Host "[RELEASE] APK copied to $dst" -ForegroundColor Cyan
+    } else {
+        $src = Join-Path $ProjectRoot "release/wanwan-setup-$version.exe"
+        $dst = Join-Path $workspace "$prefix-Setup-$version.exe"
+        if (-not (Test-Path $src)) { throw "EXE not found: $src" }
+        Copy-Item $src $dst -Force
+        Write-Host "[RELEASE] EXE copied to $dst" -ForegroundColor Cyan
+    }
+}
+
 # --- concurrency check ---
 
 if (Test-LockAlive) {
@@ -84,12 +110,18 @@ try {
 
     switch ($Target) {
         "bundle" {
-            Write-Host "[1/2] esbuild main bundle..." -ForegroundColor Cyan
+            Write-Host "[1/4] esbuild main bundle..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/pet.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild main failed (exit=$LASTEXITCODE)" }
-            Write-Host "[2/2] esbuild desktop code workspace..." -ForegroundColor Cyan
+            Write-Host "[2/4] esbuild desktop code workspace..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/code-workspace.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/code-workspace.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild code workspace failed (exit=$LASTEXITCODE)" }
+            Write-Host "[3/4] esbuild doc readers (lazy)..." -ForegroundColor Cyan
+            & npx esbuild wanwan-pet/src/doc-readers.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/doc-readers.js
+            if ($LASTEXITCODE -ne 0) { throw "esbuild doc readers failed (exit=$LASTEXITCODE)" }
+            Write-Host "[4/4] esbuild 3d scene (lazy)..." -ForegroundColor Cyan
+            & npx esbuild wanwan-pet/src/scene3d.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/scene3d.js
+            if ($LASTEXITCODE -ne 0) { throw "esbuild 3d scene failed (exit=$LASTEXITCODE)" }
         }
 
         "android-sync" {
@@ -100,11 +132,15 @@ try {
 
         "android-apk" {
             $env:JAVA_HOME = "E:\girlfriend\toolchain\jdk\jdk-17.0.21.1+2"
-            Write-Host "[1/4] esbuild main + desktop code workspace..." -ForegroundColor Cyan
+            Write-Host "[1/4] esbuild main + lazy bundles..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/pet.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild main failed (exit=$LASTEXITCODE)" }
             & npx esbuild wanwan-pet/src/code-workspace.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/code-workspace.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild code workspace failed (exit=$LASTEXITCODE)" }
+            & npx esbuild wanwan-pet/src/doc-readers.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/doc-readers.js
+            if ($LASTEXITCODE -ne 0) { throw "esbuild doc readers failed (exit=$LASTEXITCODE)" }
+            & npx esbuild wanwan-pet/src/scene3d.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/scene3d.js
+            if ($LASTEXITCODE -ne 0) { throw "esbuild 3d scene failed (exit=$LASTEXITCODE)" }
 
             Write-Host "[2/4] cap sync android..." -ForegroundColor Cyan
             & npx cap sync android
@@ -115,6 +151,8 @@ try {
             & .\gradlew.bat assembleDebug
             if ($LASTEXITCODE -ne 0) { throw "gradle failed (exit=$LASTEXITCODE)" }
             Set-Location $ProjectRoot
+            Write-Host "[4/4] copy APK to workspace root..." -ForegroundColor Cyan
+            Copy-ReleaseArtifacts -Kind android
         }
 
         "dist-win" {
@@ -124,9 +162,11 @@ try {
         }
 
         "dist-win-installer" {
-            Write-Host "[1/1] electron-builder --win nsis..." -ForegroundColor Cyan
+            Write-Host "[1/2] electron-builder --win nsis..." -ForegroundColor Cyan
             & npx electron-builder --win nsis
             if ($LASTEXITCODE -ne 0) { throw "electron-builder failed (exit=$LASTEXITCODE)" }
+            Write-Host "[2/2] copy EXE to workspace root..." -ForegroundColor Cyan
+            Copy-ReleaseArtifacts -Kind win
         }
     }
 

@@ -1,6 +1,7 @@
 'use strict';
 
 const test = require('node:test');
+const { beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
@@ -138,24 +139,37 @@ test('输入安全：拒绝任意 VK、伪造动作、非法修饰键与文本�
 });
 
 class FakeStdin extends EventEmitter {
-  constructor() {
+  constructor(owner) {
     super();
+    this.owner = owner;
     this.writable = true;
     this.writableLength = 0;
     this.lines = [];
   }
 
   write(chunk, encoding, callback) {
-    this.lines.push(...String(chunk).trim().split('\n').filter(Boolean).map(JSON.parse));
+    const commands = String(chunk).trim().split('\n').filter(Boolean).map(JSON.parse);
+    this.lines.push(...commands);
+    // 生产端的 stop() 会发送 releaseAll 并等待回执；假进程必须模拟这个回执，
+    // 否则 cancel() 里 unref 的定时器会随事件循环耗尽而留下永不结算的 Promise。
+    if (this.owner && this.owner.autoAckRelease) {
+      for (const command of commands) {
+        if (command.action === 'releaseAll' && !command.noAck) {
+          const owner = this.owner;
+          queueMicrotask(() => owner.ack(command));
+        }
+      }
+    }
     if (callback) callback();
     return true;
   }
 }
 
 class FakeChild extends EventEmitter {
-  constructor({ autoReady = true } = {}) {
+  constructor({ autoReady = true, autoAckRelease = true } = {}) {
     super();
-    this.stdin = new FakeStdin();
+    this.autoAckRelease = autoAckRelease;
+    this.stdin = new FakeStdin(this);
     this.stdout = new EventEmitter();
     this.stdout.setEncoding = () => {};
     this.stderr = new EventEmitter();
@@ -195,6 +209,13 @@ function fakeSpawn(children) {
 async function flushTurns(count = 8) {
   for (let i = 0; i < count; i++) await new Promise(resolve => setImmediate(resolve));
 }
+
+// 生产端多处超时定时器调用了 unref()，在真实 Electron 进程里没问题，
+// 但在 node:test 单测里会让事件循环提前耗尽，导致等待中的 Promise 被判 cancelled。
+// 每项测试期间挂一个 ref 的轻量心跳，让这些定时器有机会正常结算。
+let loopKeepAlive = null;
+beforeEach(() => { loopKeepAlive = setInterval(() => {}, 50); });
+afterEach(() => { if (loopKeepAlive) clearInterval(loopKeepAlive); loopKeepAlive = null; });
 
 test('常驻进程：移动 quiet 合并最新值，离散 click/key 保留回执', async () => {
   const children = [];

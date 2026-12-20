@@ -71,6 +71,11 @@ export function showMainWindow() {
   if (isElectron) window.wanwanDesktop.showMain();
 }
 
+// 关闭悬浮层：仅收起桌宠，不打开主窗口，留在托盘/后台继续运行
+export function closePetWindow() {
+  if (isElectron && window.wanwanDesktop.closePet) window.wanwanDesktop.closePet();
+}
+
 export function getDesktopMode() {
   if (!isElectron || !window.wanwanDesktop.getDesktopMode) return Promise.resolve(false);
   return window.wanwanDesktop.getDesktopMode().catch(() => false);
@@ -78,6 +83,69 @@ export function getDesktopMode() {
 
 export function onPetState(cb) {
   if (isElectron && window.wanwanDesktop.onPetState) window.wanwanDesktop.onPetState(cb);
+}
+
+// ---------- 后台运行模式（桌面端 Electron 主进程 / 安卓原生前台服务） ----------
+export function backgroundModeSupported() {
+  if (isElectron) {
+    return !!(window.wanwanDesktop && window.wanwanDesktop.getBackgroundMode && window.wanwanDesktop.setBackgroundMode);
+  }
+  return !!(isCapApp && nativeBridge && nativeBridge.getBackgroundMode && nativeBridge.setBackgroundMode);
+}
+
+export function getBackgroundMode() {
+  if (isElectron && window.wanwanDesktop && window.wanwanDesktop.getBackgroundMode) {
+    try {
+      return Promise.resolve(window.wanwanDesktop.getBackgroundMode()).then(v => !!v).catch(() => false);
+    } catch { return Promise.resolve(false); }
+  }
+  if (nativeBridge && nativeBridge.getBackgroundMode) {
+    try { return Promise.resolve(!!nativeBridge.getBackgroundMode()); } catch { return Promise.resolve(false); }
+  }
+  return Promise.resolve(false);
+}
+
+export function setBackgroundMode(on) {
+  if (isElectron && window.wanwanDesktop && window.wanwanDesktop.setBackgroundMode) {
+    try {
+      return Promise.resolve(window.wanwanDesktop.setBackgroundMode(!!on))
+        .catch(e => ({ ok: false, error: String(e) }));
+    } catch (e) { return Promise.resolve({ ok: false, error: String(e) }); }
+  }
+  if (nativeBridge && nativeBridge.setBackgroundMode) {
+    try {
+      const raw = nativeBridge.setBackgroundMode(!!on);
+      if (raw === true || raw === false) return Promise.resolve({ ok: true, background: raw });
+      let o = null;
+      try { o = JSON.parse(String(raw || '')); } catch {}
+      if (o && typeof o === 'object') {
+        if (o.ok === false) return Promise.resolve(o);
+        return Promise.resolve({ ...o, ok: true, background: o.enabled != null ? !!o.enabled : !!on });
+      }
+      return Promise.resolve({ ok: true, background: !!on });
+    } catch (e) { return Promise.resolve({ ok: false, error: String(e) }); }
+  }
+  return Promise.resolve({ ok: false, error: 'unsupported' });
+}
+
+export function backgroundModeStatus() {
+  if (nativeBridge && nativeBridge.backgroundModeStatus) {
+    try {
+      const o = JSON.parse(String(nativeBridge.backgroundModeStatus() || '{}'));
+      return (o && typeof o === 'object') ? o : {};
+    } catch { return {}; }
+  }
+  return {};
+}
+
+export function openBatteryOptimizationSettings() {
+  if (nativeBridge && nativeBridge.openBatteryOptimizationSettings) {
+    try { return !!nativeBridge.openBatteryOptimizationSettings(); } catch {}
+  }
+  if (nativeBridge && nativeBridge.openSettings) {
+    try { nativeBridge.openSettings('battery-optimization'); return true; } catch {}
+  }
+  return false;
 }
 
 export function desktopLoginItem(op) {

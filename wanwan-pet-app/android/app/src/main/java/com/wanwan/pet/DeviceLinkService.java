@@ -4,18 +4,28 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.DhcpInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.util.Base64;
 import android.util.Log;
 
 import androidx.core.content.ContextCompat;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.Signature;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -38,6 +48,11 @@ public class DeviceLinkService extends Service {
     private static final int NOTIFICATION_ID = 78;
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final long[] BACKOFF = {3000, 5000, 10000, 20000, 40000, 60000};
+    // 可信设备免配对码：设备密钥（AndroidKeyStore，不可导出）+ 局域网发现。
+    private static final String TRUST_KEY_ALIAS = "wanwan_link_trust";
+    private static final int DISCOVERY_PORT = 47820;
+    private static final String DISCOVERY_PROTOCOL = "WANWAN_DISCOVER_v1";
+    private static final long SESSION_TTL_MS = 24L * 60 * 60 * 1000;
 
     private static volatile DeviceLinkService instance;
     private static volatile boolean connected;
@@ -69,9 +84,126 @@ public class DeviceLinkService extends Service {
         return prefs(ctx).getBoolean("enabled", false);
     }
 
+    /** 供本应用 WebView 调用桌面 RPC 时使用的鉴权头；token 不出原生层存储。 */
+    public static String authHeader(Context ctx) {
+        try {
+            SharedPreferences sp = prefs(ctx);
+            // 免码换来的短时 token 优先；过期或没有则回退到配对时的长期 token。
+            String session = sp.getString("session_token", "");
+            long expires = sp.getLong("session_expires_at", 0L);
+            if (session != null && !session.isEmpty() && expires > System.currentTimeMillis()) {
+                return "Bearer " + session;
+            }
+            String token = sp.getString("token", "");
+            if (token == null || token.isEmpty()) return "";
+            return "Bearer " + token;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     public static boolean isPaired(Context ctx) {
         SharedPreferences sp = prefs(ctx);
         return !sp.getString("device_id", "").isEmpty() && !sp.getString("token", "").isEmpty();
+    }
+
+    /**
+     * 设备信任密钥。放在独立静态类里，低版本 API 不会因为类加载失败而崩。
+     * 私钥留在 AndroidKeyStore，不导出、不进备份；重装 App 后密钥消失，需要重新配对一次。
+     */
+    private static final class TrustKeys {
+        static KeyPair get() {
+            try {
+                KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+                store.load(null);
+                KeyStore.Entry entry = store.getEntry(TRUST_KEY_ALIAS, null);
+                if (entry instanceof KeyStore.PrivateKeyEntry) {
+                    KeyStore.PrivateKeyEntry pk = (KeyStore.PrivateKeyEntry) entry;
+                    return new KeyPair(pk.getCertificate().getPublicKey(), pk.getPrivateKey());
+                }
+            } catch (Throwable ignored) {}
+            try {
+                android.security.keystore.KeyGenParameterSpec spec =
+                        new android.security.keystore.KeyGenParameterSpec.Builder(
+                                TRUST_KEY_ALIAS,
+                                android.security.keystore.KeyProperties.PURPOSE_SIGN
+                                        | android.security.keystore.KeyProperties.PURPOSE_VERIFY)
+                                .setAlgorithmParameterSpec(new java.security.spec.ECGenParameterSpec("secp256r1"))
+                                .setDigests(android.security.keystore.KeyProperties.DIGEST_SHA256)
+                                .build();
+                KeyPairGenerator gen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+                gen.initialize(spec);
+                return gen.generateKeyPair();
+            } catch (Throwable ignored) {}
+            return null;
+        }
+
+        static String publicKeyBase64() {
+            try {
+                KeyPair kp = get();
+                if (kp == null) return "";
+                return Base64.encodeToString(kp.getPublic().getEncoded(), Base64.NO_WRAP);
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        static String sign(String payload) {
+            try {
+                KeyPair kp = get();
+                if (kp == null) return "";
+                Signature sig = Signature.getInstance("SHA256withECDSA");
+                sig.initSign(kp.getPrivate());
+                sig.update(payload.getBytes("UTF-8"));
+                return Base64.encodeToString(sig.sign(), Base64.NO_WRAP);
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        static void delete() {
+            try {
+                KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+                store.load(null);
+                if (store.containsAlias(TRUST_KEY_ALIAS)) store.deleteEntry(TRUST_KEY_ALIAS);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 本机是否已具备免码连接能力（有设备密钥且已配对）。 */
+    public static boolean isTrustedReady(Context ctx) {
+        try {
+            SharedPreferences sp = prefs(ctx);
+            return !sp.getString("device_id", "").isEmpty()
+                    && !sp.getString("public_key", "").isEmpty();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 免码换来的短时 token 是否仍然有效。 */
+    public static boolean sessionValid(Context ctx) {
+        try {
+            SharedPreferences sp = prefs(ctx);
+            String token = sp.getString("session_token", "");
+            long expires = sp.getLong("session_expires_at", 0L);
+            return token != null && !token.isEmpty() && expires > System.currentTimeMillis();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 建立长连接时使用的凭据：优先免码短时 token，没有或过期则用配对时的长期 token。 */
+    static String activeToken(Context ctx) {
+        try {
+            SharedPreferences sp = prefs(ctx);
+            String session = sp.getString("session_token", "");
+            long expires = sp.getLong("session_expires_at", 0L);
+            if (session != null && !session.isEmpty() && expires > System.currentTimeMillis()) return session;
+            return sp.getString("token", "");
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     public static void ensure(Context ctx) {
@@ -121,6 +253,11 @@ public class DeviceLinkService extends Service {
             o.put("mirrorActive", MirrorService.isActive());
             o.put("controlEnabled", RemoteControlService.isEnabled(ctx));
             o.put("controlConnected", RemoteControlService.isConnected());
+            // 免码连接相关状态
+            o.put("trusted", isTrustedReady(ctx));
+            o.put("sessionValid", sessionValid(ctx));
+            o.put("sessionExpiresAt", sp.getLong("session_expires_at", 0L));
+            o.put("lastPeerIp", sp.getString("last_peer_ip", ""));
             return o;
         } catch (Exception e) {
             return new JSONObject();
@@ -237,7 +374,7 @@ public class DeviceLinkService extends Service {
                     try {
                         auth.put("type", "auth");
                         auth.put("deviceId", prefs(DeviceLinkService.this).getString("device_id", ""));
-                        auth.put("token", prefs(DeviceLinkService.this).getString("token", ""));
+                        auth.put("token", activeToken(DeviceLinkService.this));
                         webSocket.send(auth.toString());
                     } catch (Exception ignored) {}
                     emitState();
@@ -262,9 +399,30 @@ public class DeviceLinkService extends Service {
                     connected = false;
                     authenticating = false;
                     if (code == 4003 || code == 4004) {
-                        lastError = code == 4004 ? "配对已被电脑移除" : "配对令牌无效";
+                        if (code == 4004) {
+                            lastError = "配对已被电脑移除";
+                            statusText = "需要重新配对";
+                            unpair(DeviceLinkService.this, false);
+                            prefs(DeviceLinkService.this).edit().putBoolean("enabled", false).apply();
+                            stopped = true;
+                            emitState();
+                            stopSelf();
+                            return;
+                        }
+                        // 4003 有两种可能：电脑重启后短时 token 失效，或长期 token 真被撤销。
+                        // 先丢掉短时 token，用配对时的长期 token 重试一次，再判断要不要重新配对。
+                        SharedPreferences sp = prefs(DeviceLinkService.this);
+                        String session = sp.getString("session_token", "");
+                        if (session != null && !session.isEmpty()) {
+                            sp.edit().remove("session_token").remove("session_expires_at").apply();
+                            lastError = "免码凭证已过期，正在用配对凭证重连";
+                            statusText = "正在重新连接电脑";
+                            emitState();
+                            scheduleRetry(gen);
+                            return;
+                        }
+                        lastError = "配对令牌无效";
                         statusText = "需要重新配对";
-                        if (code == 4004) unpair(DeviceLinkService.this, false);
                         prefs(DeviceLinkService.this).edit().putBoolean("enabled", false).apply();
                         stopped = true;
                         emitState();
@@ -412,6 +570,43 @@ public class DeviceLinkService extends Service {
                     String name = file != null ? file.optString("name", "文件") : "文件";
                     Notifier.show(this, "电脑发来文件", name + " · 打开晚晚的设备互联页确认接收");
                 }
+            }
+            // 电脑端发来的媒体控制命令（手机端执行 MediaWatchService.control 并回结果）
+            else if ("media-command".equals(type)) {
+                String requestId = msg.optString("requestId", "");
+                String action = msg.optString("action", "status");
+                long position = 0;
+                try {
+                    JSONObject args = msg.optJSONObject("args");
+                    if (args != null) position = args.optLong("position", 0);
+                } catch (Exception ignored) {}
+                JSONObject r = DeviceLinkService.mediaControl(this, action, position);
+                JSONObject result = new JSONObject();
+                try {
+                    result.put("type", "media-result");
+                    if (!requestId.isEmpty()) result.put("requestId", requestId);
+                    if (r != null) {
+                        result.put("ok", r.optBoolean("ok", false));
+                        if (r.has("state")) result.put("state", r.get("state"));
+                        if (r.has("error")) result.put("error", r.get("error"));
+                    } else {
+                        result.put("ok", false); result.put("error", "media-control-failed");
+                    }
+                    ws.send(result.toString());
+                } catch (Exception ignored) {}
+                // 控制动作会触发 MediaSession 变化，evaluate() 会自动 relay 更新给电脑；
+                // 这里额外推一次 media-state 让电脑端立刻拿到最新快照，不必等下一个 evaluate 周期。
+                try {
+                    JSONObject snap = MediaWatchService.snapshot(this);
+                    if (snap != null) {
+                        JSONObject wrap = new JSONObject();
+                        wrap.put("type", "media-state");
+                        if (snap.optBoolean("active", false) && snap.has("media")) {
+                            wrap.put("state", snap.get("media"));
+                        }
+                        ws.send(wrap.toString());
+                    }
+                } catch (Exception ignored) {}
             }
         } catch (Exception e) {
             Log.w(TAG, "bad message: " + e.getClass().getSimpleName());
@@ -691,6 +886,18 @@ public class DeviceLinkService extends Service {
         return MediaWatchService.control(ctx, action, position);
     }
 
+    /** 通用 relay 发送：MediaWatchService / 其他 Service 往电脑端广播状态变化。 */
+    public static void sendRelay(String kind, Object payload) {
+        if (kind == null || kind.isEmpty()) return;
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "relay");
+            msg.put("kind", kind);
+            msg.put("payload", payload == null ? JSONObject.NULL : payload);
+            sendRawFromContext(instance, msg.toString());
+        } catch (Exception ignored) {}
+    }
+
     public static void downloadFile(Context ctx, String requestId, String url, String name, long size) {
         Context app = ctx.getApplicationContext();
         DeviceLinkService service = instance;
@@ -739,6 +946,10 @@ public class DeviceLinkService extends Service {
             body.put("code", code);
             body.put("name", name);
             body.put("model", Build.BRAND + " " + Build.MODEL);
+            body.put("platform", "phone");
+            // 交换设备公钥，建立长期信任：之后同网段可以免 6 位码连接。
+            String publicKey = TrustKeys.publicKeyBase64();
+            if (!publicKey.isEmpty()) body.put("publicKey", publicKey);
             Request request = new Request.Builder()
                     .url("http://" + host + ":" + port + "/v1/pair")
                     .post(RequestBody.create(body.toString(), JSON))
@@ -747,17 +958,24 @@ public class DeviceLinkService extends Service {
                 String raw = response.body() != null ? response.body().string() : "{}";
                 JSONObject data = new JSONObject(raw);
                 if (response.isSuccessful() && data.optBoolean("ok")) {
+                    boolean trusted = data.optBoolean("trusted", false);
                     SharedPreferences.Editor e = prefs(ctx).edit()
                             .putString("host", host)
                             .putInt("port", port)
                             .putString("device_id", data.getString("deviceId"))
                             .putString("token", data.getString("token"))
                             .putString("desktop_name", data.optString("desktopName", ""))
+                            .putString("last_peer_ip", host)
+                            .remove("session_token")
+                            .remove("session_expires_at")
                             .putBoolean("enabled", true);
+                    // 只有电脑端确认登记了公钥，才把本机标记为可信设备。
+                    if (trusted && !publicKey.isEmpty()) e.putString("public_key", publicKey);
                     e.commit();
                     ensure(ctx, true);
                     out.put("ok", true);
                     out.put("desktopName", data.optString("desktopName", "我的电脑"));
+                    out.put("trusted", trusted);
                 } else {
                     out.put("ok", false);
                     out.put("error", data.optString("error", "pair-failed"));
@@ -772,6 +990,184 @@ public class DeviceLinkService extends Service {
         return out;
     }
 
+    /** 免码连接第一步：向电脑取一次性挑战值。 */
+    public static JSONObject trustedChallenge(Context ctx, String host, int port, String deviceId) {
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .build();
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject body = new JSONObject();
+            body.put("deviceId", deviceId);
+            Request request = new Request.Builder()
+                    .url("http://" + host + ":" + port + "/v1/trusted-challenge")
+                    .post(RequestBody.create(body.toString(), JSON))
+                    .build();
+            try (Response response = client.newCall(request).execute()) {
+                String raw = response.body() != null ? response.body().string() : "{}";
+                JSONObject data = new JSONObject(raw);
+                if (response.isSuccessful() && data.optBoolean("ok")) {
+                    out.put("ok", true);
+                    out.put("nonce", data.optString("nonce", ""));
+                    out.put("expiresAt", data.optLong("expiresAt", 0L));
+                } else {
+                    out.put("ok", false);
+                    out.put("error", data.optString("error", "challenge-failed"));
+                }
+            }
+        } catch (Exception e) {
+            try {
+                out.put("ok", false);
+                out.put("error", "cannot-connect");
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    /**
+     * 免码连接第二步：用设备私钥对挑战值签名，换 24 小时短时 token。
+     * 私钥不出原生层，签名在本地完成。
+     */
+    public static JSONObject trustedConnect(Context ctx, String host, int port, String deviceId, String nonce) {
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build();
+        JSONObject out = new JSONObject();
+        try {
+            String signature = TrustKeys.sign(nonce == null ? "" : nonce);
+            if (signature.isEmpty()) {
+                out.put("ok", false);
+                out.put("error", "no-trust-key");
+                return out;
+            }
+            JSONObject body = new JSONObject();
+            body.put("deviceId", deviceId);
+            body.put("nonce", nonce);
+            body.put("signature", signature);
+            body.put("name", Build.BRAND + " " + Build.MODEL);
+            body.put("model", Build.BRAND + " " + Build.MODEL);
+            body.put("platform", "phone");
+            Request request = new Request.Builder()
+                    .url("http://" + host + ":" + port + "/v1/trusted-connect")
+                    .post(RequestBody.create(body.toString(), JSON))
+                    .build();
+            try (Response response = client.newCall(request).execute()) {
+                String raw = response.body() != null ? response.body().string() : "{}";
+                JSONObject data = new JSONObject(raw);
+                if (response.isSuccessful() && data.optBoolean("ok")) {
+                    SharedPreferences.Editor e = prefs(ctx).edit()
+                            .putString("host", host)
+                            .putInt("port", data.optInt("port", port))
+                            .putString("device_id", data.optString("deviceId", deviceId))
+                            .putString("session_token", data.optString("token", ""))
+                            .putLong("session_expires_at", data.optLong("expiresAt", System.currentTimeMillis() + SESSION_TTL_MS))
+                            .putString("desktop_name", data.optString("desktopName", ""))
+                            .putString("last_peer_ip", host)
+                            .putBoolean("enabled", true);
+                    e.commit();
+                    ensure(ctx, true);
+                    out.put("ok", true);
+                    out.put("desktopName", data.optString("desktopName", "我的电脑"));
+                    out.put("expiresAt", data.optLong("expiresAt", 0L));
+                } else {
+                    out.put("ok", false);
+                    out.put("error", data.optString("error", "connect-failed"));
+                }
+            }
+        } catch (Exception e) {
+            try {
+                out.put("ok", false);
+                out.put("error", "cannot-connect");
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    /**
+     * 局域网发现：UDP 广播探测同网段的电脑。
+     * 只拿到电脑地址与已配对设备名，不含 token；找到后仍要签名换 token。
+     */
+    public static JSONObject discover(Context ctx, int timeoutMs) {
+        JSONObject out = new JSONObject();
+        JSONArray found = new JSONArray();
+        WifiManager.MulticastLock lock = null;
+        DatagramSocket socket = null;
+        try {
+            out.put("ok", true);
+            WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                try {
+                    lock = wm.createMulticastLock("wanwan-link-discovery");
+                    lock.setReferenceCounted(false);
+                    lock.acquire();
+                } catch (Throwable ignored) {}
+            }
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            socket.setSoTimeout(900);
+            byte[] payload = DISCOVERY_PROTOCOL.getBytes("UTF-8");
+            for (InetAddress target : broadcastTargets(wm, socket)) {
+                try {
+                    socket.send(new DatagramPacket(payload, payload.length, target, DISCOVERY_PORT));
+                } catch (Throwable ignored) {}
+            }
+            long deadline = System.currentTimeMillis() + Math.max(600, timeoutMs);
+            byte[] buf = new byte[4096];
+            while (System.currentTimeMillis() < deadline) {
+                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                try {
+                    socket.receive(pkt);
+                } catch (Throwable t) {
+                    continue;
+                }
+                try {
+                    JSONObject data = new JSONObject(new String(pkt.getData(), 0, pkt.getLength(), "UTF-8"));
+                    if (!data.optBoolean("ok")) continue;
+                    JSONObject row = new JSONObject();
+                    row.put("host", pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "");
+                    row.put("port", data.optInt("tcpPort", DISCOVERY_PORT));
+                    row.put("desktopName", data.optString("desktopName", ""));
+                    JSONArray devices = data.optJSONArray("devices");
+                    row.put("devices", devices == null ? new JSONArray() : devices);
+                    found.put(row);
+                } catch (Throwable ignored) {}
+            }
+            out.put("devices", found);
+            out.put("count", found.length());
+        } catch (Throwable e) {
+            try {
+                out.put("ok", false);
+                out.put("error", "discover-failed");
+                out.put("devices", new JSONArray());
+                out.put("count", 0);
+            } catch (Throwable ignored) {}
+        } finally {
+            try { if (socket != null) socket.close(); } catch (Throwable ignored) {}
+            try { if (lock != null && lock.isHeld()) lock.release(); } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    /** 广播目标：255.255.255.255 + 当前 Wi-Fi 网段的广播地址。 */
+    private static InetAddress[] broadcastTargets(WifiManager wm, DatagramSocket socket) {
+        java.util.List<InetAddress> list = new java.util.ArrayList<>();
+        try {
+            list.add(InetAddress.getByName("255.255.255.255"));
+        } catch (Throwable ignored) {}
+        try {
+            if (wm != null) {
+                DhcpInfo dhcp = wm.getDhcpInfo();
+                if (dhcp != null && dhcp.ipAddress > 0 && dhcp.netmask > 0) {
+                    int broadcast = (dhcp.ipAddress & dhcp.netmask) | (~dhcp.netmask);
+                    list.add(InetAddress.getByName(Integer.toString(broadcast)));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return list.toArray(new InetAddress[0]);
+    }
+
     public static void unpair(Context ctx, boolean clearHost) {
         MirrorService.stopOnDisconnect();
         synchronized (pendingOffers) {
@@ -780,9 +1176,15 @@ public class DeviceLinkService extends Service {
         SharedPreferences.Editor e = prefs(ctx).edit()
                 .remove("device_id")
                 .remove("token")
+                .remove("session_token")
+                .remove("session_expires_at")
+                .remove("public_key")
+                .remove("last_peer_ip")
                 .putBoolean("enabled", false);
         if (clearHost) e.remove("host").remove("desktop_name");
         e.apply();
+        // 信任密钥一起删除：解除配对后设备不再享受免码连接，需重新配对一次。
+        TrustKeys.delete();
         desktopName = "";
         connected = false;
         statusText = "未配对";

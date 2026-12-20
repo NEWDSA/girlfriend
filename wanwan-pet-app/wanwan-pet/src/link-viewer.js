@@ -1,5 +1,4 @@
-import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
+import { loadDocReaders } from './attach.js';
 import { kindOf } from './link-media.js';
 import { RemoteViewport, RemoteFullscreen } from './remote-viewport.js';
 import { androidWheelToSwipe, androidKeyEvent } from './phone-control-panel.js';
@@ -8,8 +7,6 @@ import { RtcVideoViewer } from './link-rtc.js';
 import { sendDesktopRtcSignal, sendPhoneRtcSignal } from './link.js';
 import { onLinkMedia } from './link-media.js';
 import { isElectron } from './platform.js';
-
-globalThis.pdfjsWorker = pdfjsWorker;
 
 let root = null;
 let cleanup = null;
@@ -20,6 +17,7 @@ let isLeader = false;
 let onPageChange = null;
 let onCloseHook = null;
 let remoteBackHandler = null;
+let rootKeyHandler = null;
 
 function ensureRoot() {
   if (root) return root;
@@ -47,11 +45,24 @@ function ensureRoot() {
     </div>`;
   document.body.appendChild(root);
   root.querySelector('.link-viewer-close').onclick = closeLinkViewer;
+  // 兜底：任何查看器（媒体/PDF/远控）在没有单独绑定 Esc 或仍在加载时都能用 Esc 关闭。
+  // 远控全屏的 Esc 由 capture 阶段的处理器先截获并退出全屏，不会走到这里。
+  rootKeyHandler = e => {
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    // 镜像 / 远控查看器自带 Esc 状态机（退出全屏、转发按键、物理键按住保护），不抢它们的处理
+    if (root && (root.classList.contains('link-mirror-viewer') || root.classList.contains('link-pc-viewer'))) return;
+    closeLinkViewer();
+  };
+  document.addEventListener('keydown', rootKeyHandler);
   return root;
 }
 
 export function closeLinkViewer() {
   remoteBackHandler = null;
+  if (rootKeyHandler) {
+    document.removeEventListener('keydown', rootKeyHandler);
+    rootKeyHandler = null;
+  }
   if (cleanup) { try { cleanup(); } catch {} }
   cleanup = null;
   if (pdfDoc) { try { pdfDoc.destroy(); } catch {} pdfDoc = null; }
@@ -120,6 +131,8 @@ function base(title, subtitle) {
   el.querySelector('.link-viewer-title b').textContent = title || '跨设备内容';
   el.querySelector('.link-viewer-title span').textContent = subtitle || '';
   const stage = el.querySelector('.link-viewer-stage');
+  // 重置上一轮查看器留在 stage 上的状态类（audio-mode / 远控视口几何类）
+  stage.className = 'link-viewer-stage';
   stage.innerHTML = '';
   el.querySelector('.link-viewer-pager').hidden = true;
   el.querySelector('.link-viewer-follow').hidden = true;
@@ -135,15 +148,17 @@ export function openMediaViewer(file, options = {}) {
   const kind = options.kind || kindOf(file.name, file.mime);
   const { el, stage } = base(file.name, options.subtitle || '来自已配对设备');
   const url = file.url || options.url;
-  if (!url) return;
+  if (!url) return el;
+  let media = null;
   if (kind === 'image') {
     const img = document.createElement('img');
     img.className = 'link-viewer-image';
     img.src = url;
     img.alt = file.name || '图片';
+    img.draggable = false;
     stage.appendChild(img);
   } else if (kind === 'video' || kind === 'audio') {
-    const media = document.createElement(kind);
+    media = document.createElement(kind);
     media.className = kind === 'video' ? 'link-viewer-video' : 'link-viewer-audio';
     media.src = url;
     media.controls = true;
@@ -177,9 +192,17 @@ export function openMediaViewer(file, options = {}) {
       media.addEventListener('pause', () => push(true));
       media.addEventListener('seeked', () => push(true));
       media.addEventListener('play', () => push(true));
-      cleanup = () => { try { media.pause(); } catch {} };
     }
   }
+  // 桌面端拖拽区/手机状态栏之外再留两条关闭路径：点舞台空白处、按 Esc。
+  const onStageClick = e => {
+    if (e.target === stage) closeLinkViewer();
+  };
+  stage.addEventListener('click', onStageClick);
+  cleanup = () => {
+    stage.removeEventListener('click', onStageClick);
+    if (media) { try { media.pause(); } catch {} }
+  };
   return el;
 }
 
@@ -1634,13 +1657,18 @@ export async function openPdfPresentation(file, options = {}) {
   isLeader = !!options.leader;
   onPageChange = options.onPageChange || null;
   follow = options.follow !== false;
+  const { pdfjs } = await loadDocReaders();
+  // 加载模块/文档期间用户可能已关闭查看器或打开了别的内容，不能继续写全局状态
+  if (!root || root !== el) return;
   const loading = pdfjs.getDocument({
     url: file.url,
     isEvalSupported: false,
     disableFontFace: false,
   });
   try {
-    pdfDoc = await loading.promise;
+    const doc = await loading.promise;
+    if (!root || root !== el) { try { doc.destroy(); } catch {} return; }
+    pdfDoc = doc;
     pageNum = Math.max(1, Math.min(pdfDoc.numPages, Number(options.page) || 1));
     const pager = el.querySelector('.link-viewer-pager');
     pager.hidden = false;
@@ -1669,6 +1697,8 @@ export async function openPdfPresentation(file, options = {}) {
     const onRemotePage = e => {
       if (follow && !isLeader) go(Number(e.detail) || 1, false);
     };
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('ww-link-page', onRemotePage);
     const onRemoteSeek = e => {
       const p = Number(e.detail?.position);
       if (Number.isFinite(p)) {
@@ -1706,8 +1736,11 @@ export async function openPdfPresentation(file, options = {}) {
       setFollow(on) { follow = !!on; updateFollow(); },
     };
   } catch (err) {
-    stage.innerHTML = `<p class="link-viewer-loading">PDF 加载失败：${String(err && err.message || err)}</p>`;
+    if (root && root === el) {
+      stage.innerHTML = `<p class="link-viewer-loading">PDF 加载失败：${String(err && err.message || err)}</p>`;
+    }
     try { await loading.destroy(); } catch {}
+    if (!root || root !== el) return;
     throw err;
   }
 }

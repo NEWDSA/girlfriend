@@ -1,10 +1,19 @@
 // 附件处理：图片压缩、视频抽帧、文件文字提取（txt/md/代码直读，PDF 用 pdf.js，docx 用 mammoth）。
-import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
-import mammoth from 'mammoth/mammoth.browser.min.js';
-
-// 让 pdf.js 在主线程内联跑 worker，避免额外加载 worker 文件
-globalThis.pdfjsWorker = pdfjsWorker;
+// PDF.js 与 mammoth 体积较大，改成按需注入 assets3d/doc-readers.js，不进首屏 bundle。
+let docReadersPromise = null;
+export function loadDocReaders() {
+  if (globalThis.WanwanDocReaders) return Promise.resolve(globalThis.WanwanDocReaders);
+  if (!docReadersPromise) {
+    docReadersPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'assets3d/doc-readers.js?v=1';
+      s.onload = () => resolve(globalThis.WanwanDocReaders);
+      s.onerror = () => reject(new Error('文档解析模块加载失败'));
+      document.head.appendChild(s);
+    }).catch(e => { docReadersPromise = null; throw e; });
+  }
+  return docReadersPromise;
+}
 
 export function pickFiles(accept, multiple = true, capture = '') {
   return new Promise(resolve => {
@@ -111,6 +120,7 @@ const TEXT_EXT = /\.(txt|md|markdown|csv|json|log|js|mjs|ts|jsx|tsx|py|java|c|cp
 export const FILE_ACCEPT = '.txt,.md,.markdown,.csv,.json,.log,.js,.mjs,.ts,.jsx,.tsx,.py,.java,.c,.cpp,.h,.css,.html,.xml,.yml,.yaml,.ini,.conf,.sh,.bat,.sql,.go,.rs,.rb,.php,.vue,.svelte,.pdf,.docx,text/*,application/pdf';
 
 async function pdfText(file) {
+  const { pdfjs } = await loadDocReaders();
   const data = new Uint8Array(await file.arrayBuffer());
   const task = pdfjs.getDocument({ data, isEvalSupported: false, disableFontFace: true });
   const doc = await task.promise;
@@ -129,6 +139,7 @@ async function pdfText(file) {
 }
 
 async function docxText(file) {
+  const { mammoth } = await loadDocReaders();
   const r = await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() });
   return r.value || '';
 }

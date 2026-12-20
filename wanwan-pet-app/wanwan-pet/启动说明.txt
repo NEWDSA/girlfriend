@@ -1,44 +1,50 @@
 晚晚 · 陪伴型电子女友（网页 / Windows 桌面 / Android APK）
+当前版本：1.2.2（Android versionCode 4）
 
 ==================================================
 一、三个版本怎么用
 ==================================================
 【网页版（手机浏览器）】
 1. 电脑和手机连同一个 Wi-Fi。
-2. 在 wanwan-pet 文件夹里执行：  python -m http.server 8080
+2. 在 wanwan-pet-app 目录执行： python -m http.server 8080 --directory wanwan-pet
 3. 查电脑局域网 IP（Windows: ipconfig）。
 4. 手机浏览器访问  http://电脑IP:8080/
 5. 浏览器菜单「添加到主屏幕」，之后像一个小 App。
    网页版没有悬浮能力：提醒只在页面打开时生效。
 
 【Windows 桌面版】
-· 直接双击 release-new/wanwan-desktop-1.1.0.exe（免安装单文件，含圆点菜单新版）。
-  旧包 release/wanwan-desktop-1.1.0.exe 仍是旧界面；退出正在运行的晚晚后
-  可把新包覆盖过去，或直接用 release-new 里的。
+· 安装包：工作区根目录「晚晚-Setup-1.2.2.exe」（构建后自动复制）。
 · 或开发运行：在 wanwan-pet-app 目录执行  npm run desktop
-· 托盘图标右键：打开晚晚 / 桌面桌宠模式 / 试一条提醒 / 退出。
+· 托盘图标右键：打开晚晚 / 桌面桌宠模式 / 后台运行模式 / 试一条提醒 / 退出。
+· 后台运行模式（设置 → 互动与主动 或托盘菜单）：开启后即使关闭所有窗口，
+  也会保留隐藏渲染层继续跑主动消息、提醒和后台语音；提醒只弹系统通知，
+  不再弹出窗口抢焦点。登录 Windows 后自启动时也会按后台模式静默恢复。
 · 桌面桌宠模式：只留下 3D 的她，透明无边框、置顶在所有窗口之上；
   拖空白处移动窗口，拖她本人在窗口内挪位置；右下角有一个小圆点，
   点开会弹出「聊天 / 大窗」。直接点她本人就是摸摸（爱心），
-  鼠标悬停她会看向你，手机上用手指点她即可。
+  鼠标悬停她会看向你。
 · 提醒穿透：到点时即使你在用别的软件，她也会探出头说话 + Windows 通知 + 女声朗读。
   关掉主窗口她仍住在托盘里，不会退出。
-· 重新打包 exe：npm run dist:win
-  若报 app.asar 被占用：先退出正在运行的晚晚再打包；
-  或打包到新目录避开占用：npx electron-builder --win portable -c.directories.output=release-new
+· 重新打包：npm run dist:win-installer（完成后自动复制安装包到工作区根目录）。
+  若报 app.asar 被占用：先退出正在运行的晚晚再打包。
 
 【Android APK】
-· 安装包：android/app/build/outputs/apk/debug/app-debug.apk
-  （debug 签名，可直接安装；手机需允许"安装未知来源应用"）
+· 安装包：工作区根目录「晚晚-Android-1.2.2.apk」（debug 签名，可直接安装）。
 · 首次启动会申请通知权限；悬浮桌宠在「更多 → 设置 → 桌面模式」里开启，
   需要授予"显示在其它应用上层"权限。
 · 开启后她在其它应用之上陪你；到点弹 heads-up 通知 + 悬浮窗里说话 + 系统女声 TTS。
   应用退到后台甚至划掉，前台服务仍在调度提醒。
-· 重新打包：在 wanwan-pet-app 目录  npx cap sync android
-  然后 android 目录  gradlew.bat assembleDebug
-  （本机工具链在 E:/girlfriend/toolchain：jdk17 + Android SDK；
-   android/local.properties 已指向它。若报 JAVA_HOME 未设置，先执行：
-   set JAVA_HOME=E:\girlfriend\toolchain\jdk\jdk-17.0.21.1+2）
+· 后台运行模式（设置 → 互动与主动）：显式开启后会常驻前台服务并创建隐藏 WebView，
+  即使没开悬浮桌宠、划掉最近任务或重启手机也会恢复；主动心跳、提醒、后台语音和
+  互联/Telegram 等按各自开关继续工作。常驻通知会显示“晚晚在后台运行”。
+  建议配合“开机自动运行 → 允许自启动 / 后台运行”和“电池优化设置 → 不限制”。
+· 重新打包：在 wanwan-pet-app 目录执行  npm run android:apk
+  构建后自动复制 APK 到工作区根目录。
+  （工具链在 E:/girlfriend/toolchain：jdk17 + Android SDK；android/local.properties 已指向它。）
+
+【打包前的质量检查】
+· npm run test:ci —— 跑完整测试并在出现 fail / cancelled 时以非 0 退出。
+· npm run release:manifest —— 生成包含 SHA256 的发布清单（release/manifest-1.2.2.json）。
 
 ==================================================
 二、能做什么
@@ -63,6 +69,19 @@
 · 提醒：08:30 早安、12:20 午饭、18:35 下班、22:40 洗漱、23:30 睡觉、00:40 夜深；
   节日当天主动道贺。桌面版/安卓由原生调度，应用不在前台也提醒。
 · 小窗模式：她缩到角落，中间显示今天日程。
+· 数据备份：更多 → 数据备份，可导出 / 恢复聊天、记忆、知识库、创作柜、设置与提醒。
+  API Key 和配对 Token 不会写进备份文件。
+· 看片：发现页可添加自己的片源（苹果CMS / XML / 聚合 JSON / M3U / 外部解析桥），
+  支持搜索、全屏、陪看模式。片源需自行配置，项目不内置站点地址。
+· 解析桥（电脑端自建服务，手机连电脑取源）：
+  桌面版托盘菜单 →「片源解析桥」一键开关；也可在「片源管理 → 解析桥」里点
+  「启动桥服务 / 停止桥服务」。开启后通知和面板都会给出手机端要填的地址，
+  形如 http://<电脑IP>:8899/site/<站点key>/。手机端在「＋片源」里选格式「外部解析桥」，
+  填这个地址即可。桥启动后在「片源管理 → 解析桥」点「测试」会列出桥上的站点，
+  每个站点旁有「添加为片源」可一键加入；手机端连不上时请确认手机和电脑在同一 Wi-Fi、
+  电脑防火墙放行 8899 端口。
+  桥服务只做通用协议转发，不执行任何插件；站点地址表在 desktop/cms-bridge-sites.json，
+  可自行增删。
 
 ==================================================
 三、关于模型与素材
@@ -70,15 +89,15 @@
 · 3D 形象："Alina Ip, realistic Asian woman (Animated)" by Jungle Jim，Sketchfab，
   授权 CC BY 4.0（署名也写在 App「更多 → 关于晚晚」）。
   CC4 骨架 + 待机动画 + 44 个表情 morph，贴图 WebP、几何 meshopt，约 5.3MB。
-  动画根位移已锚定，她只原地轻摆，不会走出画面。
 · 2D 插画：AI 生成的晚晚表情套图（assets2d/），与 3D 是同一人设。
-· 旧版卡通素材已移到 wanwan-pet-app/legacy-assets/，不再加载。
 · 改 src/ 后重新打包 bundle（在 wanwan-pet-app 目录）：
-  npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/pet.js
+  npm run bundle
 
 ==================================================
-四、隐私
+四、隐私与安全
 ==================================================
-对话、记忆、提醒状态、位置只存在本机 localStorage / 应用私有目录。
+对话、记忆、提醒状态、位置只存在本机 localStorage / IndexedDB / 应用私有目录。
 不填 AI 接口就完全不联网；填了之后对话只发往你自己填的接口地址。
 语音选 Edge/Azure/火山时，文本会发往对应语音服务；选系统/安卓原生则不出设备。
+设备互联的 MCP 接口必须携带配对 token；手机端由原生桥提供鉴权头，token 不落前端存储。
+备份文件会脱敏 API Key / Token，但仍请妥善保管。

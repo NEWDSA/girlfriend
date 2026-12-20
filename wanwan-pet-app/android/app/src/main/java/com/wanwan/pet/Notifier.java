@@ -205,10 +205,11 @@ public final class Notifier {
         channels(ctx);
         Intent open = new Intent(ctx, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(ctx, 1, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        boolean bg = FloatingPetService.backgroundModeEnabled(ctx);
         return new NotificationCompat.Builder(ctx, CHANNEL_SILENT)
                 .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle("晚晚陪着你")
-                .setContentText("到点她会叫你 · 点按回到应用")
+                .setContentTitle(bg ? "晚晚在后台运行" : "晚晚陪着你")
+                .setContentText(bg ? "后台运行模式已开启 · 提醒和主动消息照常工作" : "到点她会叫你 · 点按回到应用")
                 .setOngoing(true)
                 .setShowWhen(false)
                 .setContentIntent(pi)

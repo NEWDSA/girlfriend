@@ -1,11 +1,11 @@
-﻿import { createPet, saveCustomModel, deleteCustomModel, listModels, setModelDefault, getModelDefault } from './scene.js';
+﻿// 3D 场景（three.js / three-vrm）改为按需注入 assets3d/scene3d.js，默认 2D 不加载。
 import { createWeather } from './weather.js';
 import { createAvatar2D, OUTFITS2D, CUSTOM2D, registerCustom2D } from './avatar2d.js';
 import * as brain from './brain.js';
 import * as life from './life.js';
 import { getTtsConfig, setTtsConfig, testTts, speakText, initTts, neuralAvailable, neuralVoices, nativeEngineReady, speakNative } from './tts.js';
 import * as nvoice from './native-voice.js';
-import { notify, wakePet, openWebPage, isElectron, isCapApp, isPhoneApp, isOverlayWeb, nativeBridge, enterDesktopPet, setDesktopMode, showMainWindow, getDesktopMode, onPetState, desktopLoginItem, androidOverlay, androidOverlayState, migrateAndroidOverlayState, androidServiceStart, setOverlayFocus } from './platform.js';
+import { notify, wakePet, openWebPage, isElectron, isCapApp, isPhoneApp, isOverlayWeb, nativeBridge, enterDesktopPet, setDesktopMode, showMainWindow, closePetWindow, getDesktopMode, onPetState, desktopLoginItem, androidOverlay, androidOverlayState, migrateAndroidOverlayState, androidServiceStart, setOverlayFocus, backgroundModeSupported, getBackgroundMode, setBackgroundMode, backgroundModeStatus, openBatteryOptimizationSettings } from './platform.js';
 import { sysOpsEnabled, setSysOpsEnabled, setSystemUi, deviceLabel, setUiToolHandler, setPcAlarmCb, kbAutoLearnEnabled, gameWriteEnabled } from './system.js';
 import { pickFiles, imageAttachment, videoAttachment, fileAttachment, readFileText, FILE_ACCEPT } from './attach.js';
 import * as kb from './kb.js';
@@ -24,6 +24,10 @@ import { openCallRecordsPage } from './call-records.js';
 import * as phoneSystem from './phone-system.js';
 import * as videoPlayer from './video-player.js';
 import * as net from './net.js';
+import * as cmsSource from './cms-source.js';
+import * as cmsBridgeUi from './cms-bridge-ui.js';
+import * as desktopVoice from './desktop-voice.js';
+import * as backupRestore from './backup-restore.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -31,6 +35,21 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('wwp-' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('wwp-' + k, JSON.stringify(v)); } catch {} },
 };
+
+let scene3dPromise = null;
+function loadScene3d() {
+  if (globalThis.WanwanScene3D) return Promise.resolve(globalThis.WanwanScene3D);
+  if (!scene3dPromise) {
+    scene3dPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'assets3d/scene3d.js?v=1';
+      s.onload = () => resolve(globalThis.WanwanScene3D);
+      s.onerror = () => reject(new Error('3D 场景模块加载失败'));
+      document.head.appendChild(s);
+    }).catch(e => { scene3dPromise = null; throw e; });
+  }
+  return scene3dPromise;
+}
 
 /** 把聊天同款人设、当天状态和记忆同步给原生后台 Service（后台无法执行 WebView JS） */
 function syncNativePersona() {
@@ -58,6 +77,8 @@ function syncNativePersona() {
 }
 
 const PET_ONLY = new URLSearchParams(location.search).get('mode') === 'pet';
+// 安卓后台运行模式的隐藏 WebView：同样是 pet 页面，但允许执行主动引擎心跳且不抢 UI 行为
+const BG_WEBVIEW_HOST = PET_ONLY && new URLSearchParams(location.search).get('bg') === '1';
 // Windows 主窗口：沉浸舞台 + 底部悬浮条 + 右侧抽屉，和手机端彻底两种样子
 const DESKTOP_APP = isElectron && !PET_ONLY;
 // 覆盖安装时，旧版本已经把 '3d' 写进 localStorage，新默认值根本不生效。
@@ -525,7 +546,7 @@ function applyOvZoom() {
   const mvp = document.querySelector('meta[name=viewport]');
   if (mvp) mvp.setAttribute('content', `width=320, initial-scale=${s}, minimum-scale=${s}, maximum-scale=${s}, user-scalable=no`);
 }
-if (PET_ONLY && (isCapApp || isOverlayWeb)) {
+if (PET_ONLY && (isCapApp || isOverlayWeb) && !BG_WEBVIEW_HOST) {
   applyOvZoom();
   setInterval(() => { applyOvZoom(); syncOverlayClip(); }, 600);
 }
@@ -752,7 +773,8 @@ async function ensurePet3D() {
   if (pet3d) return pet3d;
   if (loading3d) return loading3d;
   loading3d = (async () => {
-    const p = await createPet($('#c'), {
+    const scene3d = await loadScene3d();
+    const p = await scene3d.createPet($('#c'), {
       onHeadAnchor: a => {
         homeHead = { ...a, valid: !!a.visible };
         if (a.visible && bubble.classList.contains('on')) scheduleHomeBubble();
@@ -1310,7 +1332,7 @@ function fireOneShot(o) {
 
 function checkOneShots() {
   // 安卓交给原生调度；桌面交给主进程调度，页面只负责被动接收回推
-  if (isCapApp || isElectron) return;
+  if (isCapApp || isElectron || isOverlayWeb) return;
   const now = Date.now();
   ONE_SHOTS.filter(o => o.at <= now).forEach(fireOneShot);
 }
@@ -1328,6 +1350,7 @@ function scheduleLocalReminder({ hour, minute, minutes, msg }) {
 
 let sheetOpenedAt = 0;
 let sheetHistoryPushed = false;
+let _sheetCloseTimer = null;
 let kbSession = null;
 // 换装 / 聊天页关闭时的清理钩子。closeSheet 里会读取，必须先声明，否则抛 ReferenceError 导致弹层关不掉
 let _owCleanup = null;
@@ -1335,6 +1358,8 @@ let _chatCleanup = null;
 let _callRecordsCtl = null;
 // 全屏页内部的多级返回（如知识库：详情 → 列表 → 设置）。返回 true 表示已在页内消化。
 let _sheetBackHandler = null;
+// 看片应用内全屏的清理钩子（移除 Esc 监听、恢复 body/sheet 类）
+let _wwVideoFsCleanup = null;
 function onSheetPop() {
   // 远程画面全屏时，系统返回/手势先退出沉浸模式，不关闭正在传输的会话。
   if (linkViewer.handleLinkViewerBack()) {
@@ -1356,12 +1381,21 @@ function onSheetPop() {
   closeSheet();
 }
 function openSheet(title, html, cls = '') {
+  // 取消上次关闭时排队的收尾清理，避免刚重新打开的 sheet 被 280ms 后的旧定时器清空。
+  if (_sheetCloseTimer) { clearTimeout(_sheetCloseTimer); _sheetCloseTimer = null; }
+  // 打开任意新 sheet 前先退出「看片侧边 panel 全屏」：openSheet 会重置 s.className，
+  // 若不同步移除 body 上的 ww-video-fs-open，pet/dock 会一直被隐藏、Esc 监听也会残留
+  // （典型场景：全屏状态下点「＋片源」进入片源管理，或片源管理内部 render() 重开 sheet）。
+  if (_wwVideoFsCleanup) { try { _wwVideoFsCleanup(); } catch {} _wwVideoFsCleanup = null; }
+  document.body.classList.remove('ww-video-fs-open');
   _sheetBackHandler = null;
   kbSession = null;
   if (_callRecordsCtl) { try { _callRecordsCtl.destroy(); } catch {} _callRecordsCtl = null; }
   $('#kbBackSettings')?.remove();
   $('#crBack')?.remove();
-  $('#sheet .sheet-head').classList.remove('kbm-head', 'cr-head');
+  const s = $('#sheet');
+  const wasOpen = !s.hidden;
+  s.classList.remove('kbm-head', 'cr-head');
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
   $('#sheetBody').scrollTop = 0;
@@ -1410,6 +1444,7 @@ function openSheet(title, html, cls = '') {
 }
 
 function closeSheet() {
+  if (_wwVideoFsCleanup) { try { _wwVideoFsCleanup(); } catch {} _wwVideoFsCleanup = null; }
   _sheetBackHandler = null;
   kbSession = null;
   if (_callRecordsCtl) { try { _callRecordsCtl.destroy(); } catch {} _callRecordsCtl = null; }
@@ -1436,7 +1471,9 @@ function closeSheet() {
   }
   if (_owCleanup) { _owCleanup(); _owCleanup = null; }
   if (_chatCleanup) { _chatCleanup(); _chatCleanup = null; }
-  setTimeout(() => {
+  if (_sheetCloseTimer) { clearTimeout(_sheetCloseTimer); _sheetCloseTimer = null; }
+  _sheetCloseTimer = setTimeout(() => {
+    _sheetCloseTimer = null;
     s.hidden = true; bd.hidden = true;
     bd.style.pointerEvents = '';
     s.style.pointerEvents = '';
@@ -1540,7 +1577,7 @@ function initChatPage() {
   const scroll = $('#chatScroll');
   scroll.innerHTML = '';
   if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-  chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, recordingId: m.recordingId, callId: m.callId, recordingSaved: m.recordingSaved, audioAvailable: m.audioAvailable, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
+  chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, recordingId: m.recordingId, callId: m.callId, recordingSaved: m.recordingSaved, audioAvailable: m.audioAvailable, location: m.location, link: m.link, quote: m.quote, tg: m.tg, localFallback: m.localFallback, fallbackReason: m.fallbackReason, _restoreIdx: i }));
   syncAttBar();
   plusLabels();
   renderAttPreview();
@@ -2115,12 +2152,16 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
   const audioAvailable = opts.audioAvailable;
   const quote = opts.quote || null;
   const link = opts.link || null;
+  const localFallback = !!opts.localFallback;
+  const fallbackReason = opts.fallbackReason ? String(opts.fallbackReason) : '';
   let _idx = -1;
   if (record) {
     _idx = chatLog.length;
     const entry = { text, who, atts: atts && atts.length ? atts : undefined };
     if (voice) entry.voice = voice;
     if (kind) entry.kind = kind;
+    if (localFallback) entry.localFallback = true;
+    if (fallbackReason) entry.fallbackReason = fallbackReason;
     if (kind === 'call') {
       // recordingId 是打开原生记录详情的唯一凭据；callId 同步保留供后续关联。
       if (recordingId) entry.recordingId = String(recordingId);
@@ -2228,6 +2269,12 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     }
     head.onclick = () => playVoiceBubble(b, voice, text);
     if (text) b.oncontextmenu = ev => { ev.preventDefault(); txt.hidden = !txt.hidden; };
+    if (localFallback) {
+      const tag = document.createElement('div');
+      tag.className = 'local-fallback-tag';
+      tag.textContent = '本地兜底回复' + (fallbackReason ? ' · ' + fallbackReason : '');
+      b.appendChild(tag);
+    }
     wrap.appendChild(b);
     scroll.appendChild(wrap);
     scroll.scrollTop = scroll.scrollHeight;
@@ -2310,6 +2357,13 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     b.appendChild(aw);
   }
   if (text) appendMessageText(b, text);
+  if (localFallback) {
+    const tag = document.createElement('div');
+    tag.className = 'local-fallback-tag';
+    tag.textContent = '本地兜底回复' + (fallbackReason ? ' · ' + fallbackReason : '');
+    tag.title = '模型这次没有正常返回，这条是本地规则生成的兜底话术，不是模型回复';
+    b.appendChild(tag);
+  }
   if (proposeAtt && pendingProposal && pendingProposal.id === proposeAtt.proposeId && pendingProposal.kind === proposeAtt.proposeKind) {
     const row = document.createElement('div');
     row.className = 'propose-actions';
@@ -2401,7 +2455,8 @@ function openMsgMenu(idx, x, y) {
   menu.classList.add('on');
 
   mask.onclick = closeMsgMenu;
-  document.addEventListener('keydown', _msgMenuEsc, { once: true });
+  // 不能写 once：按任意非 Esc 键也会摘掉监听，之后 Esc 就失效了；由 closeMsgMenu 负责解绑
+  document.addEventListener('keydown', _msgMenuEsc);
 }
 function _msgMenuEsc(e) { if (e.key === 'Escape') closeMsgMenu(); }
 function closeMsgMenu() {
@@ -2428,6 +2483,8 @@ function deleteMsgAt(idx) {
     if (m.location) opts.location = m.location;
     if (m.quote) opts.quote = m.quote;
     if (m.tg) opts.tg = m.tg;
+    if (m.localFallback) opts.localFallback = true;
+    if (m.fallbackReason) opts.fallbackReason = m.fallbackReason;
     // photo 不持久化，恢复时跳过
     addMsg(m.text, m.who, false, m.atts || null, opts);
   });
@@ -2521,10 +2578,14 @@ function _lbKeyNav(e) {
   else if (e.key === 'ArrowRight') { _lb.idx = (_lb.idx + 1) % _lb.images.length; _lb.scale = 1; _lb.tx = 0; _lb.ty = 0; renderLightboxImg(); }
 }
 function closeImageLightbox() {
-  if (!_lb) return;
+  const cur = _lb;
+  if (!cur) return;
+  // 立刻与全局状态解绑：关闭动画 240ms 内重新打开新图时，旧定时器只清理旧节点，不能误删新预览
+  _lb = null;
   document.removeEventListener('keydown', _lbKeyNav);
-  _lb.el.classList.remove('on');
-  setTimeout(() => { if (_lb && _lb.el && _lb.el.parentNode) _lb.el.parentNode.removeChild(_lb.el); _lb = null; }, 240);
+  cur.el.classList.remove('on');
+  cur.el.style.pointerEvents = 'none';
+  setTimeout(() => { if (cur.el.parentNode) cur.el.parentNode.removeChild(cur.el); }, 240);
 }
 function renderLightboxImg() {
   if (!_lb) return;
@@ -2536,8 +2597,10 @@ function renderLightboxImg() {
 }
 function setupLightboxGestures(lb) {
   const img = lb.querySelector('#lbImg');
+  const active = () => !!_lb && _lb.el === lb;
   let pinchStartDist = 0, pinchStartScale = 1, panStartX = 0, panStartY = 0, panStartTx = 0, panStartTy = 0, dragging = false;
   lb.addEventListener('pointerdown', e => {
+    if (!active()) return;
     if (_lb.scale > 1) {
       dragging = true; panStartX = e.clientX; panStartY = e.clientY;
       panStartTx = _lb.tx; panStartTy = _lb.ty;
@@ -2545,19 +2608,21 @@ function setupLightboxGestures(lb) {
     }
   });
   lb.addEventListener('pointermove', e => {
-    if (!dragging) return;
+    if (!dragging || !active()) return;
     _lb.tx = panStartTx + (e.clientX - panStartX);
     _lb.ty = panStartTy + (e.clientY - panStartY);
     renderLightboxImg();
   });
   lb.addEventListener('pointerup', () => { dragging = false; });
   lb.addEventListener('dblclick', e => {
+    if (!active()) return;
     if (_lb.scale > 1) { _lb.scale = 1; _lb.tx = 0; _lb.ty = 0; }
     else { _lb.scale = 2.2; }
     renderLightboxImg();
   });
   // 滚轮缩放（桌面端）
   lb.addEventListener('wheel', e => {
+    if (!active()) return;
     e.preventDefault();
     const delta = e.deltaY > 0 ? -0.15 : 0.15;
     _lb.scale = Math.max(1, Math.min(4, _lb.scale + delta));
@@ -2631,9 +2696,9 @@ function playVoiceBubble(b, voice, text) {
 }
 
 /** 她发来一条语音消息（离线合成 + 气泡，可顺带熄屏通知）。 */
-async function sendVoiceMsg(text, notify = false) {
+async function sendVoiceMsg(text, notify = false, msgOpts = {}) {
   const r = await nvoice.synthesize(text);
-  addMsg(text, 'her', true, null, { voice: { ms: r.durationMs, path: r.path } });
+  addMsg(text, 'her', true, null, { ...msgOpts, voice: { ms: r.durationMs, path: r.path } });
   if (notify) nvoice.notifyVoice('晚晚', text, r.path, r.durationMs);
   return r;
 }
@@ -2695,12 +2760,24 @@ async function shareLocation() {
 // ========== 媒体监听陪伴（一起听歌/看剧） ==========
 let mediaSheetOff = null;
 let mediaAuthInfo = { granted: true };
+let mediaRemoteOff = null;
 const MEDIA_STATE_TEXT = { playing: '播放中', paused: '已暂停', stopped: '已停止', unknown: '状态未知' };
+const MEDIA_CTRL_LABEL = { 'play-pause': '播放/暂停', play: '播放', pause: '暂停', next: '下一个', previous: '上一个' };
 
 function fmtMediaTime(ms) {
   if (!ms || ms < 0) return '';
   const t = Math.round(ms / 1000);
   return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
+}
+
+function mediaCtrlBtnsHtml(ctrlAttrPrefix, curState) {
+  // 本机和远端卡片共用的控制按钮组：⏮ ▶/⏸ ⏭。通过 data-ctrl 标记目标（'local' / 'remote'）。
+  const isPlaying = curState === 'playing';
+  return `<div class="media-ctrl-row">
+    <button class="ww-btn ghost mini" data-media-ctrl="${ctrlAttrPrefix}" data-action="previous" title="上一个">⏮</button>
+    <button class="ww-btn mini" data-media-ctrl="${ctrlAttrPrefix}" data-action="play-pause" title="播放/暂停">${isPlaying ? '⏸' : '▶'}</button>
+    <button class="ww-btn ghost mini" data-media-ctrl="${ctrlAttrPrefix}" data-action="next" title="下一个">⏭</button>
+  </div>`;
 }
 
 function mediaSheetBodyHtml() {
@@ -2710,33 +2787,58 @@ function mediaSheetBodyHtml() {
   const on = mediaWatch.watchEnabled();
   const needAuth = isCapApp && mediaAuthInfo.granted === false;
   const cur = mediaWatch.currentMediaState();
+  const remote = mediaWatch.remoteMediaState();
   const m = cur && cur.media;
-  const card = m ? `
+  const r = remote && remote.media;
+  const hasLink = !!(window.wanwanDesktop || (isCapApp && nativeBridge?.linkMedia));
+  const isPlayingLocal = m && cur.state === 'playing';
+
+  const localCard = m ? `
     <div class="media-now-card">
       <div class="media-art">${m.art ? `<img alt="" src="${m.art}">` : `<span>${m.kind === 'video' ? '🎬' : '🎵'}</span>`}</div>
       <div class="media-meta">
         <b class="media-title">${esc(m.title)}</b>
         <span class="media-sub">${esc([m.artist, m.album].filter(Boolean).join(' · ')) || '未知艺术家'}</span>
-        <span class="media-app">${esc(m.appName)} · ${MEDIA_STATE_TEXT[m.state] || '状态未知'}${m.duration > 0 ? ' · ' + fmtMediaTime(mediaWatch.livePosition()) + '/' + fmtMediaTime(m.duration) : ''}</span>
+        <span class="media-app">${esc(m.appName)} · ${MEDIA_STATE_TEXT[cur.state] || '状态未知'}${m.duration > 0 ? ' · ' + fmtMediaTime(mediaWatch.livePosition()) + '/' + fmtMediaTime(m.duration) : ''}</span>
       </div>
+      ${mediaWatch.mediaControl ? mediaCtrlBtnsHtml('local', cur.state) : ''}
     </div>`
-    : '<p class="media-empty">没有检测到播放。打开网易云、QQ音乐、酷我，或爱优腾、B站试试看，她马上就知道～</p>';
+    : '<p class="media-empty">本机没有检测到播放。打开网易云、QQ音乐、酷我，或爱优腾、B站试试看～</p>';
+
+  const remoteCard = hasLink ? (r ? `
+    <div class="media-now-card media-remote" ${remote.fromDesktop !== undefined ? '' : ''}>
+      <div class="media-art"><span>${r.kind === 'video' ? '📱🎬' : '📱🎵'}</span></div>
+      <div class="media-meta">
+        <b class="media-title">${esc(r.title)}</b>
+        <span class="media-sub">${esc([r.artist, r.album].filter(Boolean).join(' · ')) || '未知艺术家'}</span>
+        <span class="media-app">${esc(r.appName)} · ${MEDIA_STATE_TEXT[remote.state] || '状态未知'}${r.duration > 0 ? ' · ' + fmtMediaTime(r.position) + '/' + fmtMediaTime(r.duration) : ''}</span>
+      </div>
+      ${mediaWatch.remoteMediaControl ? mediaCtrlBtnsHtml('remote', remote.state) : ''}
+    </div>` : `<p class="media-empty media-remote-empty">对方设备现在没在看/听任何内容。${isElectron ? '也可以用下方按钮让电脑问一下手机当前在做啥。' : ''}</p>`) : '';
+
   return `
   <div class="media-sheet">
     <div class="switch-row media-switch">
       <div class="media-switch-text"><b>陪伴模式</b><small>打开后她能知道你在听什么歌、看什么剧，随时陪你聊</small></div>
       <label class="switch"><input type="checkbox" id="mediaSwitch" ${on ? 'checked' : ''}><i></i></label>
     </div>
-    <div class="switch-row media-switch" ${isCapApp && mediaWatch.watchSupported() ? '' : 'hidden'}>
-      <div class="media-switch-text"><b>后台语音陪伴</b><small>App 在后台时她也能听你说话，随时语音回复你（常驻通知栏）</small></div>
-      <label class="switch"><input type="checkbox" id="bgVoiceSwitch" ${store.get('bgVoiceOn', false) ? 'checked' : ''}><i></i></label>
+    <div class="switch-row media-switch" ${(isCapApp || isElectron) && mediaWatch.watchSupported() ? '' : 'hidden'}>
+      <div class="media-switch-text"><b>后台语音陪伴</b><small>${isElectron ? '窗口最小化到托盘后她也能听你说话，随时语音回复你（用 Windows 自带语音识别，不联网）' : 'App 在后台时她也能听你说话，随时语音回复你（常驻通知栏）'}</small></div>
+      <label class="switch"><input type="checkbox" id="bgVoiceSwitch" ${isElectron ? (desktopVoice.getBgVoiceState().on ? 'checked' : '') : (store.get('bgVoiceOn', false) ? 'checked' : '')}><i></i></label>
     </div>
     <div class="media-auth" ${needAuth ? '' : 'hidden'}>
       <p>安卓需要授予<b>通知使用权</b>才能读取系统播放状态。只会获取歌名/剧名和播放状态，不读取通知内容，也不碰其他 App 的文件。</p>
       <button type="button" class="media-auth-btn" id="mediaAuthBtn">去系统设置授权</button>
     </div>
-    <div class="media-now" ${on && !needAuth ? '' : 'hidden'}>${card}</div>
-    <p class="media-foot">信息来自系统媒体会话（MediaSession），关掉开关后她不会感知任何播放。</p>
+    <div class="media-now" ${on && !needAuth ? '' : 'hidden'}>
+      <div class="media-section-title">📺 本机正在</div>
+      ${localCard}
+    </div>
+    ${hasLink ? `<div class="media-remote-section" ${on && !needAuth ? '' : 'hidden'}>
+      <div class="media-section-title">📱 对方设备正在${isElectron ? '（手机）' : '（电脑）'}${r ? '' : ''}</div>
+      ${remoteCard}
+    </div>` : ''}
+    <p class="media-foot">信息来自系统媒体会话（MediaSession / SMTC），关掉开关后她不会感知任何播放。设备互联打开时会同时看到本机 + 对方状态。</p>
   </div>`;
 }
 
@@ -2749,13 +2851,27 @@ function bindMediaSheetEvents() {
   };
   const bgSw = $('#bgVoiceSwitch');
   if (bgSw) bgSw.onchange = async () => {
+    if (isElectron) {
+      const on = bgSw.checked;
+      bgSw.disabled = true;
+      try {
+        const r = on ? await desktopVoice.startDesktopVoice() : await desktopVoice.stopDesktopVoice();
+        if (r?.ok === false) {
+          bgSw.checked = false;
+          if (!r.error) toast(desktopVoice.describeError(''));
+        } else toast(on ? '后台语音陪伴启动啦，托盘常驻，最小化也能听见你' : '后台语音陪伴已关闭');
+      } catch (e) {
+        bgSw.checked = false;
+        toast('启动失败：' + (e?.message || e));
+      } finally { bgSw.disabled = false; }
+      return;
+    }
     store.set('bgVoiceOn', bgSw.checked);
     if (!bgSw.checked) {
       try { nativeBridge.stopBackgroundVoice && nativeBridge.stopBackgroundVoice(); } catch {}
       toast('后台语音陪伴已关闭');
       return;
     }
-    // 启动前同步 AI 配置、完整人设和最新记忆（Service 启动时要读）
     syncNativePersona();
     try {
       const r = nativeBridge.startBackgroundVoice && JSON.parse(nativeBridge.startBackgroundVoice());
@@ -2768,12 +2884,37 @@ function bindMediaSheetEvents() {
     if (mediaWatch.openAuth()) toast('授权完回到应用，这里会自动刷新');
     else toast('打不开系统设置，请手动到通知使用权里开启');
   };
+
+  // 本机控制按钮
+  document.querySelectorAll('[data-media-ctrl="local"]').forEach(btn => {
+    btn.onclick = async () => {
+      const act = btn.dataset.action;
+      btn.disabled = true;
+      const r = await mediaWatch.mediaControl(act);
+      btn.disabled = false;
+      if (r?.error === 'notification-permission-required') toast('请先去设置授予通知使用权');
+      else if (r?.error === 'no-active-session') toast('本机当前没有播放');
+      else if (r?.ok !== false && r?.error) toast(r.error);
+    };
+  });
+  // 远端控制按钮
+  document.querySelectorAll('[data-media-ctrl="remote"]').forEach(btn => {
+    btn.onclick = async () => {
+      const act = btn.dataset.action;
+      btn.disabled = true;
+      const r = await mediaWatch.remoteMediaControl(act);
+      btn.disabled = false;
+      if (r?.error === 'no-online-device') toast('对方设备没连上，发不过去');
+      else if (r?.ok !== false && r?.error) toast(r.error);
+    };
+  });
 }
 
 function refreshMediaSheet() {
-  // sheet 已关闭（closeSheet 会重建内部 DOM）：取消订阅，避免悬空回调
+  // sheet 已关闭：取消订阅，避免悬空回调
   if (!$('#mediaSwitch') && !$('#mediaAuthBtn')) {
     if (mediaSheetOff) { mediaSheetOff(); mediaSheetOff = null; }
+    if (mediaRemoteOff) { mediaRemoteOff(); mediaRemoteOff = null; }
     return;
   }
   $('#sheetBody').innerHTML = mediaSheetBodyHtml();
@@ -2782,11 +2923,15 @@ function refreshMediaSheet() {
 
 async function openMediaSheet() {
   if (mediaSheetOff) { mediaSheetOff(); mediaSheetOff = null; }
+  if (mediaRemoteOff) { mediaRemoteOff(); mediaRemoteOff = null; }
   const st = await mediaWatch.watchStatus();
   mediaAuthInfo = { granted: st.granted !== false };
   openSheet('陪伴', mediaSheetBodyHtml(), 'media-sheet-wrap');
   bindMediaSheetEvents();
   mediaSheetOff = mediaWatch.onUpdate(() => refreshMediaSheet());
+  mediaRemoteOff = mediaWatch.onRemoteUpdate(() => refreshMediaSheet());
+  // 刚打开 sheet 时主动问一次对方设备当前状态，media-sync relay 可能还没到
+  try { await mediaWatch.refreshRemote(); refreshMediaSheet(); } catch {}
 }
 
 function typing(on) {
@@ -2929,7 +3074,7 @@ function openChat() {
     </div>`, 'chat-sheet');
   setTimeout(() => {
     if (!chatLog.length) chatLog.push({ text: '嗯，我在。想说什么都可以。', who: 'her' });
-    chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, recordingId: m.recordingId, callId: m.callId, recordingSaved: m.recordingSaved, audioAvailable: m.audioAvailable, location: m.location, link: m.link, quote: m.quote, tg: m.tg, _restoreIdx: i }));
+    chatLog.forEach((m, i) => addMsg(m.text, m.who, false, m.atts, { voice: m.voice, kind: m.kind, recordingId: m.recordingId, callId: m.callId, recordingSaved: m.recordingSaved, audioAvailable: m.audioAvailable, location: m.location, link: m.link, quote: m.quote, tg: m.tg, localFallback: m.localFallback, fallbackReason: m.fallbackReason, _restoreIdx: i }));
     syncAttBar();
     plusLabels();
     renderAttPreview();
@@ -3255,8 +3400,8 @@ function tickOnce(key, windowMs) {
 }
 window.__wanwanTick = async () => {
   try {
-    // 先 PET_ONLY 判断，不让悬浮窗 webview 占 tickOnce 的坑
-    if (PET_ONLY) return;
+    // 悬浮窗页面不占 tickOnce 的坑；只有专门的隐藏后台承载页（?mode=pet&bg=1）才执行主动心跳
+    if (PET_ONLY && !BG_WEBVIEW_HOST) return;
     if (!tickOnce('tick-at', 25000)) return;
     const hour = new Date().getHours();
     if (hour < 9 || hour >= 23) return; // 深夜白天各按规则安静
@@ -3359,18 +3504,28 @@ async function sendToHer(text, atts = []) {
     return;
   }
   let r = await brain.chat(text, chatLog.slice(0, -1), atts);
-  if (!r) {
+  let msgOpts = {};
+  if (!r || (!r.t && (r.modelError || r.errorCode))) {
+    const reason = String((r && r.errorLabel
+      ? r.errorLabel + (r.errorDetail ? '：' + r.errorDetail : '')
+      : (r && r.modelError ? r.modelError : '模型未配置或未返回')) || '未知原因').replace(/\s+/g, ' ').slice(0, 120);
+    try { console.warn('[chat] model failed, local fallback:', r && r.errorCode, r && r.errorDetail || ''); } catch {}
     await new Promise(res => setTimeout(res, 400 + Math.random() * 700));
-    r = replyFor(text);
+    r = { ...replyFor(text), localFallback: true, fallbackReason: reason };
+    msgOpts = { localFallback: true, fallbackReason: reason };
+    toast(`模型没有正常回应（${reason}），先用本地兜底回复`);
+  } else if (r && r.t && r.modelError) {
+    // 模型报错但已给出明确说明（工具循环未收尾、上下文超限、请求失败等），让用户看得见原因
+    toast(String(r.errorLabel || r.t).slice(0, 80));
   }
   setLocalChatBusy(false);
   const voiceMsgOn = store.get('voiceMsg', false) && nvoice.nativeVoiceAvailable() && nativeEngineReady();
   if (voiceMsgOn) {
     // 回复变成微信式语音气泡，点击才播；合成失败退回普通文字气泡
-    sendVoiceMsg(r.t).catch(() => addMsg(r.t));
+    sendVoiceMsg(r.t, false, msgOpts).catch(() => addMsg(r.t, 'her', true, null, msgOpts));
     say(r.t, r.e, 5200, { noVoice: true });
   } else {
-    addMsg(r.t);
+    addMsg(r.t, 'her', true, null, msgOpts);
     say(r.t, r.e, 5200);
   }
   pop();
@@ -3387,10 +3542,18 @@ async function sendToHer(text, atts = []) {
 // ---------- outfits ----------
 // ---------- 换装：横向可滚动卡片 + CSS scroll-snap，一张卡点一次就穿上 ----------
 function _openOutfitStrip({ items, currentId, renderCard, onPick }) {
+  if (_owCleanup) { _owCleanup(); _owCleanup = null; }
   const startIndex = Math.max(0, items.findIndex(o => o.id === currentId));
+  const hint = DESKTOP_APP ? '拖动 / 滚轮 / 箭头浏览，点一下就穿上' : '左右滑动浏览，点一下就穿上';
   openSheet('换装', `
     <div class="ow-strip">
-      <p class="ow-hint">左右滑动浏览，点一下就穿上</p>
+      <div class="ow-head">
+        <p class="ow-hint">${hint}</p>
+        <div class="ow-nav">
+          <button class="ow-nav-btn" id="owPrev" type="button" aria-label="上一件">‹</button>
+          <button class="ow-nav-btn" id="owNext" type="button" aria-label="下一件">›</button>
+        </div>
+      </div>
       <div class="ow-scroll" id="owScroll">
         ${items.map((o, i) => renderCard(o, o.id === currentId)).join('')}
       </div>
@@ -3403,31 +3566,95 @@ function _openOutfitStrip({ items, currentId, renderCard, onPick }) {
   const cards = [...scroll.children];
   const dotEls = [...$('#owDots').children];
   const cardW = () => cards[0]?.getBoundingClientRect().width || 160;
+  const step = () => cardW() + 12;
+  const clampIdx = i => Math.max(0, Math.min(cards.length - 1, i));
+  const goTo = (i, smooth = true) => scroll.scrollTo({ left: clampIdx(i) * step(), behavior: smooth ? 'smooth' : 'auto' });
 
   // 滚到当前穿着的那张
-  requestAnimationFrame(() => {
-    const gap = 12;
-    scroll.scrollTo({ left: startIndex * (cardW() + gap), behavior: 'auto' });
-  });
+  requestAnimationFrame(() => goTo(startIndex, false));
 
   // 点卡片 → 直接穿上（不管当前位置，一次点一次生效）
   cards.forEach((card, i) => {
     card.addEventListener('click', () => {
       onPick(items[i]);
       cards.forEach((c, j) => c.classList.toggle('wearing', j === i));
-      scroll.scrollTo({ left: i * (cardW() + 12), behavior: 'smooth' });
+      goTo(i);
     });
   });
   // 点 dot → 滚动到对应位置（只浏览，不换装）
-  dotEls.forEach((d, i) => d.addEventListener('click', () => {
-    scroll.scrollTo({ left: i * (cardW() + 12), behavior: 'smooth' });
-  }));
+  dotEls.forEach((d, i) => d.addEventListener('click', () => goTo(i)));
 
   // 滚动时更新 dot 高亮（scroll-snap 吸附后会停在某张卡）
   scroll.addEventListener('scroll', () => {
-    const idx = Math.round(scroll.scrollLeft / (cardW() + 12));
+    const idx = Math.round(scroll.scrollLeft / step());
     dotEls.forEach((d, j) => d.classList.toggle('on', j === idx));
   }, { passive: true });
+
+  // ---- 桌面端补充：鼠标按住拖动 / 滚轮翻页 / 左右箭头 ----
+  // 触摸端继续走原生 overflow-x + scroll-snap，这里只接管鼠标与触控板
+  let dragging = false, startX = 0, startLeft = 0, moved = false, wheelAcc = 0;
+  const onClickCapture = (e) => {
+    if (!moved) return;
+    e.preventDefault(); e.stopPropagation();  // 拖拽结束时合成的 click 不能触发换装
+    moved = false;
+  };
+  const onPointerDown = (e) => {
+    if (e.pointerType === 'touch' || e.button !== 0) return;
+    dragging = true; moved = false;
+    startX = e.clientX; startLeft = scroll.scrollLeft;
+    scroll.style.scrollSnapType = 'none';  // mandatory 吸附会打断手动设 scrollLeft
+    // 单击路径完全不碰 ow-dragging / setPointerCapture：
+    // down 阶段就加类会让卡片立刻失去 pointer-events，浏览器把 click 改投到滚动容器，
+    // 卡片上的"点一下就穿上"监听器永远收不到（电脑端换装失效的根因）。
+    // 两个动作都推迟到真正开始拖动（moved）时才做，单击时卡片始终可点击。
+  };
+  const onPointerMove = (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - startX;
+    if (!moved && Math.abs(dx) > 4) {
+      moved = true;
+      scroll.classList.add('ow-dragging');
+      try { scroll.setPointerCapture(e.pointerId); } catch {}
+    }
+    if (moved) { e.preventDefault(); scroll.scrollLeft = startLeft - dx; }
+  };
+  const onPointerUp = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    try { scroll.releasePointerCapture(e.pointerId); } catch {}
+    scroll.classList.remove('ow-dragging');
+    scroll.style.scrollSnapType = '';
+    if (moved) {
+      goTo(Math.round(scroll.scrollLeft / step()));
+      setTimeout(() => { moved = false; }, 0);  // 保留到本次 click 派发结束
+    }
+  };
+  const onWheel = (e) => {
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;  // 横向滚轮交给原生
+    wheelAcc += e.deltaY;
+    if (Math.abs(wheelAcc) < 24) return;  // 触控板细碎滚动不误翻
+    const dir = wheelAcc > 0 ? 1 : -1;
+    wheelAcc = 0;
+    goTo(Math.round(scroll.scrollLeft / step()) + dir);
+    e.preventDefault();
+  };
+  scroll.addEventListener('pointerdown', onPointerDown);
+  scroll.addEventListener('pointermove', onPointerMove);
+  scroll.addEventListener('pointerup', onPointerUp);
+  scroll.addEventListener('pointercancel', onPointerUp);
+  scroll.addEventListener('wheel', onWheel, { passive: false });
+  scroll.addEventListener('click', onClickCapture, true);
+  $('#owPrev')?.addEventListener('click', () => goTo(Math.round(scroll.scrollLeft / step()) - 1));
+  $('#owNext')?.addEventListener('click', () => goTo(Math.round(scroll.scrollLeft / step()) + 1));
+  _owCleanup = () => {
+    scroll.removeEventListener('pointerdown', onPointerDown);
+    scroll.removeEventListener('pointermove', onPointerMove);
+    scroll.removeEventListener('pointerup', onPointerUp);
+    scroll.removeEventListener('pointercancel', onPointerUp);
+    scroll.removeEventListener('wheel', onWheel);
+    scroll.removeEventListener('click', onClickCapture, true);
+    try { scroll.style.scrollSnapType = ''; } catch {}
+  };
 }
 
 function openOutfits() {
@@ -3945,7 +4172,7 @@ async function fireReminder(r, test = false) {
 }
 
 function checkReminders() {
-  if (isCapApp) return; // 安卓由原生前台服务调度，应用关掉也会提醒
+  if (isCapApp || isOverlayWeb) return; // 安卓由原生前台服务调度，应用关掉也会提醒
   if (!store.get('remindOn', true)) return;
   const now = hhmm();
   REMINDERS.filter(x => x.on !== false && x.t === now).forEach(fireReminder);
@@ -3994,170 +4221,672 @@ function feed() {
   say(l.t, l.e, 4600, { tap: true });
 }
 
-// ---------- 看片 ----------
+// ---------- 看片（新版：单视图切换，无 tabs） ----------
 let _videoCtl = null;
-function openVideoPanel() {
-  const lib = videoPlayer.listLibrary();
-  const last = videoPlayer.loadLastVideo();
 
+// 片源缓存：localStorage 存分类列表，10 分钟过期
+const HALL_CACHE_KEY = 'wwp-hall-cache';
+const HALL_CACHE_TTL = 10 * 60 * 1000;
+function _hallCacheGet(key) {
+  try {
+    const raw = localStorage.getItem(HALL_CACHE_KEY);
+    if (!raw) return null;
+    const c = JSON.parse(raw);
+    if (!c[key] || Date.now() - c[key].ts > HALL_CACHE_TTL) return null;
+    return c[key].data;
+  } catch { return null; }
+}
+function _hallCacheSet(key, data) {
+  try {
+    const raw = localStorage.getItem(HALL_CACHE_KEY);
+    const c = raw ? JSON.parse(raw) : {};
+    c[key] = { ts: Date.now(), data };
+    localStorage.setItem(HALL_CACHE_KEY, JSON.stringify(c));
+  } catch {}
+}
+
+function openVideoPanel() {
+  // ========== 内部状态 ==========
+  const state = {
+    view: 'discover',            // 'discover' | 'detail' | 'playing'
+    siteKey: 'all',
+    categoryKey: 'movie',
+    list: [],
+    detail: null,                // { item, data }
+    activeSourceIdx: 0,
+    currentPlayUrl: '',
+    currentPlayTitle: '',
+    searchKeyword: '',
+    adultFilter: true,           // true=过滤掉 18+ 内容（默认），false=不过滤（可切换到 18+ 专属）
+  };
+  // 读取上次的 18+ 过滤偏好（默认开启过滤，更安全）
+  try { state.adultFilter = localStorage.getItem('wwp-adult-filter') !== '0'; } catch {}
+  let loadToken = 0;  // 每次加载自增，避免切换站点/分类后旧请求结果覆盖新列表
+  const cmsCfgList = cmsSource.loadSources().filter(s => s.enabled !== false); // 本次面板打开时的源快照
+
+  const savedMode = videoPlayer.getCompanionMode();
+
+  // ========== 分类 chips 渲染（按过滤开关动态决定是否显示 18+ 选项） ==========
+  function renderCatChips() {
+    const esc = videoPlayer.escapeHtml;
+    const base = net.MEDIA_CATEGORIES.map(c =>
+      `<button class="ww-chip cat ${c.key === state.categoryKey ? 'on' : ''}" data-cat="${c.key}">${c.label}</button>`
+    );
+    // 关闭过滤时，额外在末尾插入 🔞 18+ 分类（纯内容筛选，不请求 typeId）
+    if (!state.adultFilter) {
+      base.push(`<button class="ww-chip cat adult-only ${state.categoryKey === 'adult' ? 'on' : ''}" data-cat="adult">🔞 18+</button>`);
+    } else if (state.categoryKey === 'adult') {
+      // 过滤开启时不应该停留在 adult 分类，回退到 movie
+      state.categoryKey = 'movie';
+    }
+    return base.join('');
+  }
+
+  // ========== 构建初始 DOM ==========
   const body = document.createElement('div');
   body.className = 'ww-video-panel';
-  const savedMode = videoPlayer.getCompanionMode();
   body.innerHTML = `
-    <div class="ww-companion-bar">
-      <span class="ww-cb-label">陪看模式</span>
-      <div class="ww-cb-toggle">
-        <button class="ww-cb ${savedMode === 'silent' ? 'on' : ''}" data-mode="silent">🤫 安静</button>
-        <button class="ww-cb ${savedMode === 'chatty' ? 'on' : ''}" data-mode="chatty">💬 讨论</button>
-        <button class="ww-cb ${savedMode === 'spoiler' ? 'on' : ''}" data-mode="spoiler">🥰 剧透</button>
-      </div>
-      <span class="ww-cb-hint" id="wwCbHint">${savedMode === 'spoiler' ? '可以剧透剧情/反转' : savedMode === 'chatty' ? '主动聊但不剧透' : '只回应不主动开话题'}</span>
-    </div>
-    <div class="ww-video-tabs">
-      <button class="wwvt on" data-tab="player">播放器</button>
-      <button class="wwvt" data-tab="library">我的片库 (${lib.items.length})</button>
-    </div>
-
-    <div class="ww-video-tab-content" data-content="player">
-      <div class="ww-url-bar">
-        <input type="text" id="wwVideoUrl" placeholder="粘贴视频 URL（.mp4 / .m3u8 / .flv / 网页链接）" />
-        <button class="ww-btn primary" id="wwVideoPlay">▶ 播放</button>
-      </div>
-      <div class="ww-url-hint" id="wwUrlHint" hidden></div>
-      <input type="text" id="wwVideoTitle" placeholder="标题（可选，留空我自动认）" class="ww-url-title" />
-      <div class="ww-video-stage-wrap" id="wwVideoStage">
-        <div class="ww-video-empty" id="wwVideoEmpty">
-          <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="8" y="14" width="28" height="20" rx="3"/><path d="m36 22 6-3.5v11L36 26"/></svg>
-          <p>粘贴上面的链接，或者去影视站搜片～</p>
-          ${last ? `<button class="ww-btn ghost" id="wwResumeLast">⏪ 继续上次：${videoPlayer.escapeHtml(last.title || '未命名')}</button>` : ''}
+    <!-- 顶部：陪看模式 + 18+ 过滤 + 全屏 -->
+    <div class="ww-topbar">
+      <div class="ww-topbar-left">
+        <div class="ww-companion-bar">
+          <span class="ww-cb-label">陪看</span>
+          <div class="ww-cb-toggle">
+            <button class="ww-cb ${savedMode === 'silent' ? 'on' : ''}" data-mode="silent">🤫</button>
+            <button class="ww-cb ${savedMode === 'chatty' ? 'on' : ''}" data-mode="chatty">💬</button>
+            <button class="ww-cb ${savedMode === 'spoiler' ? 'on' : ''}" data-mode="spoiler">🥰</button>
+          </div>
+        </div>
+        <div class="ww-adult-filter" title="开启后过滤掉 18+ 内容；关闭后可切换到 🔞 分类">
+          <span class="ww-af-label">🔞</span>
+          <button class="ww-af-toggle ${state.adultFilter ? 'on' : ''}" id="wwAdultFilter" role="switch" aria-checked="${state.adultFilter}">
+            <span class="ww-af-slider"></span>
+          </button>
+          <span class="ww-af-text">${state.adultFilter ? '过滤中' : '已关闭'}</span>
         </div>
       </div>
+      <button class="ww-fs-btn" id="wwFsBtn" title="全屏（Esc / 返回键可退出）">⛶ 全屏</button>
     </div>
 
-    <div class="ww-video-tab-content" data-content="library" hidden>
-      ${lib.items.length > 0 ? `<button class="ww-btn ghost mini" id="wwClearLib" title="清空片库" style="float:right;margin:8px 0;">🗑 清空片库</button>` : ''}
-      <div class="ww-lib-list" id="wwLibList"></div>
-      ${lib.items.length === 0 ? '<p class="ww-empty-hint">片库还是空的。播放视频时点⭐收藏就会存进来。</p>' : ''}
+    <!-- 发现页：分类 + 卡片网格 -->
+    <div class="ww-discover" id="wwDiscover">
+      <div class="ww-toolbar">
+        <div class="ww-search-row">
+          <input id="wwSearchInput" class="ww-search-input" type="search" placeholder="搜片名 / 关键词" autocomplete="off">
+          <button class="ww-btn mini" id="wwSearchBtn">🔍 搜索</button>
+          <button class="ww-btn ghost mini" id="wwSearchClear" hidden>清空</button>
+        </div>
+        <div class="ww-sites-wrap" id="wwSitesWrap">
+          <div class="ww-sites" id="wwSites">
+            <button class="ww-chip on" data-site="all">🌐 全站</button>
+            ${cmsCfgList.map(s => `<button class="ww-chip" data-site="cms:${videoPlayer.escapeHtml(s.id)}">${videoPlayer.escapeHtml(s.name)}</button>`).join('')}
+            <button class="ww-chip ww-site-manage" data-site="__manage__" title="片源管理">＋片源</button>
+          </div>
+          <button class="ww-sites-toggle" id="wwSitesToggle" type="button" hidden></button>
+        </div>
+        <div class="ww-cats" id="wwCats">
+          ${renderCatChips()}
+        </div>
+      </div>
+      <div class="ww-grid" id="wwGrid"></div>
+    </div>
+
+    <!-- 详情页 -->
+    <div class="ww-detail-view" id="wwDetail" hidden></div>
+
+    <!-- 播放页 -->
+    <div class="ww-play-view" id="wwPlay" hidden>
+      <div class="ww-play-header">
+        <button class="ww-btn ghost mini" id="wwPlayBack">← 返回</button>
+        <span class="ww-play-title" id="wwPlayTitle"></span>
+      </div>
+      <div class="ww-stage" id="wwStage"></div>
     </div>
   `;
 
   openSheet('看片', body.outerHTML, 'video-sheet full-sheet');
 
-  // 绑定事件（openSheet 用 innerHTML 替换了 body，需要重新获取）
-  const sheetBody = $('#sheetBody');
-  const videoUrl = sheetBody.querySelector('#wwVideoUrl');
-  const videoTitle = sheetBody.querySelector('#wwVideoTitle');
-  const videoPlay = sheetBody.querySelector('#wwVideoPlay');
-  const stage = sheetBody.querySelector('#wwVideoStage');
-  const empty = sheetBody.querySelector('#wwVideoEmpty');
+  // ========== 拿到 DOM ==========
+  const sheetBody = $('#sheetBody');  // 全局 $ → document.querySelector
+  const elDiscover = sheetBody.querySelector('#wwDiscover');
+  const elDetail = sheetBody.querySelector('#wwDetail');
+  const elPlay = sheetBody.querySelector('#wwPlay');
+  const elGrid = sheetBody.querySelector('#wwGrid');
+  const elStage = sheetBody.querySelector('#wwStage');
+  const elPlayTitle = sheetBody.querySelector('#wwPlayTitle');
 
-  async function tryPlayUrl() {
-    const url = (videoUrl?.value || '').trim();
-    if (!url) return;
-    const title = (videoTitle?.value || '').trim() || '未命名视频';
-    if (empty) empty.remove();
-    _videoCtl = await videoPlayer.playIn(stage, { url, title }, null);
-    say('好呀，陪你一起看～', 'happy', 3000);
+  // ========== 视图切换 ==========
+  function showView(name) {
+    state.view = name;
+    elDiscover.hidden = name !== 'discover';
+    elDetail.hidden = name !== 'detail';
+    elPlay.hidden = name !== 'playing';
   }
 
-  videoPlay?.addEventListener('click', tryPlayUrl);
-  videoUrl?.addEventListener('keydown', e => { if (e.key === 'Enter') tryPlayUrl(); });
-
-  // URL 自动识别提示
-  const urlHint = sheetBody.querySelector('#wwUrlHint');
-  videoUrl?.addEventListener('input', () => {
-    const u = (videoUrl.value || '').trim();
-    if (!u || !u.startsWith('http')) { urlHint.hidden = true; return; }
-    const isDirect = /\.(mp4|m3u8|flv|webm|ts|mov)(\?|$)/i.test(u);
-    const isEmbed = /\.(html|htm|php|jsp|asp|aspx|do|cgi|shtml)(\?|$|\/)/i.test(u) || !isDirect;
-    if (isDirect) {
-      urlHint.textContent = '✓ 检测到视频直链，原生播放器播';
-      urlHint.className = 'ww-url-hint ww-url-hint-direct';
-      urlHint.hidden = false;
-    } else {
-      urlHint.textContent = '🔍 网页链接，我会尝试挖直链；挖不到就在内部浏览器打开';
-      urlHint.className = 'ww-url-hint ww-url-hint-web';
-      urlHint.hidden = false;
-    }
-  });
-
-  sheetBody.querySelector('#wwResumeLast')?.addEventListener('click', () => {
-    const l = videoPlayer.loadLastVideo();
-    if (!l) return;
-    videoUrl.value = l.url;
-    videoTitle.value = l.title || '';
-    tryPlayUrl();
-  });
-
-  // 片库
-  const libList = sheetBody.querySelector('#wwLibList');
-  function renderLib() {
-    const l = videoPlayer.listLibrary();
-    if (!libList) return;
-    libList.innerHTML = l.items.map(it => `
-      <div class="ww-lib-item" data-id="${it.id}">
-        <div class="ww-lib-play">
-          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-        </div>
-        <div class="ww-lib-info">
-          <div class="ww-lib-title">${videoPlayer.escapeHtml(it.title)}</div>
-          <div class="ww-lib-meta">${new Date(it.addedAt).toLocaleDateString()}</div>
-        </div>
-        <button class="ww-lib-del" data-del="${it.id}" aria-label="删除">×</button>
-      </div>
-    `).join('') || '<p class="ww-empty-hint">片库还是空的。播放视频时点⭐收藏就会存进来。</p>';
+  // ========== 发现页：搜索 ==========
+  // 退出搜索态并回到分类列表；reload=false 时由调用方自己触发加载（切站/切分类）
+  function clearSearch(reload = true) {
+    if (!state.searchKeyword) return;
+    state.searchKeyword = '';
+    const input = sheetBody.querySelector('#wwSearchInput');
+    if (input) input.value = '';
+    const clear = sheetBody.querySelector('#wwSearchClear');
+    if (clear) clear.hidden = true;
+    if (reload) loadDiscoverList();
   }
-  renderLib();
-  libList?.addEventListener('click', async e => {
-    const del = e.target.closest('[data-del]');
-    if (del) {
-      e.stopPropagation();
-      videoPlayer.removeFromLibrary(del.dataset.del);
-      renderLib();
+
+  // 关键词搜索：走每个片源自己的搜索参数（cms 系 ac=videolist&wd，其余本地/端点过滤）
+  async function runSearch() {
+    const input = sheetBody.querySelector('#wwSearchInput');
+    const kw = (input?.value || '').trim();
+    if (!kw) { toast('先输入要搜的片名或关键词'); return; }
+    if (!cmsCfgList.length) {
+      elGrid.innerHTML = '<div class="ww-empty-hint">还没有片源，点「＋片源」添加后才能搜索。</div>';
       return;
     }
-    const item = e.target.closest('.ww-lib-item');
-    if (item) {
-      const l = videoPlayer.listLibrary();
-      const it = l.items.find(x => x.id === item.dataset.id);
-      if (!it) return;
-      switchTab('player');
-      if (empty) empty.remove();
-      _videoCtl = await videoPlayer.playIn(stage, it, null);
-      say('嗯，这个我也想看～', 'happy', 3000);
+    state.searchKeyword = kw;
+    const clear = sheetBody.querySelector('#wwSearchClear');
+    if (clear) clear.hidden = false;
+    const myToken = ++loadToken;
+    elGrid.innerHTML = `<div class="ww-loading">⏳ 正在搜索「${videoPlayer.escapeHtml(kw)}」…</div>`;
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (myToken === loadToken) loadToken++;
+        reject(new Error('timeout'));
+      }, 18000);
+    });
+    // 选中单个片源时只搜它，否则全站搜索
+    const sources = state.siteKey.startsWith('cms:')
+      ? cmsCfgList.filter(s => s.id === state.siteKey.slice(4))
+      : cmsCfgList;
+    try {
+      const results = await Promise.race([
+        cmsSource.search(kw, { limit: 40, sources }),
+        timeoutPromise,
+      ]);
+      clearTimeout(timer);
+      if (myToken !== loadToken) return;
+      let rawList = results.list || [];
+      // 18+ 过滤：搜索不区分分类，直接按开关过滤
+      state.list = cmsSource.filterAdultItems(rawList, cmsCfgList, {
+        filterOn: state.adultFilter,
+      });
+      const failed = results.failed || [];
+      if (!state.list.length) {
+        const hint = state.adultFilter && rawList.length
+          ? `搜索到 ${rawList.length} 条，但 18+ 过滤开关已开启，全部被过滤了。关闭过滤可查看。`
+          : `没搜到「${videoPlayer.escapeHtml(kw)}」${failed.length ? '<br>' + videoPlayer.escapeHtml(failed.join('、')) + ' 暂时不可达' : '，换个关键词或片源试试～'}`;
+        elGrid.innerHTML = `<div class="ww-empty-hint">😢 ${hint}</div>`;
+        return;
+      }
+      renderGrid(`<div class="ww-search-summary">搜索「${videoPlayer.escapeHtml(kw)}」· ${state.list.length} 条结果${failed.length ? ' · ' + videoPlayer.escapeHtml(failed.join('、')) + ' 未响应' : ''}</div>`);
+    } catch (e) {
+      clearTimeout(timer);
+      if (myToken !== loadToken) return;
+      const timedOut = String(e.message || e) === 'timeout';
+      elGrid.innerHTML = `<div class="ww-empty-hint">😢 ${timedOut ? '搜索超时' : '搜索失败：' + videoPlayer.escapeHtml(String(e.message || e))}<br>片源可能不可达，去「＋片源」检查地址。</div>`;
     }
-  });
-
-  // 清空片库
-  sheetBody.querySelector('#wwClearLib')?.addEventListener('click', () => {
-    if (confirm('确定要清空片库里所有视频吗？这个操作不能撤销。')) {
-      videoPlayer.clearLibrary();
-      renderLib();
-      const libTab = sheetBody.querySelector('.wwvt[data-tab="library"]');
-      if (libTab) libTab.textContent = '我的片库 (0)';
-      sheetBody.querySelector('#wwClearLib')?.remove();
-    }
-  });
-
-  // Tabs
-  function switchTab(name) {
-    sheetBody.querySelectorAll('.wwvt').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
-    sheetBody.querySelectorAll('.ww-video-tab-content').forEach(c => c.hidden = c.dataset.content !== name);
   }
-  sheetBody.querySelectorAll('.wwvt').forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
 
-  // 陪伴模式切换
+  sheetBody.querySelector('#wwSearchBtn')?.addEventListener('click', runSearch);
+  sheetBody.querySelector('#wwSearchInput')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); runSearch(); }
+  });
+  sheetBody.querySelector('#wwSearchClear')?.addEventListener('click', () => clearSearch(true));
+
+  // ========== 片源栏：默认两行 + 区域内滑动 + 展开/收起 ==========
+  // 站点 chips 用 flex-wrap 换多行，源多时会把下面卡片网格挤下去。
+  // 折叠态限高但自身可滚：安卓手指纵向滑（含惯性）、Windows 滚轮/触控板都直接可用；
+  // 展开态仍限高内滚，绝不撑开页面。按钮只在内容确实超出可视高度时出现。
+  const sitesEl = sheetBody.querySelector('#wwSites');
+  const sitesWrap = sheetBody.querySelector('#wwSitesWrap');
+  const sitesToggle = sheetBody.querySelector('#wwSitesToggle');
+  let sitesExpanded = false;
+  const siteTotal = cmsCfgList.length;
+  function syncSitesToggle() {
+    if (!sitesEl || !sitesToggle) return;
+    const need = sitesExpanded || sitesEl.scrollHeight > sitesEl.clientHeight + 2;
+    sitesToggle.hidden = !need;
+    sitesToggle.textContent = sitesExpanded
+      ? '▴ 收起片源'
+      : `▾ 展开全部（${siteTotal} 个源）· 可直接上下滑`;
+  }
+  sitesToggle?.addEventListener('click', () => {
+    sitesExpanded = !sitesExpanded;
+    sitesWrap?.classList.toggle('expanded', sitesExpanded);
+    if (!sitesExpanded && sitesEl) sitesEl.scrollTop = 0;
+    syncSitesToggle();
+  });
+  // 选中某个源后保证它在可视区内（从展开态收起、或屏幕旋转/全屏切换后尤其需要）
+  function ensureSiteVisible(btn) {
+    if (!sitesEl || !btn) return;
+    const cr = sitesEl.getBoundingClientRect(), br = btn.getBoundingClientRect();
+    if (br.top < cr.top) sitesEl.scrollTop -= (cr.top - br.top) + 4;
+    else if (br.bottom > cr.bottom) sitesEl.scrollTop += (br.bottom - cr.bottom) + 4;
+  }
+  let sitesRO = null;
+  if (typeof ResizeObserver !== 'undefined' && sitesEl) {
+    sitesRO = new ResizeObserver(() => syncSitesToggle());
+    sitesRO.observe(sitesEl);
+  }
+  requestAnimationFrame(syncSitesToggle);
+
+  // ========== 18+ 过滤开关 ==========
+  function applyAdultFilterUI() {
+    const toggle = sheetBody.querySelector('#wwAdultFilter');
+    const text = sheetBody.querySelector('.ww-af-text');
+    if (toggle) {
+      toggle.classList.toggle('on', state.adultFilter);
+      toggle.setAttribute('aria-checked', state.adultFilter);
+    }
+    if (text) text.textContent = state.adultFilter ? '过滤中' : '已关闭';
+    // 重绘分类 chips（过滤开关变了，18+ 分类是否显示也跟着变）
+    const catsEl = sheetBody.querySelector('#wwCats');
+    if (catsEl) catsEl.innerHTML = renderCatChips();
+  }
+  applyAdultFilterUI();
+  sheetBody.querySelector('#wwAdultFilter')?.addEventListener('click', () => {
+    state.adultFilter = !state.adultFilter;
+    try { localStorage.setItem('wwp-adult-filter', state.adultFilter ? '1' : '0'); } catch {}
+    applyAdultFilterUI();
+    // 切到过滤关闭时如果当前分类是 adult 之外的普通分类，正常 reload（结果里不会有 18+ 内容）
+    // 切到过滤开启时如果当前分类是 adult，需要把分类也切回 movie
+    if (state.adultFilter && state.categoryKey === 'adult') {
+      state.categoryKey = 'movie';
+    }
+    // 清掉当前 siteKey / categoryKey 的缓存，因为过滤状态变了旧缓存无效
+    try {
+      const raw = localStorage.getItem(HALL_CACHE_KEY);
+      if (raw) {
+        const c = JSON.parse(raw);
+        Object.keys(c).forEach(k => { if (k.startsWith(`${state.siteKey}|${state.categoryKey}`)) delete c[k]; });
+        localStorage.setItem(HALL_CACHE_KEY, JSON.stringify(c));
+      }
+    } catch {}
+    loadDiscoverList();
+  });
+
+  // ========== 发现页：站/分类切换 ==========
+  sheetBody.querySelector('#wwSites')?.addEventListener('click', e => {
+    const btn = e.target.closest('.ww-chip');
+    if (!btn || !btn.dataset.site) return;
+    const site = btn.dataset.site;
+    if (site === '__manage__') { openCmsManager(() => reopenVideoPanel()); return; }
+    clearSearch(false);
+    state.siteKey = site;
+    sheetBody.querySelectorAll('#wwSites .ww-chip').forEach(b => b.classList.toggle('on', b === btn));
+    ensureSiteVisible(btn);
+    state.list = [];
+    loadDiscoverList();
+  });
+  sheetBody.querySelector('#wwCats')?.addEventListener('click', e => {
+    const btn = e.target.closest('.ww-chip');
+    if (!btn || !btn.dataset.cat) return;
+    clearSearch(false);
+    state.categoryKey = btn.dataset.cat;
+    sheetBody.querySelectorAll('#wwCats .ww-chip.cat').forEach(b => b.classList.toggle('on', b === btn));
+    state.list = [];
+    loadDiscoverList();
+  });
+
+  // ========== 发现页：加载列表 ==========
+  async function loadDiscoverList() {
+    if (!elGrid) return;
+    const myToken = ++loadToken;
+    // cache key 包含 adultFilter 状态，避免切换过滤后拿到旧缓存
+    const cacheKey = `${state.siteKey}|${state.categoryKey}|af=${state.adultFilter ? 1 : 0}`;
+    const cached = _hallCacheGet(cacheKey);
+    if (cached && cached.length) {
+      state.list = cached;
+      renderGrid();
+      return;
+    }
+    elGrid.innerHTML = '<div class="ww-loading">⏳ 加载中…（片源站较慢，请稍候）</div>';
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (myToken === loadToken) loadToken++;  // 超时后令本次结果失效，迟到结果不再覆盖提示
+        reject(new Error('timeout'));
+      }, 18000);
+    });
+    try {
+      let req;
+      // adult 分类是特殊项：不按 typeId 筛选，而是聚合全部 4 个普通分类再筛出 18+
+      if (state.categoryKey === 'adult') {
+        const normalCats = ['movie', 'tv', 'anime', 'variety'];
+        const sources = state.siteKey.startsWith('cms:')
+          ? cmsCfgList.filter(s => s.id === state.siteKey.slice(4))
+          : cmsCfgList;
+        const settled = await Promise.allSettled(normalCats.map(k =>
+          cmsSource.fetchCategory(k, { limit: 20, sources })
+        ));
+        const merged = { list: [], failed: [] };
+        settled.forEach(r => {
+          if (r.status === 'fulfilled') {
+            merged.list.push(...(r.value.list || []));
+            merged.failed.push(...(r.value.failed || []));
+          }
+        });
+        // adult 分类必须关闭过滤，并且只保留成人条目
+        const filteredList = cmsSource.filterAdultItems(merged.list, cmsCfgList, {
+          filterOn: false, showAdultOnly: true,
+        });
+        req = Promise.resolve({ list: filteredList, failed: merged.failed });
+      } else if (state.siteKey === 'all') {
+        // 只聚合使用者自己配置的片源，程序不内置任何站点
+        req = cmsCfgList.length
+          ? cmsSource.fetchCategory(state.categoryKey, { limit: 40 })
+          : Promise.resolve({ list: [], failed: [] });
+      } else if (state.siteKey.startsWith('cms:')) {
+        const id = state.siteKey.slice(4);
+        const source = cmsCfgList.find(s => s.id === id);
+        req = source
+          ? cmsSource.fetchCategory(state.categoryKey, { limit: 40, sources: [source] })
+          : Promise.resolve({ list: [], failed: [] });
+      } else {
+        req = Promise.resolve({ list: [], failed: [] });
+      }
+      let results = await Promise.race([req, timeoutPromise]);
+      clearTimeout(timer);
+      if (myToken !== loadToken) return;  // 期间用户切换了站点/分类或已超时，丢弃旧结果
+      // 兼容旧版：直接用数组时包成 {list, failed}
+      if (Array.isArray(results)) results = { list: results, failed: results.failed || [] };
+      // 非 adult 分类：按开关过滤 18+ 内容（adult 分类已经在上面 showAdultOnly 过了）
+      let rawList = results.list || [];
+      if (state.categoryKey !== 'adult') {
+        rawList = cmsSource.filterAdultItems(rawList, cmsCfgList, {
+          filterOn: state.adultFilter,
+        });
+      }
+      state.list = rawList;
+      if (state.list.length) {
+        _hallCacheSet(cacheKey, state.list);
+        renderGrid();
+      } else {
+        const failed = results.failed || [];
+        const noSource = cmsCfgList.length === 0 && state.siteKey === 'all';
+        // 如果原请求有数据但被过滤掉，给出友好提示
+        const hasRawButFiltered = state.categoryKey !== 'adult' && results.list.length && !state.list.length;
+        let hint;
+        if (hasRawButFiltered) {
+          hint = `😢 ${videoPlayer.escapeHtml(results.list[0].siteLabel || '片源')} 这个分类里的内容全被 18+ 过滤开关挡了，关闭过滤或切到别的分类试试～`;
+        } else if (state.categoryKey === 'adult') {
+          hint = '😢 暂时没找到 18+ 内容（过滤可能太严，或当前站点确实没有）';
+        } else if (noSource) {
+          hint = '还没有片源，点右上角「＋片源」添加采集接口地址。';
+        } else if (failed.length) {
+          hint = `😢 ${videoPlayer.escapeHtml(failed.join('、'))} 暂时不可达，换个站点试试～`;
+        } else {
+          hint = '😢 这个分类暂时没内容，换一个看看～';
+        }
+        elGrid.innerHTML = `<div class="ww-empty-hint">${hint}</div>`;
+      }
+    } catch (e) {
+      clearTimeout(timer);
+      if (myToken !== loadToken) return;
+      const timedOut = String(e.message || e) === 'timeout';
+      elGrid.innerHTML = `<div class="ww-empty-hint">😢 ${timedOut ? '连接超时' : '加载失败：' + videoPlayer.escapeHtml(String(e.message || e))}<br>片源可能不可达，去「＋片源」检查地址或换个分类看看。</div>`;
+    }
+  }
+
+  function renderGrid(prefix = '') {
+    if (!elGrid) return;
+    if (!state.list.length) {
+      elGrid.innerHTML = '<div class="ww-empty-hint">这个分类暂时没内容，换一个看看～</div>';
+      return;
+    }
+    elGrid.innerHTML = prefix + state.list.map((it, i) => {
+      const poster = it.poster
+        ? `<img class="ww-card-img" src="${videoPlayer.escapeHtml(it.poster)}" loading="lazy" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">`
+        : '';
+      return `
+        <div class="ww-card" data-idx="${i}">
+          <div class="ww-card-poster">
+            ${poster}
+            <div class="ww-card-fallback" ${it.poster ? 'style="display:none"' : ''}>
+              <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="8" y="6" width="32" height="36" rx="3"/><path d="M8 22h32"/><circle cx="34" cy="14" r="2"/></svg>
+            </div>
+            ${it.siteLabel ? `<span class="ww-card-site">${videoPlayer.escapeHtml(it.siteLabel)}</span>` : ''}
+            ${it.meta ? `<span class="ww-card-meta">${videoPlayer.escapeHtml(it.meta)}</span>` : ''}
+          </div>
+          <div class="ww-card-title">${videoPlayer.escapeHtml(it.title)}</div>
+        </div>
+      `;
+    }).join('');
+    elGrid.querySelectorAll('.ww-card').forEach(card => {
+      card.addEventListener('click', () => openDetail(Number(card.dataset.idx)));
+    });
+  }
+
+  // 采集源用伪协议，没有可打开的原站页面；其余走应用内浏览器
+  function openOriginalSite(item) {
+    if (cmsSource.parseCmsUrl(item.playUrl)) { toast('采集源由接口提供，没有可打开的原站页面'); return; }
+    openWebPage(item.playUrl, item.title);
+  }
+
+  // ========== 详情页 ==========
+  async function openDetail(idx) {
+    const item = state.list[idx];
+    if (!item) return;
+    showView('detail');
+    elDetail.innerHTML = `
+      <div class="ww-detail-loading">⏳ 正在加载详情…</div>
+    `;
+    try {
+      let data;
+      const cmsRef = cmsSource.parseCmsUrl(item.playUrl);
+      if (cmsRef) {
+        const source = cmsCfgList.find(s => s.id === cmsRef.sourceId) || cmsSource.loadSources().find(s => s.id === cmsRef.sourceId);
+        if (!source) throw new Error('片源配置已删除');
+        const r = await cmsSource.fetchDetail(source, cmsRef.vodId, { timeout: 15000 });
+        if (!r.info) throw new Error(r.error || '详情为空');
+        data = r.info;
+      } else {
+        const html = await net.getText(item.playUrl, 15000);
+        data = net.parseDetailPage(html, item.playUrl);
+      }
+      state.detail = { item, data };
+      state.activeSourceIdx = 0;
+      renderDetail();
+    } catch (e) {
+      elDetail.innerHTML = `
+        <div class="ww-detail-inner">
+          <button class="ww-btn ghost mini" id="wwDetailBack">← 返回</button>
+          <div class="ww-detail-hero">
+            <div class="ww-detail-hero-poster">
+              ${item.poster ? `<img src="${videoPlayer.escapeHtml(item.poster)}" alt="">` : `<svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="8" y="6" width="32" height="36" rx="3"/></svg>`}
+            </div>
+            <div class="ww-detail-hero-info">
+              <h2>${videoPlayer.escapeHtml(item.title)}</h2>
+              <p class="ww-empty-hint">详情加载失败：${videoPlayer.escapeHtml(String(e.message || e))}</p>
+              <button class="ww-btn primary" id="wwOpenBrowser">🌐 在应用内浏览器打开</button>
+            </div>
+          </div>
+        </div>
+      `;
+      elDetail.querySelector('#wwDetailBack')?.addEventListener('click', () => showView('discover'));
+      elDetail.querySelector('#wwOpenBrowser')?.addEventListener('click', () => openOriginalSite(item));
+    }
+  }
+
+  function renderDetail() {
+    if (!elDetail || !state.detail) return;
+    const { item, data } = state.detail;
+    const sources = data?.sources || [];
+    const activeSource = sources[state.activeSourceIdx];
+    const episodes = activeSource?.episodes || [];
+    const directStreams = data?.streams || [];
+
+    elDetail.innerHTML = `
+      <div class="ww-detail-inner">
+        <div class="ww-detail-nav">
+          <button class="ww-btn ghost mini" id="wwDetailBack">← 返回列表</button>
+          <button class="ww-btn ghost mini" id="wwOpenBrowser">🌐 原站打开</button>
+        </div>
+
+        <div class="ww-detail-hero">
+          <div class="ww-detail-hero-poster">
+            ${item.poster ? `<img src="${videoPlayer.escapeHtml(item.poster)}" alt="" onerror="this.style.display='none'">` : ''}
+            ${!item.poster ? `<svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="8" y="6" width="32" height="36" rx="3"/></svg>` : ''}
+          </div>
+          <div class="ww-detail-hero-info">
+            <h2>${videoPlayer.escapeHtml(item.title)}</h2>
+            ${data?.desc ? `<p class="ww-detail-desc">${videoPlayer.escapeHtml(data.desc)}</p>` : ''}
+            ${data?.year ? `<span class="ww-detail-tag">${data.year}</span>` : ''}
+            ${data?.area ? `<span class="ww-detail-tag">${data.area}</span>` : ''}
+          </div>
+        </div>
+
+        ${directStreams.length ? `
+          <div class="ww-detail-block">
+            <div class="ww-detail-block-title">⚡ 直链（${directStreams.length} 条，点一下就播）</div>
+            <div class="ww-direct-list">
+              ${directStreams.map((u, i) => `
+                <button class="ww-btn ghost mini" data-direct="${videoPlayer.escapeHtml(u)}" title="${videoPlayer.escapeHtml(u)}">
+                  ▶ ${i + 1} · ${/\.(m3u8)/i.test(u) ? 'HLS' : /\.(mp4)/i.test(u) ? 'MP4' : 'LINK'}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        ${sources.length ? `
+          <div class="ww-detail-block">
+            <div class="ww-detail-block-title">🎯 播放源</div>
+            <div class="ww-source-row">
+              ${sources.map((s, i) => `<button class="ww-source-chip ${i === state.activeSourceIdx ? 'on' : ''}" data-source="${i}">${videoPlayer.escapeHtml(s.name)} ${s.episodes?.length || 0}</button>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        ${episodes.length ? `
+          <div class="ww-detail-block">
+            <div class="ww-detail-block-title">📺 ${episodes.length} 集</div>
+            <div class="ww-episode-grid">
+              ${episodes.map((ep, i) => `<button class="ww-episode-btn" data-ep="${i}">${videoPlayer.escapeHtml(ep.name || ('第' + (i + 1) + '集'))}</button>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        ${directStreams.length === 0 && sources.length === 0 && !data?.iframeUrl ? `
+          <div class="ww-empty-hint">😢 没挖到播放源。试试上面的「原站打开」，在内部浏览器里看。</div>
+        ` : ''}
+
+        ${data?.iframeUrl ? `
+          <div class="ww-detail-block">
+            <button class="ww-btn" data-iframe="${videoPlayer.escapeHtml(data.iframeUrl)}">用播放器打开原站 iframe</button>
+          </div>
+        ` : ''}
+      </div>
+    `;
+
+    // 返回 / 原站打开
+    elDetail.querySelector('#wwDetailBack')?.addEventListener('click', () => showView('discover'));
+    elDetail.querySelector('#wwOpenBrowser')?.addEventListener('click', () => openOriginalSite(item));
+
+    // 播放源切换
+    elDetail.querySelectorAll('.ww-source-chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.activeSourceIdx = Number(btn.dataset.source);
+        renderDetail();
+      });
+    });
+
+    // 直链 → 播放
+    elDetail.querySelectorAll('[data-direct]').forEach(btn => {
+      btn.addEventListener('click', () => playUrl(btn.dataset.direct, item.title));
+    });
+
+    // 剧集 → 挖直链 → 播放
+    elDetail.querySelectorAll('.ww-episode-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const ep = episodes[Number(btn.dataset.ep)];
+        if (!ep) return;
+        await playEpisode(ep, item.title);
+      });
+    });
+
+    // iframe → 播放
+    elDetail.querySelectorAll('[data-iframe]').forEach(btn => {
+      btn.addEventListener('click', () => playUrl(btn.dataset.iframe, item.title));
+    });
+  }
+
+  // ========== 播放 ==========
+  function playUrl(url, title) {
+    state.currentPlayUrl = url;
+    state.currentPlayTitle = title || '未命名';
+    elPlayTitle.textContent = state.currentPlayTitle;
+    showView('playing');
+    _videoCtl = videoPlayer.playIn(elStage, { url, title: state.currentPlayTitle }, null);
+    say('好呀～陪你看～', 'happy', 2000);
+  }
+
+  async function playEpisode(ep, seriesTitle) {
+    const label = seriesTitle + ' - ' + (ep.name || '');
+    // 采集源的剧集地址本身就是 m3u8/mp4 直链，直接播
+    if (/\.(m3u8|mp4|m4v)(\?|$)/i.test(ep.url)) { playUrl(ep.url, label); return; }
+    const streams = state.detail?.data?.streams || [];
+    if (streams.length) { playUrl(streams[0], label); return; }
+    try {
+      const html = await net.getText(ep.url, 12000);
+      // 过滤广告域名（来自 TVBox 配置 ads 段）：详情页常混进广告直链
+      const found = cmsSource.filterAdUrls(net.extractStreamUrls(html), cmsSource.loadAdDomains());
+      if (found.length) playUrl(found[0], label);
+      else playUrl(ep.url, label);
+    } catch {
+      playUrl(ep.url, label);
+    }
+  }
+
+  // 返回详情
+  sheetBody.querySelector('#wwPlayBack')?.addEventListener('click', () => {
+    videoPlayer.stop();
+    if (_videoCtl) { try { _videoCtl.stop(); } catch {} _videoCtl = null; }
+    showView('detail');
+  });
+
+  // ========== 全屏 / 退出全屏（应用内沉浸，不进系统 Fullscreen） ==========
+  // 参照游戏预览/远程画面的既有做法：只加 class 铺满，退出入口始终保留在 ww-topbar，
+  // 另外支持 Esc 与安卓返回键；不走 requestFullscreen，避免 WebView/Electron 上盖住退出按钮。
+  const sheetEl = $('#sheet');
+  const fsBtn = sheetBody.querySelector('#wwFsBtn');
+  let isFullscreen = false;
+  function setFullscreen(on) {
+    isFullscreen = !!on;
+    sheetEl.classList.toggle('ww-video-fs', isFullscreen);
+    document.body.classList.toggle('ww-video-fs-open', isFullscreen);
+    if (fsBtn) {
+      fsBtn.textContent = isFullscreen ? '⛶ 退出全屏' : '⛶ 全屏';
+      fsBtn.title = isFullscreen ? '退出全屏（Esc / 返回键）' : '全屏（Esc / 返回键可退出）';
+    }
+  }
+  fsBtn?.addEventListener('click', () => setFullscreen(!isFullscreen));
+  const onFsKey = (e) => {
+    if (e.key === 'Escape' && isFullscreen) { e.preventDefault(); setFullscreen(false); }
+  };
+  document.addEventListener('keydown', onFsKey);
+  // 安卓返回键 / 浏览器后退：沉浸全屏时先退出全屏，不直接关掉看片
+  _sheetBackHandler = () => {
+    if (!isFullscreen) return false;
+    setFullscreen(false);
+    return true;
+  };
+  _wwVideoFsCleanup = () => {
+    document.removeEventListener('keydown', onFsKey);
+    if (sitesRO) { try { sitesRO.disconnect(); } catch {} sitesRO = null; }
+    setFullscreen(false);
+  };
+
+  // ========== 陪伴模式切换 ==========
   sheetBody.querySelectorAll('.ww-cb').forEach(btn => btn.addEventListener('click', () => {
     sheetBody.querySelectorAll('.ww-cb').forEach(b => b.classList.remove('on'));
     btn.classList.add('on');
-    const mode = btn.dataset.mode;
-    videoPlayer.setCompanionMode(mode);
-    const hintMap = { silent: '只回应不主动开话题', chatty: '主动聊但不剧透', spoiler: '可以剧透剧情/反转' };
-    sheetBody.querySelector('#wwCbHint').textContent = hintMap[mode] || '';
-    say('好呀～以后陪你看片就是' + btn.textContent.trim() + '模式啦！', 'happy', 2500);
+    videoPlayer.setCompanionMode(btn.dataset.mode);
   }));
 
-  // 关闭时停播
+  // ========== 关闭 sheet ==========
   const origClose = $('#sheetClose').onclick;
   $('#sheetClose').onclick = () => {
     videoPlayer.stop();
@@ -4165,12 +4894,447 @@ function openVideoPanel() {
     closeSheet();
   };
 
-  // 默认尝试恢复上次
-  if (last) {
-    videoUrl.value = last.url;
-    videoTitle.value = last.title || '';
-    setTimeout(tryPlayUrl, 200);
+  // ========== 启动 ==========
+  loadDiscoverList();
+}
+
+// 关闭当前 sheet 后重新打开发现页（片源变更后刷新站点栏）
+function reopenVideoPanel() {
+  try { videoPlayer.stop(); } catch {}
+  if (_videoCtl) { try { _videoCtl.stop(); } catch {} _videoCtl = null; }
+  closeSheet();
+  setTimeout(() => openVideoPanel(), 60);
+}
+
+// ========== 片源管理：用户自行填写采集接口地址 ==========
+function openCmsManager(onBack) {
+  const esc = videoPlayer.escapeHtml;
+  // 最近一次导入的 TVBox 配置摘要（render 会重绘面板，状态需保留在闭包里）
+  let cmsTvboxState = null;
+  // 解析桥地址：render 会重绘面板，手动填过的地址不能丢；同时持久化到本地，重开面板也能记住
+  let cmsBridgeUrlCache = cmsBridgeUi.loadBridgeUrl();
+  const typeOptions = (sel, allowAuto) =>
+    (allowAuto ? `<option value="auto"${sel === 'auto' ? ' selected' : ''}>自动识别格式</option>` : '')
+    + cmsSource.SOURCE_TYPES.map(t => `<option value="${t.key}"${sel === t.key ? ' selected' : ''}>${esc(t.label)}</option>`).join('');
+  // 检测结果文案：t 为上次检测时间戳时附带「xx 前」提示（回显上次结果用）
+  const timeAgo = (t) => {
+    const d = Date.now() - Number(t || 0);
+    if (d < 60e3) return '刚刚';
+    if (d < 3600e3) return `${Math.floor(d / 60e3)} 分钟前`;
+    if (d < 86400e3) return `${Math.floor(d / 3600e3)} 小时前`;
+    return `${Math.floor(d / 86400e3)} 天前`;
+  };
+  const probeText = (r, t, id) => {
+    const h = cmsSource.getSourceHealth(id || r.id);
+    const cool = h.cooling ? ` · 冷却中 ${Math.max(1, Math.ceil((h.cooldownUntil - Date.now()) / 1000))}s` : '';
+    const health = `健康分 ${h.score}${cool}`;
+    const base = r.ok
+      ? `✅ 连通 · ${r.count} 条 · ${r.latency}ms · ${health}`
+      : `❌ 失败：${r.error || '无数据'} · ${health}（请检查地址是否正确、是否可访问）`;
+    return t ? `${base}（${timeAgo(t)}检测）` : base;
+  };
+  function render() {
+    const sources = cmsSource.loadSources();
+    const body = `
+      <div class="ww-cms-mgr">
+        <div class="ww-cms-head">
+          <button class="ww-btn ghost mini" id="cmsBack">← 返回看片</button>
+          <span class="ww-cms-title">片源管理</span>
+        </div>
+        <p class="ww-cms-tip">地址由你自己填写和管理，程序只做通用协议解析与展示，不内置、不提供任何站点地址。支持 5 种格式：苹果CMS JSON / 苹果CMS XML / 自定义聚合 JSON / M3U 直链片单 / 外部解析桥（自建服务承接 spider 插件，本程序不执行插件）。</p>
+
+        <div class="ww-cms-add">
+          <input id="cmsName" class="ww-cms-input" type="text" maxlength="30" placeholder="名称，如：我的源">
+          <input id="cmsApi" class="ww-cms-input" type="text" placeholder="片源地址（接口 / JSON / M3U / 解析桥）">
+          <select id="cmsType" class="ww-cms-input ww-cms-select">${typeOptions('auto', true)}</select>
+          <button class="ww-btn primary mini" id="cmsAdd">添加</button>
+        </div>
+
+        <div class="ww-cms-sub">
+          <div class="ww-cms-sub-title">从清单 URL 批量导入</div>
+          <div class="ww-cms-sub-row">
+            <input id="cmsSubUrl" class="ww-cms-input" type="text" placeholder="粘贴清单 JSON 地址（如 .../resources.json）">
+            <button class="ww-btn ghost mini" id="cmsSubDo">导入清单</button>
+          </div>
+          <div class="ww-cms-sub-hint">自动识别清单里的片源地址并推断格式批量添加，已存在的会跳过；爬虫插件类条目需改用「外部解析桥」自行接入。</div>
+          <div id="cmsTvboxBox" class="ww-cms-sub-hint"></div>
+        </div>
+
+        <div class="ww-cms-sub" id="cmsBridgeBox">
+          <div class="ww-cms-sub-title">解析桥（电脑端自建服务，手机连电脑取源）</div>
+          <div class="ww-cms-sub-row">
+            <input id="cmsBridgeUrl" class="ww-cms-input" type="text" value="${esc(cmsBridgeUrlCache)}" placeholder="桥服务地址，如 http://192.168.1.10:8899">
+            <button class="ww-btn ghost mini" id="cmsBridgeToggle" hidden>启动桥服务</button>
+            <button class="ww-btn ghost mini" id="cmsBridgeTest">测试</button>
+          </div>
+          <div class="ww-cms-sub-hint" id="cmsBridgeHint">桥服务跑在电脑上时，这里填电脑的局域网地址。桌面端可直接点「启动桥服务」；桥启动后，下面的站点可一键「添加为片源」。</div>
+          <div id="cmsBridgeSites" class="ww-cms-sub-hint"></div>
+          <div id="cmsPluginBox" class="ww-cms-sub-hint"></div>
+        </div>
+
+        <div class="ww-cms-list" id="cmsList">
+          ${sources.length ? sources.map(s => {
+            const saved = cmsSource.loadProbeResults()[s.id];
+            return `
+            <div class="ww-cms-item" data-id="${esc(s.id)}">
+              <div class="ww-cms-item-main">
+                <div class="ww-cms-item-row">
+                  <label class="ww-cms-toggle">
+                    <input type="checkbox" data-act="toggle" ${s.enabled !== false ? 'checked' : ''}>
+                    <span class="ww-cms-name">${esc(s.name)}</span>
+                  </label>
+                  <label class="ww-cms-adult-mark" title="勾选后这个源整体视为 18+ 内容，过滤开关开启时会被整个屏蔽">
+                    <input type="checkbox" data-act="adult" ${s.isAdult ? 'checked' : ''}>
+                    <span>🔞 成人源</span>
+                  </label>
+                </div>
+                <div class="ww-cms-url">${esc(s.api)}</div>
+                <div class="ww-cms-type-row">格式：<select class="ww-cms-input ww-cms-select ww-cms-select-mini" data-act="type">${typeOptions(cmsSource.normalizeType(s.type), false)}</select></div>
+              </div>
+              <div class="ww-cms-item-ops">
+                <button class="ww-btn ghost mini" data-act="probe">测连通</button>
+                <button class="ww-btn ghost mini" data-act="reset">重置健康</button>
+                <button class="ww-btn ghost mini" data-act="rename">改名</button>
+                <button class="ww-btn ghost mini danger" data-act="del">删除</button>
+              </div>
+              <div class="ww-cms-probe" ${saved ? '' : 'hidden'}>${saved ? esc(probeText(saved, saved.time, s.id)) : ''}</div>
+            </div>
+          `; }).join('') : '<div class="ww-empty-hint">还没有片源。在上面填入名称与采集接口地址即可添加。</div>'}
+        </div>
+
+        <div class="ww-cms-footer">
+          <button class="ww-btn ghost mini" id="cmsProbeAll">全部测连通</button>
+          <button class="ww-btn ghost mini" id="cmsExport">导出</button>
+          <button class="ww-btn ghost mini" id="cmsImport">导入</button>
+          <textarea id="cmsImportBox" class="ww-cms-import" placeholder="粘贴以前导出的 JSON 后点导入" hidden></textarea>
+          <button class="ww-btn ghost mini" id="cmsImportDo" hidden>确认导入</button>
+        </div>
+        <div class="ww-cms-msg" id="cmsMsg"></div>
+      </div>
+    `;
+    openSheet('片源管理', body, 'cms-manager-sheet full-sheet');
+    const sb = $('#sheetBody');
+    const msg = (t) => { const el = sb.querySelector('#cmsMsg'); if (el) el.textContent = t || ''; };
+
+    // TVBox 配置摘要区：导入后展示识别结果，并提供「加为片单源」。
+    // render() 会重建 sb，所以每次都要重新渲染并重新绑定事件。
+    const renderTvboxBox = () => {
+      const tvBox = sb.querySelector('#cmsTvboxBox');
+      const tv = cmsTvboxState;
+      if (!tvBox) return;
+      if (!tv || !tv.ok) { tvBox.innerHTML = ''; return; }
+      const bits = [];
+      if (tv.headers.length) bits.push(`已应用 ${tv.headers.length} 条站点专用请求头`);
+      if (tv.ads.length) bits.push(`已应用 ${tv.ads.length} 个广告域名过滤`);
+      if (tv.plugins.length) bits.push(`${tv.plugins.length} 个爬虫插件源（需解析桥）`);
+      if (tv.parses.length) bits.push(`${tv.parses.length} 个解析接口`);
+      if (tv.spider) bits.push('含加密 spider 插件（本程序不执行插件）');
+      const liveRows = tv.lives.map((l, i) => `
+        <div class="ww-cms-item-row">
+          <span class="ww-cms-name">${esc(l.name)}</span>
+          <span class="ww-cms-url">${esc(l.url)}</span>
+          <button class="ww-btn ghost mini" data-act="addlive" data-live-idx="${i}">加为片单源</button>
+        </div>`).join('');
+      tvBox.innerHTML = (bits.length
+        ? `<div class="ww-cms-sub-title">识别为 TVBox 配置</div><div class="ww-cms-sub-hint">${esc(bits.join('；'))}</div>`
+        : '')
+        + (tv.lives.length
+          ? `<div class="ww-cms-sub-title">直播清单（${tv.lives.length}）</div><div class="ww-cms-sub-hint">M3U 直播地址，可加成片单源</div>${liveRows}`
+          : '');
+      tvBox.querySelectorAll('[data-act="addlive"]').forEach(b => {
+        b.addEventListener('click', () => {
+          const idx = Number(b.dataset.liveIdx);
+          const l = tv.lives[idx];
+          if (!l) return;
+          const rr = cmsSource.addSource(l.name, l.url, { type: 'm3u' });
+          if (rr.ok) { msg(`已添加直播片单源：${l.name}`); render(); }
+          else msg(rr.error || '添加失败');
+        });
+      });
+    };
+    renderTvboxBox();
+    // 用 dataset.id 找结果框，避免把 id 直接拼进选择器（id 可能含特殊字符）
+    const probeBoxFor = (id) => {
+      const item = Array.from(sb.querySelectorAll('.ww-cms-item')).find(el => el.dataset.id === id);
+      return item ? item.querySelector('.ww-cms-probe') : null;
+    };
+
+    const goBack = () => { if (typeof onBack === 'function') onBack(); else closeSheet(); };
+    sb.querySelector('#cmsBack')?.addEventListener('click', goBack);
+    $('#sheetClose').onclick = goBack;
+
+    sb.querySelector('#cmsAdd')?.addEventListener('click', () => {
+      const name = sb.querySelector('#cmsName').value;
+      const api = sb.querySelector('#cmsApi').value;
+      const type = sb.querySelector('#cmsType')?.value || 'auto';
+      const r = cmsSource.addSource(name, api, { type });
+      if (!r.ok) return msg(r.error || '添加失败');
+      msg('已添加：' + r.source.name);
+      render();
+    });
+
+    sb.querySelector('#cmsSubDo')?.addEventListener('click', async (e) => {
+      const input = sb.querySelector('#cmsSubUrl');
+      const url = (input && input.value || '').trim();
+      if (!url) return msg('请先填入清单 URL');
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      msg('⏳ 正在拉取清单…');
+      try {
+        const r = await cmsSource.fetchSubscription(url, { timeout: 20000 });
+        // 清单里的爬虫插件源（csp_XXX）本程序无法直接消费，先存下来，
+        // 供用户在「解析桥」区块里挂到电脑端自建桥上。
+        if (r.plugins && r.plugins.length) cmsBridgeUi.saveDetectedPlugins(r.plugins);
+        // TVBox 配置：headers / ads 已自动写入本地配置，这里展示摘要并让用户决定是否加直播源
+        const tv = r.tvbox;
+        if (tv && tv.ok) cmsTvboxState = tv;
+        msg(r.ok
+          ? `清单导入完成：找到 ${r.total} 个，新增 ${r.added} 个，跳过 ${r.skipped} 个（已存在）`
+            + (r.unsupported ? `；另有 ${r.unsupported} 个爬虫插件源需外部解析桥，已跳过` : '')
+          : (r.error || '导入失败'));
+        if (r.ok) { if (input) input.value = ''; render(); }
+        // render() 会重建面板，TVBox 摘要要在之后补画
+        renderTvboxBox();
+      } finally { btn.disabled = false; }
+    });
+
+    // ---------- 解析桥区块：电脑端服务 ↔ 手机端片源 ----------
+    const bridgeUrlInput = sb.querySelector('#cmsBridgeUrl');
+    const bridgeSitesBox = sb.querySelector('#cmsBridgeSites');
+    const bridgeHint = sb.querySelector('#cmsBridgeHint');
+    const bridgeToggleBtn = sb.querySelector('#cmsBridgeToggle');
+    const pluginBox = sb.querySelector('#cmsPluginBox');
+    let bridgeRunning = false;
+    let bridgeOnDesktop = false;
+    bridgeUrlInput?.addEventListener('input', () => {
+      cmsBridgeUrlCache = bridgeUrlInput.value;
+      cmsBridgeUi.saveBridgeUrl(cmsBridgeUrlCache);
+    });
+
+    const setBridgeState = (st) => {
+      bridgeOnDesktop = !!st;
+      if (!bridgeToggleBtn) return;
+      bridgeToggleBtn.hidden = !bridgeOnDesktop;
+      if (!st) return;
+      bridgeRunning = !!st.running;
+      bridgeToggleBtn.textContent = bridgeRunning ? '停止桥服务' : '启动桥服务';
+      const url = (st.urls && st.urls[0]) || (st.port ? `http://127.0.0.1:${st.port}` : '');
+      if (bridgeRunning && url && bridgeUrlInput && !bridgeUrlInput.value) {
+        bridgeUrlInput.value = url;
+        cmsBridgeUrlCache = url;
+        cmsBridgeUi.saveBridgeUrl(url);
+      }
+      bridgeHint.textContent = bridgeRunning
+        ? `桥服务运行中（${st.siteCount || 0} 个站点）。手机端片源地址填：${url}/site/<站点key>/`
+        : '桥服务未启动。点「启动桥服务」即可在电脑上开启；手机连同一 Wi-Fi 后填电脑的局域网地址。';
+    };
+
+    const renderBridgeSites = (j) => {
+      const sites = Array.isArray(j && j.sites) ? j.sites : [];
+      bridgeSitesBox.innerHTML = `<div class="ww-cms-sub-title">桥上站点（${sites.length}）</div>`
+        + (sites.length
+          ? sites.map(s => `
+            <div class="ww-cms-item-row" data-bridge-key="${esc(s.key)}" data-bridge-name="${esc(s.name)}">
+              <span class="ww-cms-name">${esc(s.name)}</span>
+              <span class="ww-cms-url">${esc(s.key)}</span>
+              <button class="ww-btn ghost mini" data-act="add-bridge">添加为片源</button>
+            </div>`).join('')
+          : '<div class="ww-cms-sub-hint">桥上还没有站点，请检查 cms-bridge-sites.json。</div>');
+      bridgeSitesBox.querySelectorAll('[data-act="add-bridge"]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('[data-bridge-key]');
+          const key = row?.dataset.bridgeKey || '';
+          const name = row?.dataset.bridgeName || key;
+          const base = (bridgeUrlInput?.value || '').trim();
+          if (!base) return msg('请先填入桥服务地址');
+          const r = cmsSource.addSource(name, cmsBridgeUi.bridgeSiteUrl(base, key), { type: 'bridge' });
+          if (r.ok) {
+            cmsBridgeUrlCache = base;
+            cmsBridgeUi.saveBridgeUrl(base);
+            render();
+            msg(`已添加片源：${name}`);
+          } else if (r.error === '这个地址已经加过了') {
+            msg('这个片源已经加过了');
+            btn.disabled = true;
+            btn.textContent = '已添加';
+          } else {
+            msg(r.error || '添加失败');
+          }
+        });
+      });
+    };
+
+    const renderPlugins = () => {
+      const plugins = cmsBridgeUi.loadDetectedPlugins();
+      if (!plugins.length) { pluginBox.innerHTML = ''; return; }
+      const rows = plugins.slice(0, 40).map(p => `
+        <div class="ww-cms-item-row" data-plugin-key="${esc(p.key)}">
+          <span class="ww-cms-name">${esc(p.name)}</span>
+          <span class="ww-cms-url">${esc(p.api)}</span>
+          <button class="ww-btn ghost mini" data-act="attach">挂到解析桥</button>
+        </div>`).join('');
+      pluginBox.innerHTML = `<div class="ww-cms-sub-title">清单里的爬虫插件源（${plugins.length}）</div>`
+        + `<div class="ww-cms-sub-hint">这些是插件标识，本程序不执行插件。若电脑端桥上已有对应站点，填好桥地址后可逐个挂载。</div>`
+        + rows;
+      pluginBox.querySelectorAll('[data-act="attach"]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const key = btn.closest('[data-plugin-key]')?.dataset.pluginKey || '';
+          const base = (bridgeUrlInput?.value || '').trim();
+          if (!base) return msg('请先填入桥服务地址');
+          const pl = cmsBridgeUi.loadDetectedPlugins().find(p => p.key === key);
+          const r = cmsBridgeUi.attachPluginsToBridge(base, pl ? [pl] : [], (n, api, opts) => cmsSource.addSource(n, api, opts));
+          if (r.ok && r.added) { msg(`已挂载：${pl?.name || key}`); render(); }
+          else msg(r.failed?.[0]?.error || '挂载失败');
+        });
+      });
+    };
+
+    let bridgeRefreshSeq = 0;
+    const refreshBridgeSites = async () => {
+      const base = (bridgeUrlInput?.value || '').trim();
+      const seq = ++bridgeRefreshSeq;
+      if (!base) { bridgeSitesBox.innerHTML = ''; return; }
+      bridgeSitesBox.innerHTML = '⏳ 正在读取桥上的站点…';
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch {} }, 8000) : null;
+      try {
+        const res = await fetch(base.replace(/\/+$/, '') + '/v1/health', ctl ? { signal: ctl.signal, cache: 'no-store' } : { cache: 'no-store' });
+        const j = await res.json();
+        if (!j || !j.ok || !Array.isArray(j.sites)) throw new Error('桥服务未响应或格式不对');
+        if (seq !== bridgeRefreshSeq) return;
+        cmsBridgeUrlCache = base;
+        cmsBridgeUi.saveBridgeUrl(base);
+        renderBridgeSites(j);
+      } catch (e) {
+        if (seq !== bridgeRefreshSeq) return;
+        const aborted = e && (e.name === 'AbortError' || String(e).includes('AbortError'));
+        bridgeSitesBox.innerHTML = `❌ 连不上：${esc(aborted ? '连接超时，请检查电脑桥服务、同一 Wi-Fi 和防火墙' : String(e && e.message || e))}`;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    sb.querySelector('#cmsBridgeTest')?.addEventListener('click', async () => {
+      await refreshBridgeSites();
+    });
+
+    bridgeToggleBtn?.addEventListener('click', async () => {
+      if (!bridgeOnDesktop) return;
+      bridgeToggleBtn.disabled = true;
+      try {
+        const r = await cmsBridgeUi.bridgeToggle(bridgeRunning);
+        if (!r || r.ok === false) {
+          msg('操作失败：' + (r?.error || '未知错误'));
+          return;
+        }
+        setBridgeState(r);
+        if (r.running) {
+          await refreshBridgeSites();
+          msg(`桥服务已启动：${r.siteCount || 0} 个站点`);
+        } else {
+          bridgeSitesBox.innerHTML = '';
+          msg('桥服务已停止');
+        }
+      } finally {
+        bridgeToggleBtn.disabled = false;
+      }
+    });
+
+    // 桌面端：自动带出电脑的桥地址（手机端填这个地址）
+    (async () => {
+      const st = await cmsBridgeUi.bridgeStatus();
+      if (!st) return;
+      setBridgeState(st);
+      if (st.running) await refreshBridgeSites();
+    })();
+
+    renderPlugins();
+
+    sb.querySelectorAll('.ww-cms-item').forEach(item => {
+      const id = item.dataset.id;
+      const probeBox = item.querySelector('.ww-cms-probe');
+      const runProbe = async () => {
+        const src = cmsSource.loadSources().find(s => s.id === id);
+        if (!src) return;
+        probeBox.hidden = false;
+        probeBox.textContent = '⏳ 检测中…';
+        const r = await cmsSource.probeSource(src, { timeout: 10000 });
+        cmsSource.saveProbeResult(r);
+        probeBox.textContent = probeText(r);
+      };
+      item.querySelector('select[data-act="type"]')?.addEventListener('change', e => {
+        const key = e.target.value;
+        cmsSource.updateSource(id, { type: key });
+        msg('格式已改为：' + (cmsSource.SOURCE_TYPES.find(t => t.key === key)?.label || key));
+      });
+      item.querySelectorAll('[data-act]:not(select)').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const act = btn.dataset.act;
+          if (act === 'toggle') { cmsSource.setSourceEnabled(id, btn.checked); msg(btn.checked ? '已启用' : '已停用'); }
+          else if (act === 'adult') { cmsSource.setSourceAdult(id, btn.checked); msg(btn.checked ? '已标记为成人源（18+ 过滤开启时会整体屏蔽）' : '已取消成人源标记'); }
+          else if (act === 'probe') runProbe();
+          else if (act === 'reset') { cmsSource.resetSourceHealth(id); msg('健康状态已重置，可以重新使用这个源'); render(); }
+          else if (act === 'del') { if (confirm('确定删除这个片源？')) { cmsSource.removeSource(id); cmsSource.clearProbeResult(id); render(); } }
+          else if (act === 'rename') {
+            const src = cmsSource.loadSources().find(s => s.id === id);
+            const v = prompt('新名称：', src ? src.name : '');
+            if (v && v.trim()) { cmsSource.updateSource(id, { name: v.trim() }); render(); }
+          }
+        });
+      });
+    });
+
+    sb.querySelector('#cmsProbeAll')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (btn.disabled) return;
+      const total = cmsSource.loadSources().filter(s => s.enabled !== false).length;
+      if (!total) return msg('还没有已启用的片源');
+      const label = btn.textContent;
+      btn.disabled = true;
+      try {
+        const rs = await cmsSource.probeAll({
+          timeout: 10000,
+          concurrency: 6,
+          onResult: (r, done, all) => {
+            cmsSource.saveProbeResult(r);
+            const box = probeBoxFor(r.id);
+            if (box) { box.hidden = false; box.textContent = probeText(r); }
+            btn.textContent = `⏳ ${done}/${all}`;
+            msg(`⏳ 正在检测全部片源… ${done}/${all}`);
+          },
+        });
+        const ok = rs.filter(r => r.ok).length;
+        msg(`检测完成：${ok}/${rs.length} 个可用` + (ok < rs.length ? '；失败原因见各片源下方' : ''));
+        // 关键：这里不能调 render()，openSheet 会重建 #sheetBody，
+        // 把刚写进去的逐项结果和这条汇总消息一起清空，表现为「点了一键全测没反应」
+      } catch (err) {
+        msg('检测失败：' + String(err && err.message || err));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    });
+    sb.querySelector('#cmsExport')?.addEventListener('click', () => {
+      const text = cmsSource.exportSources();
+      const box = sb.querySelector('#cmsImportBox');
+      box.hidden = false; box.value = text; box.select();
+      msg('已生成配置 JSON，可复制保存。');
+    });
+    sb.querySelector('#cmsImport')?.addEventListener('click', () => {
+      const box = sb.querySelector('#cmsImportBox');
+      box.hidden = false;
+      const doBtn = sb.querySelector('#cmsImportDo');
+      doBtn.hidden = false;
+      doBtn.onclick = () => {
+        const r = cmsSource.importSources(box.value);
+        msg(r.ok
+          ? `已导入 ${r.count} 个片源` + (r.unsupported ? `；另有 ${r.unsupported} 个爬虫插件源不是采集接口，本程序不支持，已跳过` : '')
+          : (r.error || '导入失败'));
+        if (r.ok) render();
+      };
+    });
   }
+  render();
 }
 
 // ---------- mini ----------
@@ -4430,26 +5594,28 @@ function tickTopBar() {
   const d = new Date();
   const h = d.getHours();
 
-  // 1) 主信息：媒体陪伴优先
+  // 1) 主信息：本机媒体 > 远端媒体（对方设备正在看/听） > 天气 > 问候
   const cur = mediaWatch.currentMediaState();
+  const remote = mediaWatch.remoteMediaState();
   const topMain = $('#topMain');
   if (topMain) {
+    let label = '', icon = '', hasMedia = false;
     if (cur && cur.active && cur.media && cur.media.state === 'playing') {
-      const m = cur.media;
-      const icon = m.kind === 'video' ? '▶' : '♪';
-      const trimTitle = String(m.title || '').trim();
-      if (trimTitle) {
-        topMain.textContent = `${icon} ${trimTitle}`;
-      } else {
-        topMain.textContent = m.kind === 'video' ? '▶ 正在看视频' : '♪ 正在播放';
-      }
+      hasMedia = true;
+      icon = cur.media.kind === 'video' ? '▶' : '♪';
+      label = String(cur.media.title || '').trim();
+    } else if (remote && remote.active && remote.media && remote.media.state === 'playing') {
+      hasMedia = true;
+      icon = '📱';
+      label = String(remote.media.title || '').trim();
+    }
+    if (hasMedia) {
+      topMain.textContent = label ? `${icon} ${label}` : `${icon} 正在播放`;
     } else if (lastWeatherData) {
-      // 2) 兜底：天气
       const temp = Math.round(Number(lastWeatherData.temp) * 10) / 10;
       const wd = wxApi.weatherDesc(lastWeatherData.code);
       topMain.textContent = `${wd.icon || ''} ${temp}℃`.trim();
     } else {
-      // 3) 再兜底：时段问候
       topMain.textContent = slotGreeting(h);
     }
   }
@@ -4459,11 +5625,10 @@ function tickTopBar() {
   if (subLine) {
     const w = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
     const dateStr = `${d.getMonth() + 1}月${d.getDate()}日 周${w}`;
-    const cur2 = mediaWatch.currentMediaState();
-    const hasMedia = !!(cur2 && cur2.active && cur2.media && cur2.media.state === 'playing');
+    const localPlaying = !!(cur && cur.active && cur.media && cur.media.state === 'playing');
+    const remotePlaying = !!(remote && remote.active && remote.media && remote.media.state === 'playing');
     const hasWeather = !!lastWeatherData;
-    if (hasMedia) {
-      // 有媒体时：副信息 = 时段问候 + 日期 + 位置（如果有天气数据）
+    if (localPlaying || remotePlaying) {
       const greet = slotGreeting(h);
       if (hasWeather && lastWeatherData.city) {
         subLine.textContent = `${greet} · ${dateStr} · ${lastWeatherData.city}`;
@@ -4471,13 +5636,11 @@ function tickTopBar() {
         subLine.textContent = `${greet} · ${dateStr}`;
       }
     } else if (hasWeather) {
-      // 无媒体有天气：副信息 = 时段问候 + 日期 + 地区 + 天气描述
       const place = lastWeatherData.city ? lastWeatherData.city : '当前位置';
       const wd = wxApi.weatherDesc(lastWeatherData.code);
       const greet = slotGreeting(h);
       subLine.textContent = `${greet} · ${dateStr} · ${place} · ${wd.text || ''}`.replace(/ · $/, '');
     } else {
-      // 都没有：副信息 = 日期
       subLine.textContent = dateStr;
     }
   }
@@ -4756,6 +5919,25 @@ async function boot() {
     window.addEventListener('resize', setVv);
   })();
 
+  // 安卓 edge-to-edge 下没有刘海时 env(safe-area-inset-top) 可能返回 0，
+  // 顶栏/弹层/查看器/图片预览会把关闭按钮顶进系统状态栏触摸区。用原生状态栏高度兜底。
+  (function initNativeSafeTop() {
+    const apply = () => {
+      try {
+        const nb = window.WanwanNative;
+        if (!nb || typeof nb.statusBarHeightDp !== 'function') return;
+        const h = Number(nb.statusBarHeightDp());
+        if (Number.isFinite(h) && h > 0) {
+          document.documentElement.style.setProperty('--ww-safe-top', h + 'px');
+          scheduleHomeMeasure(true);
+        }
+      } catch {}
+    };
+    apply();
+    setTimeout(apply, 300);
+    window.addEventListener('resize', apply, { passive: true });
+  })();
+
   await loadPortraits2D();
   // 恢复待确认的换装/换场景提案（重开聊天后按钮还在）
   const savedProp = store.get('proposal', null);
@@ -4781,6 +5963,11 @@ async function boot() {
   $('#pet').addEventListener('a2d-layout', () => scheduleHomeMeasure(true));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleHomeMeasure(true); });
   initTts();
+  if (isElectron) {
+    // 桌面端后台语音陪伴：接住主进程的识别文本/状态，开关偏好由主进程自行恢复
+    desktopVoice.configureDesktopVoice({ toast, addMsg, say });
+    desktopVoice.initDesktopVoice().catch(() => {});
+  }
   setSystemUi({ confirm: confirmAction });
 
   // 媒体监听陪伴：按上次开关恢复（桌面启动 SMTC 轮询；安卓等系统服务推送）
@@ -4844,7 +6031,7 @@ async function boot() {
     else if (nativeBridge && nativeBridge.openApp) $('#petBackBtn').onclick = () => { setMenu(false); nativeBridge.openApp(); };
     else $('#petBackBtn').hidden = true;
 
-    // 关闭悬浮层：停掉原生浮窗服务；桌面小窗则退回主窗口
+    // 关闭悬浮层：停掉原生浮窗服务；桌面端只收起桌宠，不打开主窗口
     const closeBtn = $('#petCloseBtn');
     if (closeBtn) closeBtn.onclick = async () => {
       setMenu(false);
@@ -4852,7 +6039,7 @@ async function boot() {
         const r = await androidOverlay(false);
         toast(r && r.ok ? '悬浮层已关闭' : '关闭失败，请在设置里关');
       } else if (isElectron) {
-        showMainWindow();
+        closePetWindow();
       } else {
         toast('当前环境不支持关闭悬浮层');
       }
@@ -4873,7 +6060,13 @@ async function boot() {
     };
     deskBtn.onclick = () => enterDesktopPet();
     getDesktopMode().then(syncDesk);
-    onPetState(s => syncDesk(s.desktop));
+    onPetState(s => {
+      syncDesk(s.desktop);
+      if (s && s.background != null) {
+        bgModeRevision++;
+        syncBackgroundModeState(!!s.background, true);
+      }
+    });
 
     // 订阅内部浏览器状态 → 注入 AI 陪伴上下文
     window.__browserState = null;
@@ -4886,6 +6079,12 @@ async function boot() {
     androidServiceStart();
     // 启动时把心跳开关同步给原生，确保 AlarmManager 排好定时器
     try { nvoice.setHeartbeat(store.get('heartbeat', true)); } catch {}
+    // 已开启后台运行模式时，确保原生前台服务与心跳调度处于工作状态
+    if (backgroundModeSupported()) {
+      getBackgroundMode().then(on => {
+        if (on) { try { nvoice.setHeartbeat(store.get('heartbeat', true)); } catch {} }
+      }).catch(() => {});
+    }
     // 浮窗开关以原生 SharedPreferences 为准（主 WebView 清缓存也不会改变它）。
     // 旧版 localStorage 的 wwp-overlayOn 只在首次升级时迁移一次。
     setTimeout(async () => {
@@ -4953,6 +6152,7 @@ async function boot() {
   };
 
   bindGlobalControls();
+  if (!PET_ONLY && backgroundModeSupported()) refreshBackgroundModeState();
   // pc_set_alarm 到点时让她开口说话（而不是只弹个冷通知）
   setPcAlarmCb(msg => {
     try {
@@ -5094,6 +6294,34 @@ async function boot() {
         },
         note: '系统媒体会话实时信息，依据它回答即可，没给出的字段不要编造',
       });
+    }
+    // 主动控制媒体播放：本机或对方设备。AI 用来"帮他换首歌"、"暂停一下视频"、"让手机上的 B 站视频播完下一集"。
+    if (name === 'media_control') {
+      const ALLOWED = ['play-pause', 'play', 'pause', 'next', 'previous', 'seek'];
+      const action = String(args.action || 'play-pause');
+      const device = String(args.device || 'local');   // 'local' 本机 / 'remote' 对方设备
+      const positionMs = Math.round(Number(args.positionMs) || 0);
+      if (!ALLOWED.includes(action)) {
+        return JSON.stringify({ ok: false, error: 'bad-action', allowed: ALLOWED });
+      }
+      if (action === 'seek' && positionMs <= 0) {
+        return JSON.stringify({ ok: false, error: 'seek-needs-positionMs', hint: 'seek 时必须给正数 positionMs' });
+      }
+      if (device === 'remote') {
+        if (!mediaWatch.remoteMediaControl) {
+          return JSON.stringify({ ok: false, error: 'no-remote-control-api', note: '远端媒体控制 API 没加载' });
+        }
+        const r = await mediaWatch.remoteMediaControl(action, positionMs);
+        return JSON.stringify(r);
+      }
+      if (device === 'local') {
+        if (!mediaWatch.mediaControl) {
+          return JSON.stringify({ ok: false, error: 'no-control-api', note: '当前平台不支持媒体控制' });
+        }
+        const r = await mediaWatch.mediaControl(action, positionMs);
+        return JSON.stringify(r);
+      }
+      return JSON.stringify({ ok: false, error: 'bad-device', allowed: ['local', 'remote'] });
     }
     if (name === 'manage_reminder') {
       const action = String(args.action || 'list');
@@ -5276,14 +6504,14 @@ async function boot() {
     // 重建并重新 boot，不加冷却的话切几次后台就打招呼几次（且兜底文案固定，
     // 听起来就是同一句话连说三遍）。localStorage 两边互通，用它记全局时间戳。
     const GREET_GAP = 30 * 60000;
-    if (Date.now() - (store.get('lastGreetAt', 0) || 0) > GREET_GAP) {
+    if (!BG_WEBVIEW_HOST && Date.now() - (store.get('lastGreetAt', 0) || 0) > GREET_GAP) {
       const g = greeting();
       if (g) {
         store.set('lastGreetAt', Date.now());
         say(g.t, g.e, 6500, { tap: true });
       }
     }
-    checkHoliday();
+    if (!BG_WEBVIEW_HOST) checkHoliday();
 
     const today = dateKey();
     const fired = store.get('fired', {});
@@ -5294,7 +6522,7 @@ async function boot() {
       const diff = (Date.now() - t) / 60000;
       return diff > 0 && diff < 25 && !fired[`${today}:${r.key}`];
     });
-    if (missed.length) setTimeout(() => fireReminder(missed[missed.length - 1]), 4200);
+    if (!BG_WEBVIEW_HOST && missed.length) setTimeout(() => fireReminder(missed[missed.length - 1]), 4200);
 
     // 安卓上原生已处理掉的一次性提醒，页面重载后直接清掉，避免回推重排过期闹钟
     if (isCapApp) {
@@ -5306,9 +6534,12 @@ async function boot() {
     setInterval(checkReminders, 15000);
     setInterval(checkOneShots, 10000);
     checkOneShots();
-    proactiveLoop();
-    startMediaProactive();
-    kbCleanupLoop();
+    // 隐藏后台承载页只负责心跳/提醒回调，不重复跑 UI 主动闲聊（避免与主界面双发）
+    if (!BG_WEBVIEW_HOST) {
+      proactiveLoop();
+      startMediaProactive();
+      kbCleanupLoop();
+    }
     // 用户活跃度追踪：主动消息引擎用它判断"你多久没理她了"
     ['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach(ev =>
       document.addEventListener(ev, markActive, { passive: true }));
@@ -5634,6 +6865,91 @@ function memListHtml() {
   return '<ul class="mem-list">' + mem.slice().reverse().map(m =>
     `<li><span>${m.t.replace(/</g, '&lt;')}</span><button data-mem="${m.at}" aria-label="忘记">×</button></li>`
   ).join('') + '</ul>';
+}
+
+// ---------- 后台运行模式（统一开关：Electron 主进程 / 安卓原生前台服务） ----------
+let bgModeState = { on: false, loaded: false };
+let bgModeRevision = 0;
+
+function renderBackgroundModeUi() {
+  const sw = $('#backgroundModeSwitch');
+  if (sw) sw.checked = !!bgModeState.on;
+  const st = $('#backgroundModeStatus');
+  if (!st) return;
+  if (!bgModeState.loaded) { st.textContent = '正在读取状态…'; return; }
+  if (isElectron) {
+    st.textContent = bgModeState.on
+      ? '已开启：关闭主窗口后仍会隐藏运行，主动消息、提醒和后台语音照常工作；提醒时只弹系统通知，不会弹出窗口抢焦点。'
+      : '未开启：关闭主窗口后仍驻留托盘，但提醒时可能弹出窗口。开启后保持真正的静默后台运行。';
+    return;
+  }
+  const s = backgroundModeStatus();
+  if (!bgModeState.on) {
+    st.textContent = '未开启：划掉应用后，提醒仍由系统闹钟调度，但主动找你的心跳和常驻后台服务可能被系统回收。';
+    return;
+  }
+  let text = (s && s.running === false)
+    ? '已开启：正在唤起后台服务…'
+    : '已开启：划掉应用后前台服务与隐藏渲染层会继续运行，提醒、主动消息和后台语音按原开关继续工作。';
+  if (s && s.batteryIgnoring === false) {
+    text += ' 建议点击“电池优化设置”把晚晚设为不限制，避免被系统省电策略拦截。';
+  }
+  st.textContent = text;
+}
+
+function syncBackgroundModeState(on, loaded = true) {
+  bgModeState = { on: !!on, loaded: !!loaded };
+  renderBackgroundModeUi();
+}
+
+async function refreshBackgroundModeState() {
+  if (!backgroundModeSupported()) return;
+  const rev = ++bgModeRevision;
+  const on = await getBackgroundMode();
+  if (rev !== bgModeRevision) return;
+  syncBackgroundModeState(on, true);
+}
+
+function bindBackgroundModeSettings() {
+  const sw = $('#backgroundModeSwitch');
+  if (!sw) return;
+  renderBackgroundModeUi();
+  refreshBackgroundModeState();
+  sw.onchange = async () => {
+    const want = sw.checked;
+    sw.disabled = true;
+    const r = await setBackgroundMode(want);
+    sw.disabled = false;
+    if (!r || r.ok === false) {
+      sw.checked = !want;
+      toast('后台运行模式切换失败');
+      bgModeRevision++;
+      syncBackgroundModeState(bgModeState.on, true);
+      return;
+    }
+    const next = r.background != null ? !!r.background : (r.enabled != null ? !!r.enabled : want);
+    if (isCapApp) {
+      try { nvoice.setHeartbeat(store.get('heartbeat', true)); } catch {}
+    }
+    bgModeRevision++;
+    syncBackgroundModeState(next, true);
+    if (isCapApp && next) {
+      // 原生服务是异步拉起的，稍后再刷新一次 running / 电池优化状态
+      setTimeout(() => { refreshBackgroundModeState(); }, 900);
+    }
+    toast(next ? '后台运行模式已开启' : '后台运行模式已关闭');
+  };
+  const batteryBtn = $('#bgBatteryBtn');
+  if (batteryBtn) batteryBtn.onclick = () => {
+    const ok = openBatteryOptimizationSettings();
+    toast(ok ? '已打开电池优化设置，请把晚晚设为“不限制”' : '打不开电池优化设置，请手动到系统设置里调整');
+  };
+  const autoBtn = $('#bgAutoStartBtn');
+  if (autoBtn) autoBtn.onclick = () => {
+    let opened = false;
+    try { opened = !!nativeBridge.openAutoStartSettings(); } catch {}
+    toast(opened ? '已打开系统设置页，请允许晚晚自启动和后台运行' : '打不开厂商自启动页，请手动到应用管理里设置');
+  };
 }
 
 function bindStartupSettings() {
@@ -5965,11 +7281,20 @@ function openSettings() {
             <label class="switch"><input type="checkbox" id="mCompact"><i></i></label>
           </div>
           <div class="switch-row">
-            <div><b>关闭思考模式</b><span>发送 enable_thinking=false、reasoning_format=auto 和 /no_think；避免思考占满回复额度。</span></div>
+            <div><b>关闭思考模式</b><span>DeepSeek 思考模型发送 thinking.type=disabled；本地 Qwen/llama.cpp 发送 enable_thinking=false、reasoning_format=auto 和 /no_think；避免思考占满输出额度。</span></div>
             <label class="switch"><input type="checkbox" id="mNoThink"><i></i></label>
           </div>
           <label class="field"><span>保留最近消息条数（0 = 不截断）</span><input id="mHistory" type="number" min="0" max="100" step="1" inputmode="numeric"></label>
-          <label class="field"><span>普通回复 Token 上限（0 = 跟随场景）</span><input id="mMaxTokens" type="number" min="0" max="32000" step="16" inputmode="numeric"></label>
+          <label class="field"><span>输出 Token 上限（0 = 按场景默认；调大或调小都生效）</span><input id="mMaxTokens" type="number" min="0" max="32000" step="64" inputmode="numeric"></label>
+          <div class="token-quick" id="mMaxTokensQuick">
+            <button type="button" data-tok="0">默认</button>
+            <button type="button" data-tok="512">512</button>
+            <button type="button" data-tok="2048">2K</button>
+            <button type="button" data-tok="4096">4K</button>
+            <button type="button" data-tok="8000">8K</button>
+            <button type="button" data-tok="16000">16K</button>
+          </div>
+          <p class="sheet-sub">例如调到 4000 普通回复最多 4000 token；工具调用最低保持 8000，调到 8000 以上时工具输出也可更长。DeepSeek Flash 建议配合「关闭思考模式」使用。</p>
         </details>
         <div class="sheet-actions">
           <button class="solid" id="mSave">保存并测试</button>
@@ -5994,6 +7319,21 @@ function openSettings() {
     </div>
     </section>
     <section class="set-pane" data-pane="behavior">
+    ${backgroundModeSupported() ? `
+    <div class="set-block" id="backgroundModeSettings">
+      <b>后台运行模式</b>
+      <div class="switch-row">
+        <div><b>关闭窗口 / 划掉后继续运行</b><span>${isElectron ? '关闭主窗口后保留隐藏渲染层，主动消息、提醒和后台语音继续工作；提醒时只发系统通知，不再弹出窗口抢焦点。' : '划掉最近任务后前台服务与隐藏渲染层继续运行，提醒、主动消息和后台语音按原开关继续工作。'}</span></div>
+        <label class="switch"><input type="checkbox" id="backgroundModeSwitch"><i></i></label>
+      </div>
+      <p class="sheet-sub" id="backgroundModeStatus">正在读取状态…</p>
+      ${isCapApp ? `
+      <div class="sheet-actions">
+        <button class="ghost" id="bgBatteryBtn">电池优化设置</button>
+        <button class="ghost" id="bgAutoStartBtn">允许自启动 / 后台运行</button>
+      </div>
+      <p class="sheet-sub">国产系统可能额外拦截后台：建议同时开启上面的“开机自动运行”恢复，并允许自启动、把省电策略设为“无限制”。</p>` : ''}
+    </div>` : ''}
     <div class="set-block">
       <b>互动与主动</b>
       <div class="switch-row">
@@ -6083,6 +7423,7 @@ function openSettings() {
   bindModelList();
   bindTelegramSettings();
   bindStartupSettings();
+  bindBackgroundModeSettings();
   $('#mPaidLimit').onchange = () => {
     brain.setPaidLimit($('#mPaidLimit').value);
     syncNativePersona();
@@ -6180,12 +7521,27 @@ function openSettings() {
     } else {
       $('#mKey').placeholder = 'sk-…';
       $('#mKeyPreset').placeholder = 'sk-…';
+      // 新建 DeepSeek Flash 档案默认关闭思考，避免思考吃光输出额度。
+      if (!p.local && !$('#modelForm').dataset.editing && /^deepseek-(?:flash|v4-flash)/i.test($('#mModel').value || '')) {
+        $('#mNoThink').checked = true;
+      }
     }
   }
+
+  $('#mMaxTokens').oninput = syncMaxTokenQuick;
+  $('#mMaxTokensQuick').onclick = e => {
+    const b = e.target.closest('button[data-tok]');
+    if (!b) return;
+    $('#mMaxTokens').value = b.dataset.tok;
+    syncMaxTokenQuick();
+  };
 
   // 预设模型下拉变更 → 同步到隐藏的 #mModel
   $('#mModelPreset').onchange = () => {
     $('#mModel').value = $('#mModelPreset').value;
+    if (!$('#modelForm').dataset.editing && /^deepseek-(?:flash|v4-flash)/i.test($('#mModel').value || '')) {
+      $('#mNoThink').checked = true;
+    }
     if (!capsTouched) {
       const g = brain.guessCaps($('#mModel').value);
       $('#mCapTools').checked = g.tools;
@@ -6252,8 +7608,8 @@ function openSettings() {
     if (isPreset) {
       const providerId = $('#mProvider').value;
       const p = brain.PRESET_PROVIDERS.find(x => x.id === providerId);
-      // base URL
-      $('#mBase').value = p?.base || $('#mBase').value;
+      // base URL：仅当为空时才用预设默认值，尊重用户在预设 tab 里改过的地址（修 4）
+      if (!$('#mBase').value.trim()) $('#mBase').value = p?.base || '';
       // model: 优先用下拉，其次用自定义输入
       const sel = $('#mModelPreset');
       const custom = $('#mModelPresetCustom');
@@ -6266,11 +7622,14 @@ function openSettings() {
     }
     const providerId = $('#mProvider').value;
     const providerPreset = brain.PRESET_PROVIDERS.find(x => x.id === providerId);
-    const provider = activePanel?.dataset.panel === 'preset'
-      ? (providerPreset?.provider || undefined)
-      : undefined; // 手动填写让 normalizeProfile 自动检测
+    // 来源标记与 provider 都统一由「当前 tab」决定：
+    // 预设 tab → 记 presetId + 预设 provider；手动 tab → 清空 presetId、provider 交给 normalizeProfile 自动检测。
+    // 这样编辑自定义模型即使误落到预设 tab，也不会被悄悄改写成预设的 provider（修 3）。
+    const presetId = isPreset ? (providerPreset?.id || '') : '';
+    const provider = isPreset ? (providerPreset?.provider || undefined) : undefined;
     const p = {
       id: $('#modelForm').dataset.editing || undefined,
+      presetId,
       name: $('#mName').value.trim() || $('#mModel').value.trim(),
       base: $('#mBase').value.trim(),
       key: $('#mKey').value.trim(),
@@ -6610,9 +7969,10 @@ function openSettings() {
   const reloadSoon = () => setTimeout(() => location.reload(), 900);
   const renderModel3dList = async () => {
     const box = $('#model3dList');
-    const cur = getModelDefault();
+    const scene3d = await loadScene3d();
+    const cur = scene3d.getModelDefault();
     let models = [];
-    try { models = await listModels(); } catch { models = []; }
+    try { models = await scene3d.listModels(); } catch { models = []; }
     box.innerHTML = models.map(m => `
       <div class="model3d-row${m.id === cur ? ' on' : ''}" data-id="${esc(m.id)}" role="button" tabindex="0">
         <div class="model3d-info">
@@ -6624,19 +7984,20 @@ function openSettings() {
       </div>`).join('') || '<p class="sheet-sub">模型列表读取失败，请重试。</p>';
   };
   $('#model3dList').onclick = async e => {
+    const scene3d = await loadScene3d();
     const del = e.target.closest('[data-del]');
     if (del) {
       const id = del.dataset.del;
       try {
-        const wasDefault = await deleteCustomModel(id);
+        const wasDefault = await scene3d.deleteCustomModel(id);
         toast(wasDefault ? '已删除，恢复为内置模型，正在重启…' : '模型已删除');
         if (wasDefault) reloadSoon(); else renderModel3dList();
       } catch { toast('删除失败，重试一下'); }
       return;
     }
     const row = e.target.closest('[data-id]');
-    if (!row || row.dataset.id === getModelDefault()) return;
-    setModelDefault(row.dataset.id);
+    if (!row || row.dataset.id === scene3d.getModelDefault()) return;
+    scene3d.setModelDefault(row.dataset.id);
     toast('已设为默认模型，正在重启…');
     reloadSoon();
   };
@@ -6645,9 +8006,10 @@ function openSettings() {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
     if (!files.length) return;
+    const scene3d = await loadScene3d();
     try {
       // 多选时全部存入，最后一个设为默认
-      for (const f of files) await saveCustomModel(await f.arrayBuffer(), f.name.replace(/\.(glb|vrm)$/i, ''));
+      for (const f of files) await scene3d.saveCustomModel(await f.arrayBuffer(), f.name.replace(/\.(glb|vrm)$/i, ''));
       toast(files.length > 1 ? `已导入 ${files.length} 个模型，正在重启…` : '模型已导入并设为默认，正在重启…');
       reloadSoon();
     } catch { toast('这个文件读不了'); }
@@ -6795,6 +8157,11 @@ function modelListHtml() {
     </li>`).join('') + '</ul>';
 }
 
+function syncMaxTokenQuick() {
+  const v = String(Math.max(0, parseInt($('#mMaxTokens').value, 10) || 0));
+  $$('#mMaxTokensQuick button').forEach(b => b.classList.toggle('on', b.dataset.tok === v));
+}
+
 let capsTouched = false;
 function openModelForm(p) {
   capsTouched = !!p;
@@ -6821,11 +8188,24 @@ function openModelForm(p) {
   $('#mNoThink').checked = p ? !!p.disableThinking : false;
   $('#mHistory').value = p ? (p.historyLimit || 0) : 0;
   $('#mMaxTokens').value = p ? (p.maxTokens || 0) : 0;
+  syncMaxTokenQuick();
   $('#mKey').placeholder = p && p.local ? '本地服务通常留空' : 'sk-…';
 
-  // 尝试匹配预设服务商:按 base URL 匹配
+  // 决定落在哪个 tab：优先用来源标记 presetId 精确还原（新数据）；
+  // 旧数据没有标记时才用 base URL 精确匹配回退。避免「自定义接入却被当成预设」（修 1/4）。
+  const sourceId = p?.presetId || '';
+  const bySource = sourceId && brain.PRESET_PROVIDERS.find(x => x.id === sourceId);
   const baseNorm = (p?.base || '').replace(/\/+$/, '');
-  const matchedPreset = brain.PRESET_PROVIDERS.find(x => x.base && x.base.replace(/\/+$/, '') === baseNorm);
+  // 老数据回退：base 命中还不够，模型名也必须在该预设的推荐列表里。
+  // 否则「手动接入但用了预设 base」的老模型仍会被误判成预设（修 1）。
+  const byBase = !bySource && baseNorm
+    && brain.PRESET_PROVIDERS.find(x =>
+         x.base && x.base.replace(/\/+$/, '') === baseNorm
+         && (x.models || []).includes(p?.model));
+  const matchedPreset = bySource || byBase || null;
+
+  // 每次打开都先复位接口地址输入框，清掉上一次编辑残留的 disabled 状态（修 2）
+  $('#mBase').disabled = false;
 
   // 同步预设面板
   $('#mKeyPreset').value = $('#mKey').value;
@@ -6835,8 +8215,11 @@ function openModelForm(p) {
   initProviderSelect();
 
   if (matchedPreset) {
-    // 选到匹配的预设 → 显示预设 Tab
+    // 来源就是预设 → 显示预设 Tab
     $('#mProvider').value = matchedPreset.id;
+    // 只有档案地址与预设默认完全一致时才锁定；用户改过地址则保持可编辑，避免地址被改写（修 4）
+    const presetBaseNorm = (matchedPreset.base || '').replace(/\/+$/, '');
+    $('#mBase').disabled = !!presetBaseNorm && baseNorm === presetBaseNorm;
     $('#mModelPreset').innerHTML = (matchedPreset.models || []).map(m => `<option value="${m}">${m}</option>`).join('');
     const modelMatch = (matchedPreset.models || []).find(m => m === p?.model);
     if (modelMatch) {
@@ -7420,6 +8803,8 @@ function renderKbCategories() {
 let linkSnapshot = null;
 let linkPanelOpen = false;
 let linkBusy = false;
+// 局域网发现到的电脑列表（手机端用），元素含 host / port / desktopName / matched。
+let linkDiscovered = [];
 let linkUnsubDesktop = null;
 let linkUnsubMirror = null;
 let linkUnsubPcScreen = null;
@@ -8213,9 +9598,10 @@ function linkStatusLine() {
   }
   const s = linkSnapshot || link.phoneStatus();
   if (!s.paired) return '尚未配对。先在电脑上打开“更多 → 设备互联”生成配对码。';
-  if (s.connected) return s.status || '已连接电脑';
-  if (s.enabled) return s.status || '正在连接电脑…';
-  return '连接已关闭；配对信息会保留，重新开启即可连接。';
+  const trustedNote = s.trusted ? ' · 已启用免码连接' : '';
+  if (s.connected) return (s.status || '已连接电脑') + trustedNote;
+  if (s.enabled) return (s.status || '正在连接电脑…') + trustedNote;
+  return '连接已关闭；配对信息会保留，重新开启即可连接。' + trustedNote;
 }
 
 function linkDeviceRows() {
@@ -8230,6 +9616,124 @@ function linkDeviceRows() {
       </div>
       <button class="ghost mini" data-link-unpair="${esc(d.id)}">移除</button>
     </div>`).join('');
+}
+
+/** 桌面端「可信设备」列表：显示指纹与每台设备的权限开关。 */
+function linkTrustedRows() {
+  const devices = (linkSnapshot?.devices || []).filter(d => d.trusted);
+  if (!devices.length) {
+    return '<p class="sheet-sub link-empty">还没有可信设备。手机完成一次 6 位配对码配对（并交换设备公钥）后会自动出现在这里。</p>';
+  }
+  return devices.map(d => {
+    const perms = d.permissions || {};
+    const on = key => perms[key] === false ? '' : 'checked';
+    return `
+    <div class="link-trust-card" data-trust-device="${esc(d.id)}">
+      <div class="link-device-main">
+        <b>${esc(d.name || '安卓手机')}</b>
+        <span><i class="link-dot ${d.online ? 'on' : ''}"></i>${d.online ? '在线' : '离线'} · 指纹 ${esc(d.publicKeyFingerprint || '-')}</span>
+      </div>
+      <div class="link-trust-perms">
+        <label><input type="checkbox" data-trust-perm="tasks" ${on('tasks')}>任务</label>
+        <label><input type="checkbox" data-trust-perm="mcp" ${on('mcp')}>MCP</label>
+        <label><input type="checkbox" data-trust-perm="files" ${on('files')}>文件</label>
+        <label><input type="checkbox" data-trust-perm="control" ${on('control')}>投屏远控</label>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+/** 手机端「已配对电脑」卡片：已登记信任的电脑可以直接免码连接。 */
+function linkPhoneTrustedRows(s) {
+  const st = s || {};
+  if (!st.paired) {
+    return '<p class="sheet-sub link-empty">还没有配对过电脑。展开下方“IP + 6 位配对码”连接一次，之后就能免码连接。</p>';
+  }
+  if (!st.trusted) {
+    return '<p class="sheet-sub link-empty">这台电脑还没登记免码信任。展开下方“IP + 6 位配对码”重新配对一次，之后就能免码连接。</p>';
+  }
+  const rows = [`
+    <div class="link-trust-card">
+      <div class="link-device-main">
+        <b>${esc(st.desktopName || '已配对的电脑')}</b>
+        <span>${st.connected ? '已连接' : '可免码连接'}${st.sessionValid ? ' · 凭证有效' : ''}${st.lastPeerIp ? ' · ' + esc(st.lastPeerIp) : ''}</span>
+      </div>
+      <button class="solid mini" id="linkTrustedConnect" ${linkBusy ? 'disabled' : ''}>免码连接</button>
+    </div>`];
+  for (const d of linkDiscovered) {
+    rows.push(`
+    <div class="link-device">
+      <div class="link-device-main">
+        <b>${esc(d.desktopName || '电脑')}${d.matched ? ' · 已配对' : ''}</b>
+        <span>${esc(d.host)} · 端口 ${esc(String(d.port || 47820))}</span>
+      </div>
+      <button class="ghost mini" data-discover-host="${esc(d.host)}" data-discover-port="${esc(String(d.port || 47820))}">连接</button>
+    </div>`);
+  }
+  return rows.join('');
+}
+
+/** 走完挑战 → 签名 → 换 token 三步。 */
+async function doTrustedConnect(host, port, deviceId) {
+  const challenge = link.phoneTrustChallenge(host, port, deviceId);
+  if (!challenge.ok) { toast(link.pairErrorText(challenge.error), 9000); return false; }
+  const connected = link.phoneTrustedConnect(host, port, deviceId, challenge.nonce);
+  if (!connected.ok) { toast(link.pairErrorText(connected.error), 9000); return false; }
+  linkSnapshot = link.phoneStatus();
+  toast('免码连接成功');
+  return true;
+}
+
+/** 用已登记信任的设备免码连上电脑。host 省略时用上次成功的地址。 */
+async function phoneTrustedConnectFlow(host, port) {
+  const st = link.phoneStatus();
+  const deviceId = st.deviceId || '';
+  if (!deviceId) { toast('还没有配对记录，请先用 6 位配对码连接一次', 8000); return; }
+  const h = String(host || st.lastPeerIp || '').trim();
+  if (!h) { toast('还没有电脑地址，请先点“查找同一网络的电脑”', 8000); return; }
+  const p = Number(port || st.port || 47820) || 47820;
+  linkBusy = true;
+  renderLinkPanel();
+  try {
+    await doTrustedConnect(h, p, deviceId);
+  } finally {
+    linkBusy = false;
+    renderLinkPanel();
+  }
+}
+
+/** 局域网发现：找到电脑后自动免码连接。 */
+async function phoneDiscoverFlow() {
+  linkBusy = true;
+  renderLinkPanel();
+  try {
+    const r = link.phoneDiscover();
+    const rows = Array.isArray(r.devices) ? r.devices : [];
+    const st = link.phoneStatus();
+    const deviceId = st.deviceId || '';
+    linkDiscovered = rows
+      .map(row => ({
+        host: String(row.host || ''),
+        port: Number(row.port) || 47820,
+        desktopName: String(row.desktopName || '电脑'),
+        matched: !!(deviceId && Array.isArray(row.devices) && row.devices.some(d => d.id === deviceId)),
+      }))
+      .filter(x => x.host);
+    if (!linkDiscovered.length) {
+      toast('没找到电脑。确认两台设备连在同一个 Wi-Fi，或展开下方手动填写地址', 9000);
+      return;
+    }
+    const hit = linkDiscovered.find(x => x.matched) || (linkDiscovered.length === 1 ? linkDiscovered[0] : null);
+    if (hit) {
+      await doTrustedConnect(hit.host, hit.port, deviceId);
+    } else {
+      toast(`找到 ${linkDiscovered.length} 台电脑，点“连接”选择一台`, 7000);
+    }
+    linkSnapshot = link.phoneStatus();
+  } finally {
+    linkBusy = false;
+    renderLinkPanel();
+  }
 }
 
 function linkHistoryRows() {
@@ -8275,6 +9779,15 @@ function renderLinkPanel() {
     }
     const devices = $('#linkDevices');
     if (devices) devices.innerHTML = linkDeviceRows();
+    const trust = s?.trust || {};
+    const autoSw = $('#linkTrustAuto');
+    if (autoSw) autoSw.checked = trust.autoConnect !== false;
+    const lanSw = $('#linkTrustLanOnly');
+    if (lanSw) lanSw.checked = trust.lanOnly !== false;
+    const confirmSw = $('#linkTrustConfirm');
+    if (confirmSw) confirmSw.checked = !!trust.highRiskConfirm;
+    const trustedBox = $('#linkTrustedDevices');
+    if (trustedBox) trustedBox.innerHTML = linkTrustedRows();
     const target = $('#linkTarget');
     if (target) {
       const old = target.value;
@@ -8295,6 +9808,18 @@ function renderLinkPanel() {
     $$('[data-copy]').forEach(btn => {
       btn.onclick = () => copyLinkText(btn.dataset.copy, '电脑地址已复制，填到手机的“电脑地址”里');
     });
+    $$('[data-trust-perm]').forEach(box => {
+      box.onchange = async () => {
+        const card = box.closest('[data-trust-device]');
+        const deviceId = card?.dataset.trustDevice;
+        const perm = box.dataset.trustPerm;
+        if (!deviceId || !perm) return;
+        const r = await link.desktopLink('trust-options', { permissions: { [deviceId]: { [perm]: !!box.checked } } });
+        if (r.ok) { linkSnapshot = r; toast('权限已更新'); }
+        else toast('权限修改失败');
+        renderLinkPanel();
+      };
+    });
   } else {
     const s = linkSnapshot || link.phoneStatus();
     const sw = $('#linkPhoneEnabled');
@@ -8310,6 +9835,18 @@ function renderLinkPanel() {
     const unpaired = !s.paired;
     const pairBtn = $('#linkPairSubmit');
     if (pairBtn) pairBtn.textContent = unpaired ? '配对并连接' : '重新配对';
+    const trustedBox = $('#linkTrustedList');
+    if (trustedBox) trustedBox.innerHTML = linkPhoneTrustedRows(s);
+    const discoverBtn = $('#linkDiscover');
+    if (discoverBtn) {
+      discoverBtn.disabled = !!linkBusy;
+      discoverBtn.textContent = linkBusy ? '正在查找…' : '查找同一网络的电脑';
+    }
+    const trustedBtn = $('#linkTrustedConnect');
+    if (trustedBtn) trustedBtn.onclick = () => phoneTrustedConnectFlow();
+    $$('[data-discover-host]').forEach(btn => {
+      btn.onclick = () => phoneTrustedConnectFlow(btn.dataset.discoverHost, btn.dataset.discoverPort);
+    });
   }
   renderLinkMirrorCard();
   renderLinkPcCard();
@@ -8410,6 +9947,19 @@ function bindLinkPanel() {
     $('#linkClearHistory').onclick = async () => {
       linkSnapshot = await link.desktopLink('clear-history'); renderLinkPanel();
     };
+    const trustSwitch = (sel, key) => {
+      const box = $(sel);
+      if (!box) return;
+      box.onchange = async () => {
+        const r = await link.desktopLink('trust-options', { [key]: !!box.checked });
+        if (r.ok) { linkSnapshot = r; toast('安全设置已更新'); }
+        else toast('安全设置修改失败');
+        renderLinkPanel();
+      };
+    };
+    trustSwitch('#linkTrustAuto', 'autoConnect');
+    trustSwitch('#linkTrustLanOnly', 'lanOnly');
+    trustSwitch('#linkTrustConfirm', 'highRiskConfirm');
   } else {
     $('#linkPhoneEnabled').onchange = e => {
       const s = link.phoneSetEnabled(e.target.checked);
@@ -8417,6 +9967,8 @@ function bindLinkPanel() {
       renderLinkPanel();
       toast(e.target.checked ? '已开启后台连接' : '已关闭设备连接');
     };
+    const discoverBtn = $('#linkDiscover');
+    if (discoverBtn) discoverBtn.onclick = () => phoneDiscoverFlow();
     $('#linkPairSubmit').onclick = async () => {
       if (linkBusy) return;
       const host = $('#linkHost').value.trim();
@@ -8513,7 +10065,15 @@ function openDeviceLink() {
         <div class="link-addresses" id="linkAddresses"></div>
         <b class="set-subtitle">2. 已配对手机</b>
         <div id="linkDevices"></div>
-        <b class="set-subtitle">3. 向手机发任务</b>
+        <b class="set-subtitle">3. 可信设备与安全开关</b>
+        <p class="sheet-sub">可信设备已经交换过设备密钥：以后同一网段内，手机不用 6 位配对码就能连上。IP 只用来找路，授权始终靠设备密钥。</p>
+        <div class="link-trust-switches">
+          <label class="link-trust-switch"><input type="checkbox" id="linkTrustAuto" checked><span>允许可信设备免配对码</span></label>
+          <label class="link-trust-switch"><input type="checkbox" id="linkTrustLanOnly" checked><span>仅允许同网段使用</span></label>
+          <label class="link-trust-switch"><input type="checkbox" id="linkTrustConfirm"><span>高风险操作需要确认</span></label>
+        </div>
+        <div id="linkTrustedDevices"></div>
+        <b class="set-subtitle">4. 向手机发任务</b>
         <label class="field"><span>目标设备</span><select id="linkTarget"></select></label>
         <label class="field"><span>打开网页</span><input id="linkUrl" type="url" placeholder="https://www.bilibili.com"></label>
         <div class="sheet-actions"><button class="solid" id="linkSendUrl">在手机打开</button></div>
@@ -8523,13 +10083,19 @@ function openDeviceLink() {
         <div id="linkHistory"></div>
       ` : link.linkSupported ? `
         <b class="set-subtitle">1. 连接电脑</b>
-        <p class="sheet-sub">填写电脑的 IPv4 或 Tailscale 地址。端口保持默认即可；Windows 防火墙需允许晚晚在专用网络通信。</p>
-        <div class="link-host-row">
-          <label class="field"><span>电脑地址</span><input id="linkHost" placeholder="如 192.168.1.20 或 100.x.x.x" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-          <label class="field link-port"><span>端口</span><input id="linkPort" type="number" min="1" max="65535" value="47820"></label>
-        </div>
-        <label class="field"><span>6 位配对码</span><input id="linkCode" inputmode="numeric" maxlength="6" placeholder="电脑上生成"></label>
-        <div class="sheet-actions"><button class="solid" id="linkPairSubmit">配对并连接</button></div>
+        <p class="sheet-sub" id="linkTrustedHint">已配对过的电脑不需要 6 位配对码，直接点“免码连接”即可。换到新的 Wi-Fi 也能连，只要两台设备还在同一网段。</p>
+        <div id="linkTrustedList"></div>
+        <div class="sheet-actions"><button class="ghost" id="linkDiscover">查找同一网络的电脑</button></div>
+        <details class="link-fold" id="linkManualFold">
+          <summary>没找到电脑？用 IP + 6 位配对码连接</summary>
+          <p class="sheet-sub">首次连接或换了新电脑时使用。电脑在“更多 → 设备互联”里生成 6 位配对码。</p>
+          <div class="link-host-row">
+            <label class="field"><span>电脑地址</span><input id="linkHost" placeholder="如 192.168.1.20 或 100.x.x.x" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+            <label class="field link-port"><span>端口</span><input id="linkPort" type="number" min="1" max="65535" value="47820"></label>
+          </div>
+          <label class="field"><span>6 位配对码</span><input id="linkCode" inputmode="numeric" maxlength="6" placeholder="电脑上生成"></label>
+          <div class="sheet-actions"><button class="solid" id="linkPairSubmit">配对并连接</button></div>
+        </details>
         <p class="sheet-sub" id="linkPhoneError"></p>
         <div class="link-phone-state"><span id="linkPhoneState">未连接</span><button class="ghost mini" id="linkUnpair">解除配对</button></div>
         <b class="set-subtitle">2. 让电脑执行任务</b>
@@ -8645,6 +10211,88 @@ async function openCodeWorkspace() {
 }
 window.__wwOpenCodeWorkspace = openCodeWorkspace;
 
+// 「更多」弹层的行卡片：设置页改成 SETTINGS_PANES 面板时这四个辅助函数被误删，
+// openMore 里仍在调用，点「更多」会直接 ReferenceError（手机上表现为点了没反应），这里补回。
+function menuRow(act, icon, title, sub) {
+  return `<button class="menu-row" data-act="${act}">
+      <i class="menu-ico">${ICON[icon] || ICON.plus}</i>
+      <span class="menu-txt"><b>${esc(title)}</b><span>${esc(sub)}</span></span>
+      <i class="menu-chev">${ICON.chevronR}</i>
+    </button>`;
+}
+
+function nextReminderText() {
+  if (!store.get('remindOn', true)) return '每日提醒已关闭';
+  const list = upcoming();
+  const ones = ONE_SHOTS.length;
+  const base = list.length ? `下一条 ${list[0].t} · ${list[0].title}` : '今天没有更多提醒';
+  return ones ? `${base} · 还有 ${ones} 个一次性提醒` : base;
+}
+
+function mediaMenuText() {
+  if (!mediaWatch.watchEnabled()) return '未开启 · 一起听歌、看剧';
+  const cur = mediaWatch.currentMediaState();
+  if (cur && cur.active && cur.media && cur.media.state === 'playing') return `正在听《${cur.media.title}》`;
+  return '已开启 · 现在没在播放';
+}
+
+function creationsMenuText() {
+  const n = creations.listCreations().length;
+  return n ? `${n} 件她自己写的小东西` : '还空着';
+}
+
+function openBackupSheet() {
+  openSheet('数据备份', `
+    <div class="set-block">
+      <b>导出全部数据</b>
+      <p class="sheet-sub">包含聊天、记忆、知识库、创作柜、外观、提醒与片源配置。API Key、Token 等敏感字段会被清空，不会写进备份文件。</p>
+      <div class="sheet-actions"><button class="ghost" id="bkExport">导出备份文件</button></div>
+      <p class="tiny" id="bkExportInfo"></p>
+    </div>
+    <div class="set-block">
+      <b>从备份恢复</b>
+      <p class="sheet-sub">合并：只补上本机没有的内容；覆盖：用备份里的同名项替换本机内容。两种模式都不会删除备份里没有的现有数据。</p>
+      <input type="file" id="bkFile" accept="application/json,.json" class="ww-bk-file">
+      <div class="sheet-actions ww-bk-modes">
+        <label class="tiny"><input type="radio" name="bkMode" value="merge" checked> 合并</label>
+        <label class="tiny"><input type="radio" name="bkMode" value="replace"> 覆盖</label>
+      </div>
+      <div class="sheet-actions"><button class="ghost" id="bkImport">开始恢复</button></div>
+      <p class="tiny" id="bkMsg"></p>
+    </div>
+  `, 'backup-sheet');
+  const info = $('#bkExportInfo');
+  const msg = $('#bkMsg');
+  $('#bkExport').onclick = async () => {
+    try {
+      const appVersion = document.querySelector('meta[name="app-version"]')?.content || '';
+      const data = await backupRestore.exportAll(appVersion);
+      const dbCount = Object.values(data.indexedDB || {}).reduce((n, stores) =>
+        n + Object.values(stores || {}).reduce((m, rows) => m + (rows ? rows.length : 0), 0), 0);
+      backupRestore.downloadBackup(data, `晚晚备份-${new Date().toISOString().slice(0, 10)}.json`);
+      if (info) info.textContent = `已导出 ${Object.keys(data.localStorage).length} 项本机设置 / 记录、${dbCount} 条知识库与素材，脱敏字段 ${data.redactedFields.length} 类。`;
+      toast('备份文件已开始下载');
+    } catch (err) {
+      toast('导出失败：' + (err && err.message || err));
+    }
+  };
+  $('#bkImport').onclick = async () => {
+    const file = $('#bkFile')?.files?.[0];
+    if (!file) { toast('先选一个备份文件'); return; }
+    if (!confirm('恢复会写入本机数据。建议先导出当前数据做保险，确定继续吗？')) return;
+    const mode = $('input[name="bkMode"]:checked')?.value || 'merge';
+    try {
+      const data = await backupRestore.readBackupFile(file);
+      const r = await backupRestore.importAll(data, mode);
+      if (msg) msg.textContent = `恢复完成：写入 ${r.localStorage} 项本机数据、${r.indexedDB} 条 IndexedDB 记录（${mode === 'merge' ? '合并' : '覆盖'}模式）。重启晚晚后生效。`;
+      toast('恢复完成，建议重启晚晚');
+    } catch (err) {
+      if (msg) msg.textContent = '恢复失败：' + (err && err.message || err);
+      toast('恢复失败：' + (err && err.message || err));
+    }
+  };
+}
+
 function openMore() {
   const quick = [
     menuRow('remind', 'bell', '提醒与时间表', nextReminderText()),
@@ -8667,18 +10315,13 @@ function openMore() {
     </div>
     <div class="sheet-actions col">
       <button class="ghost" id="openSettings">设置 · 模型 / 知识库 / 语音 / 外观 / 记忆 / 桌面模式</button>
+      <button class="ghost" id="openBackup">数据备份 · 导出 / 恢复</button>
       ${DESKTOP_APP ? '<button class="ghost" id="openCodeWorkspace">代码工作区 · 和晚晚一起改项目</button>' : ''}
       <button class="ghost" id="openDeviceLink">设备互联 · 手机 ↔ 电脑</button>
       <button class="ghost" id="openMedia">陪伴 · 一起听歌 / 看剧</button>
       <button class="ghost" id="openCreations">📦 晚晚的柜子 · 她自己写的小游戏/故事</button>
       <button class="ghost" id="resetPos">把她放回原位</button>
       <button class="ghost" id="clearCache">清空今天的提醒状态</button>
-    </div>
-    <div class="about">
-      <b>关于晚晚</b>
-      <p>22 岁的插画师，住在你的手机里。会换衣服、会闹脾气，也会准时叫你下班睡觉。</p>
-      <p class="tiny">3D 模式下：滚轮 / 双指捏合缩放，Shift+拖拽 / 双指横拖转身，双击复位视角。</p>
-      <p class="tiny">3D 形象 "Alina Ip, realistic Asian woman (Animated)" by Jungle Jim，Sketchfab，CC BY 4.0；本地渲染。2D 插画为 AI 生成。默认本地规则回复；在设置里填入你自己的 AI 接口后才会联网，对话只发往你填的接口。</p>
     </div>
     <details class="about-fold">
       <summary>关于晚晚</summary>
@@ -8689,11 +10332,18 @@ function openMore() {
       </div>
     </details>
   `, 'more-sheet');
-  $('#soundSwitch').onchange = e => {
-    soundOn = e.target.checked; store.set('sound', soundOn);
-    weather.setSound(soundOn);
-    toast(soundOn ? '声音已开' : '声音已关');
-  };
+  // 行卡片点击必须在这里重新绑：openSheet 会重建 sheetBody 的 innerHTML
+  $$('#sheetBody .menu-row').forEach(b => {
+    b.onclick = () => {
+      const act = b.dataset.act || '';
+      if (act === 'remind') { openSchedule(); return; }
+      if (act === 'media') { openMediaSheet(); return; }
+      if (act === 'creations') { creations.openCreationsSheet(openSheet); return; }
+      if (act === 'mini') { closeSheet(); setMini(true); }
+    };
+  });
+  // 注意：声音开关在设置页（#soundSwitch 只在 openSettings 里），这里不能再绑，否则取到 null 抛错、
+  // 后面所有按钮的 onclick 都绑不上（表现为弹层能开但点哪都没反应）。
   $('#kbAutoSwitch').onchange = e => {
     store.set('kbAutoLearn', e.target.checked);
     toast(e.target.checked ? '自主学习已开启，她可以自己积累知识了' : '自主学习已关闭，她不能再自己添加知识了');
@@ -8705,6 +10355,7 @@ function openMore() {
     toast(e.target.checked ? '写小游戏已开启，你开口让她写她才会写' : '写小游戏已关闭，写游戏相关的提示词也已省掉');
   };
   $('#openSettings').onclick = openSettings;
+  $('#openBackup').onclick = openBackupSheet;
   const codeBtn = $('#openCodeWorkspace');
   if (codeBtn) codeBtn.onclick = openCodeWorkspace;
   $('#openDeviceLink').onclick = openDeviceLink;

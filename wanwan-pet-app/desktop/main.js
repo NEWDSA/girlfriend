@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, ipcMain, screen, shell, clipboard, desktopCapturer, nativeImage, session, net, dialog } = require('electron');
+const { app, BrowserWindow, WebContentsView, Tray, Menu, Notification, ipcMain, screen, shell, clipboard, desktopCapturer, nativeImage, session, net, dialog, powerSaveBlocker } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -13,6 +13,8 @@ const { RtcPcHost } = require('./rtc-host');
 const { CodeProjectStore, CodeError, isBlockedCodeCommand } = require('./code-projects');
 const { runCodeCommand, detectIdes, findIde, launchIde } = require('./code-runtime');
 const { McpManager } = require('./mcp-client');
+const { DesktopBackgroundVoice } = require('./background-voice');
+const cmsBridge = require('./cms-bridge-manager');
 let mcp = null;
 
 const PAGE = path.join(__dirname, '..', 'wanwan-pet', 'index.html');
@@ -170,39 +172,77 @@ async function runConfirmedCodeCommand(project, args) {
 }
 
 // 桌面模式是常驻状态：去主窗口配置时只把桌宠藏起来，回来时她还在桌面上
+// 后台运行模式是独立开关：没有可见窗口时也保留一个隐藏渲染层，让主动引擎/提醒/陪伴继续运行。
 let desktopMode = false;
+let backgroundMode = false;
+// 当前 mainWin 是否只是后台模式拉起的隐藏渲染层（用户从未打开过主窗口）
+let mainBackgroundOnly = false;
+let bgBlockerId = null;
 const stateFile = () => path.join(app.getPath('userData'), 'desktop-mode.json');
 function loadState() {
-  try { desktopMode = !!JSON.parse(fs.readFileSync(stateFile(), 'utf8')).desktop; } catch { desktopMode = false; }
+  try {
+    const s = JSON.parse(fs.readFileSync(stateFile(), 'utf8')) || {};
+    desktopMode = !!s.desktop;
+    backgroundMode = !!s.background;
+  } catch { desktopMode = false; backgroundMode = false; }
 }
 function saveState() {
   try {
     fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
-    fs.writeFileSync(stateFile(), JSON.stringify({ desktop: desktopMode }));
+    fs.writeFileSync(stateFile(), JSON.stringify({ desktop: desktopMode, background: backgroundMode }));
   } catch {}
+}
+function trayTooltip() {
+  const parts = ['晚晚 · 住在桌面上的女朋友'];
+  if (backgroundMode) parts.push('后台运行中');
+  try { if (bgVoice.status().running) parts.push('后台语音陪伴中'); } catch {}
+  return parts.join(' · ');
+}
+function updateTrayMenu() {
+  if (!tray) return;
+  try {
+    tray.setToolTip(trayTooltip());
+    tray.setContextMenu(buildTrayMenu());
+  } catch {}
+}
+function syncBackgroundBlocker() {
+  try {
+    if (backgroundMode && !quitting) {
+      if (bgBlockerId == null || !powerSaveBlocker.isStarted(bgBlockerId)) {
+        bgBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+      }
+    } else if (bgBlockerId != null) {
+      if (powerSaveBlocker.isStarted(bgBlockerId)) powerSaveBlocker.stop(bgBlockerId);
+      bgBlockerId = null;
+    }
+  } catch { bgBlockerId = null; }
 }
 function pushState() {
   const s = {
     desktop: desktopMode,
+    background: backgroundMode,
     pet: !!petWin && !petWin.isDestroyed() && petWin.isVisible(),
     main: !!mainWin && !mainWin.isDestroyed() && mainWin.isVisible(),
   };
   for (const w of [mainWin, petWin]) if (w && !w.isDestroyed()) w.webContents.send('ww-pet-state', s);
-  if (tray) tray.setContextMenu(buildTrayMenu());
+  updateTrayMenu();
 }
 
-function createMain() {
+function createMain(opts = {}) {
   if (mainWin && !mainWin.isDestroyed()) return mainWin;
+  const hidden = !!opts.hidden;
   mainWin = new BrowserWindow({
     width: 1120, height: 740, minWidth: 760, minHeight: 560,
     title: '晚晚', icon: ICON, autoHideMenuBar: true,
+    show: !hidden,
     backgroundColor: '#f1e3d3',
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#f1e3d3', symbolColor: '#7a5a48', height: 44 },
-    webPreferences: { preload: PRELOAD },
+    // 主窗口隐藏到托盘后不能被 Chromium 节流：后台语音陪伴要在这里继续跑 AI + TTS。
+    webPreferences: { preload: PRELOAD, backgroundThrottling: false },
   });
   mainWin.loadFile(PAGE);
-  mainWin.on('closed', () => { mainWin = null; pushState(); });
+  mainWin.on('closed', () => { mainWin = null; mainBackgroundOnly = false; pushState(); });
   mainWin.on('close', e => {
     if (quitting) return;
     e.preventDefault();
@@ -213,6 +253,18 @@ function createMain() {
   mainWin.on('show', pushState);
   mainWin.on('hide', pushState);
   return mainWin;
+}
+
+function hasLiveRenderer() {
+  return (mainWin && !mainWin.isDestroyed()) || (petWin && !petWin.isDestroyed());
+}
+
+/** 后台模式开启时，如果没有任何渲染层存活，就创建一个隐藏主窗口承载渲染层任务。 */
+function ensureBackgroundRenderer() {
+  if (!backgroundMode || quitting) return null;
+  if (hasLiveRenderer()) return mainWin && !mainWin.isDestroyed() ? mainWin : petWin;
+  mainBackgroundOnly = true;
+  return createMain({ hidden: true });
 }
 
 function createPet() {
@@ -239,6 +291,7 @@ function createPet() {
 }
 
 function showMain() {
+  mainBackgroundOnly = false;
   createMain();
   if (petWin && !petWin.isDestroyed()) petWin.hide();
   mainWin.show();
@@ -508,11 +561,22 @@ ipcMain.handle('ww-link', async (event, op, args = {}) => {
       }
       case 'pc-stop': return { ok: deviceLink.pc.stop(String(args.deviceId || ''), 'desktop-stop-requested') };
       case 'remove': return deviceLink.removeDevice(String(args.deviceId || ''));
+      case 'trust-options': return deviceLink.setTrustOptions(args.options || args);
       case 'clear-history': return deviceLink.clearHistory();
       case 'media-command': return await deviceLink.mediaController?.(String(args.action || 'status'), args.args || {});
       case 'accept-file': return await deviceLink.acceptIncomingFile(String(args.offerId || ''), args.accepted !== false);
       case 'offer-file': return await deviceLink.offerFile(String(args.deviceId || ''), args.file || {});
       case 'send-relay': return deviceLink.sendEvent(String(args.deviceId || ''), 'relay', { kind: String(args.kind || ''), payload: args.payload || {} });
+      // 发 media-command 到指定设备（电脑端 → 手机端控制通路）。手机端已在 DeviceLinkService 加了 media-command 分支。
+      case 'send-media-command': {
+        const deviceId = String(args.deviceId || '');
+        if (!deviceId) return { ok: false, error: 'need-device-id' };
+        const allowed = ['status', 'play-pause', 'play', 'pause', 'next', 'previous', 'seek'];
+        const action = String(args.action || 'status');
+        if (!allowed.includes(action)) return { ok: false, error: 'bad-action' };
+        // sendEvent 是 fire-and-forget；真实结果靠手机端回 media-result / media-state（会通过 linkMedia.onLinkMedia 进来）。
+        return deviceLink.sendEvent(deviceId, 'media-command', { action, args: args.args || {} });
+      }
       default: return { ok: false, error: 'unknown-op' };
     }
   } catch (err) {
@@ -682,6 +746,19 @@ ipcMain.on('ww-browser-nav', (event, op) => {
   else if (op === 'close') webWin.close();
 });
 
+function closePet() {
+  // 关闭悬浮层只收起桌宠并退出桌面模式；不弹出主窗口，留在托盘/后台继续运行
+  desktopMode = false;
+  saveState();
+  if (petWin && !petWin.isDestroyed()) {
+    const w = petWin;
+    petWin = null;
+    try { w.destroy(); } catch {}
+  }
+  if (backgroundMode) ensureBackgroundRenderer();
+  pushState();
+}
+
 function setDesktopMode(on) {
   desktopMode = !!on;
   saveState();
@@ -694,19 +771,76 @@ function setDesktopMode(on) {
   pushState();
 }
 
+function setBackgroundMode(on) {
+  backgroundMode = !!on;
+  saveState();
+  if (backgroundMode) {
+    ensureBackgroundRenderer();
+  } else if (mainBackgroundOnly && mainWin && !mainWin.isDestroyed() && !mainWin.isVisible()) {
+    // 仅由后台模式拉起的隐藏渲染层：关掉后台模式后释放，恢复原来的托盘驻留行为
+    const w = mainWin;
+    mainWin = null;
+    mainBackgroundOnly = false;
+    try { w.destroy(); } catch {}
+  }
+  syncBackgroundBlocker();
+  pushState();
+  return { ok: true, background: backgroundMode };
+}
+
 function wake() {
+  // 后台运行模式：提醒/主动互动只推事件和系统通知，不弹窗也不抢焦点
+  if (backgroundMode) return;
   if (petWin && !petWin.isDestroyed()) petWin.showInactive();
   else if (mainWin && !mainWin.isDestroyed()) mainWin.show();
   else if (desktopMode) showPet();
   else showMain();
 }
 
-function fireTest() {
-  wake();
-  const r = remState.list.find(x => x.key === 'offwork') || remState.list[0];
-  for (const w of [petWin, mainWin]) {
-    if (w && !w.isDestroyed()) w.webContents.send('ww-reminder', r);
+function showReminderNotification(rem) {
+  if (!Notification.isSupported()) return;
+  const isOne = rem && String(rem.key || '').startsWith('one-');
+  const title = isOne ? '晚晚的提醒' : '晚晚 · ' + ((rem && rem.title) || '提醒');
+  const body = (rem && (rem.line || rem.body || rem.title)) || '时间到啦';
+  try {
+    const n = new Notification({ title, body, icon: ICON });
+    n.on('click', () => showMain());
+    n.show();
+  } catch {}
+}
+
+/** 把提醒事件推给已加载完成的渲染层；返回是否有渲染层接收。 */
+function sendReminderToRenderers(rem) {
+  const targets = [petWin, mainWin].filter(w =>
+    w && !w.isDestroyed() && !w.webContents.isLoading());
+  for (const w of targets) {
+    try { w.webContents.send('ww-reminder', rem); } catch {}
   }
+  return targets.length > 0;
+}
+
+function dispatchReminder(rem, opts = {}) {
+  if (backgroundMode) {
+    ensureBackgroundRenderer();
+    // 后台模式不弹窗不抢焦点：事件交给隐藏渲染层执行（由前端发通知/播报），
+    // 只有当渲染层尚未就绪或明确要求时才补原生系统通知兜底。
+    const delivered = sendReminderToRenderers(rem);
+    if (!delivered || opts.forceNotify) showReminderNotification(rem);
+    return delivered;
+  }
+  wake();
+  for (const w of [petWin, mainWin]) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send('ww-reminder', rem); } catch {}
+    }
+  }
+  return true;
+}
+
+function fireTest() {
+  const r = remState.list.find(x => x.key === 'offwork') || remState.list[0];
+  // 后台模式下测试也保持静默：只发系统通知并让隐藏渲染层执行。
+  dispatchReminder(r, { forceNotify: backgroundMode });
 }
 
 const firedAt = {};
@@ -721,10 +855,7 @@ function scheduler() {
     const k = day + ':' + r.key;
     if (firedAt[k]) continue;
     firedAt[k] = true;
-    wake();
-    for (const w of [petWin, mainWin]) {
-      if (w && !w.isDestroyed()) w.webContents.send('ww-reminder', r);
-    }
+    dispatchReminder(r);
   }
   // 一次性提醒：到点回推给窗口让晚晚开口，触发即销账
   if (Array.isArray(remState.ones) && remState.ones.length) {
@@ -733,20 +864,64 @@ function scheduler() {
     if (due.length) {
       remState.ones = remState.ones.filter(o => !due.includes(o));
       saveRemindersFile();
-      wake();
-      for (const o of due) {
-        for (const w of [petWin, mainWin]) {
-          if (w && !w.isDestroyed()) w.webContents.send('ww-reminder', { key: 'one-' + o.id, body: o.msg });
-        }
-      }
+      for (const o of due) dispatchReminder({ key: 'one-' + o.id, body: o.msg });
     }
   }
 }
 
 ipcMain.on('ww-notify', (e, title, body) => {
-  if (Notification.isSupported()) new Notification({ title, body, icon: ICON, silent: false }).show();
+  if (!Notification.isSupported()) return;
+  try {
+    const n = new Notification({ title, body, icon: ICON, silent: false });
+    n.on('click', () => showMain());
+    n.show();
+  } catch {}
 });
-ipcMain.on('ww-wake', wake);
+// ---------- 桌面端后台语音陪伴 ----------
+// Windows 本地语音识别在主进程常驻，识别文本推给界面，AI 回复与语音播报仍由渲染层负责。
+function broadcastBgVoiceText(payload) {
+  // 只能有一个窗口消费听写结果，否则主窗口 + 桌宠窗口会各回一句、叠音。
+  // 主窗口优先；桌面模式开机自启时可能只有桌宠窗口，用它兜底。
+  const w = mainWin && !mainWin.isDestroyed() ? mainWin : (petWin && !petWin.isDestroyed() ? petWin : null);
+  if (w) w.webContents.send('ww-bg-voice-text', payload);
+}
+function broadcastBgVoiceState() {
+  const s = bgVoice.status();
+  for (const w of [mainWin, petWin]) {
+    if (w && !w.isDestroyed()) w.webContents.send('ww-bg-voice-state', s);
+  }
+  updateTrayMenu();
+}
+function bgVoiceErrorText(code) {
+  const c = String(code || '');
+  if (c === 'script-missing') return '语音识别组件缺失，请重新安装晚晚';
+  if (c.startsWith('no-zh-recognizer')) return '系统没有中文语音识别引擎，请在 Windows 设置 → 时间和语言 → 语言 里安装中文语音包';
+  if (c === 'no-microphone') return '没有检测到麦克风，请检查设备后重试';
+  if (c === 'start-timeout') return '语音识别启动超时，请检查麦克风后重试';
+  if (c === 'spawn-failed') return '无法启动系统语音识别';
+  if (c.startsWith('process-error') || c === 'recognizer-exited') return '语音识别进程意外退出，可重新打开开关';
+  return '启动失败：' + c;
+}
+const bgVoice = new DesktopBackgroundVoice({
+  userDataPath: app.getPath('userData'),
+  onText: broadcastBgVoiceText,
+  onState: broadcastBgVoiceState,
+});
+
+ipcMain.handle('ww-bg-voice', async (event, op, args = {}) => {
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  if (!allowed) return { ok: false, error: 'denied' };
+  switch (String(op || 'status')) {
+    case 'status': return bgVoice.status();
+    case 'start': return await bgVoice.start();
+    case 'stop': return bgVoice.stop();
+    case 'pause': return bgVoice.pause();
+    case 'resume': return bgVoice.resume();
+    default: return { ok: false, error: 'unknown-op' };
+  }
+});
+
+ipcMain.on('ww-wake', () => wake());
 ipcMain.on('ww-set-reminders', (e, p) => {
   if (p && Array.isArray(p.list)) {
     remState = { on: p.on !== false, list: p.list, ones: Array.isArray(p.ones) ? p.ones : [] };
@@ -756,8 +931,22 @@ ipcMain.on('ww-set-reminders', (e, p) => {
 // 旧通道：on = 进入桌面模式；off = 只把主窗口叫出来，桌面模式本身保持不变
 ipcMain.on('ww-pet-mode', (e, on) => { if (on) setDesktopMode(true); else showMain(); });
 ipcMain.on('ww-set-desktop-mode', (e, on) => setDesktopMode(on));
+ipcMain.on('ww-close-pet', e => {
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (w && w !== petWin) return;
+  closePet();
+});
 ipcMain.on('ww-show-main', () => showMain());
 ipcMain.handle('ww-get-desktop-mode', () => desktopMode);
+ipcMain.handle('ww-get-background-mode', event => {
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  return allowed ? backgroundMode : false;
+});
+ipcMain.handle('ww-set-background-mode', (event, on) => {
+  const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
+  if (!allowed) return { ok: false, error: 'denied' };
+  return setBackgroundMode(!!on);
+});
 ipcMain.handle('ww-login-item', (event, op) => {
   const allowed = [mainWin, petWin].some(w => w && !w.isDestroyed() && event.sender === w.webContents);
   if (!allowed) return { ok: false, error: 'denied' };
@@ -819,7 +1008,7 @@ function useChromiumNet(url) {
     return /(^|\.)(google\.com|googleusercontent\.com|ggpht\.com|gstatic\.com|youtube\.com|ytimg\.com)$/.test(host);
   } catch { return false; }
 }
-function netFetchChromium(url, referrer = '') {
+function netFetchChromium(url, referrer = '', timeoutMs = 25000, extraHeaders = null) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -833,11 +1022,14 @@ function netFetchChromium(url, referrer = '') {
       const req = net.request({ url, session: session.defaultSession, redirect: 'follow' });
       req.setHeader('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36');
       req.setHeader('Accept-Language', 'en-US,en;q=0.9,zh-CN;q=0.8');
+      for (const [k, v] of Object.entries(extraHeaders || {})) {
+        try { req.setHeader(k, v); } catch {}
+      }
       if (referrer) req.setHeader('Referer', referrer);
       timer = setTimeout(() => {
         try { req.abort(); } catch {}
         finish(reject, new Error('timeout'));
-      }, 25000);
+      }, timeoutMs);
       req.on('response', res => {
         if (res.statusCode !== 200) {
           res.resume();
@@ -867,8 +1059,25 @@ function netFetchChromium(url, referrer = '') {
 }
 
 // 替渲染进程抓任意 URL（绕开 CORS），返回 base64 字节
-function netFetch(url, depth = 0, referrer = '') {
-  if (app.isReady() && useChromiumNet(url)) return netFetchChromium(url, referrer);
+// extraHeaders：渲染层带来的自定义请求头（per-host 专用 UA 等）。会覆盖默认 UA。
+const FETCH_DENY_HEADERS = new Set(['host', 'content-length', 'connection', 'transfer-encoding']);
+
+function sanitizeRequestHeaders(h) {
+  const out = {};
+  if (!h || typeof h !== 'object') return out;
+  for (const [k, v] of Object.entries(h)) {
+    const key = String(k || '').trim();
+    if (!key || FETCH_DENY_HEADERS.has(key.toLowerCase())) continue;
+    if (v == null) continue;
+    const val = String(v).trim();
+    if (!val || val.length > 500) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
+function netFetch(url, depth = 0, referrer = '', timeoutMs = 20000, extraHeaders = null) {
+  if (app.isReady() && useChromiumNet(url)) return netFetchChromium(url, referrer, timeoutMs, extraHeaders);
   return new Promise((resolve, reject) => {
     if (depth > 5) return reject(new Error('too-many-redirects'));
     const mod = url.startsWith('https:') ? https : http;
@@ -882,12 +1091,13 @@ function netFetch(url, depth = 0, referrer = '') {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
         'Accept': '*/*', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
         ...(referer ? { Referer: referer } : {}),
+        ...(extraHeaders || {}),
       },
-      timeout: 20000,
+      timeout: timeoutMs,
     }, res => {
       if (res.statusCode >= 301 && res.statusCode <= 308 && res.headers.location) {
         res.resume();
-        return resolve(netFetch(new URL(res.headers.location, url).href, depth + 1, referrer));
+        return resolve(netFetch(new URL(res.headers.location, url).href, depth + 1, referrer, timeoutMs, extraHeaders));
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error('http-' + res.statusCode)); }
       const chunks = [];
@@ -922,6 +1132,16 @@ function parseMediaStdout(stdout) {
 function broadcastMedia(state) {
   for (const w of [mainWin, petWin]) {
     if (w && !w.isDestroyed()) w.webContents.send('ww-media', state);
+  }
+  // 媒体监听开启 + 设备互联就绪时，把本机媒体状态通过 relay 广播给所有已连接的手机。
+  // 手机端 mediaWatch.js 会订阅 ww-link-relay，挑出 kind='media-sync' 融合到远端媒体上下文。
+  if (deviceLink.state.enabled && state && typeof state === 'object') {
+    try {
+      for (const d of deviceLink.state.devices || []) {
+        if (!d || !d.id) continue;
+        deviceLink.sendEvent(d.id, 'relay', { kind: 'media-sync', payload: state }).catch(() => {});
+      }
+    } catch {}
   }
 }
 
@@ -983,7 +1203,11 @@ ipcMain.handle('ww-sys', async (e, op, args = {}) => {
       case 'fetch': {
         const url = String(args.url || '').trim();
         if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'bad-url' };
-        try { return { ok: true, ...(await netFetch(url, 0, String(args.referrer || ''))) }; }
+        // 渲染层可指定超时（如片源「全部测连通」用 10s）；未指定时沿用原来的 25s 默认值
+        const timeoutMs = Math.max(1000, Math.min(120000, Number(args.timeoutMs) || 25000));
+        // 渲染层可带自定义请求头（如从 TVBox 配置导入的 per-host 专用 UA）
+        const extraHeaders = sanitizeRequestHeaders(args.headers);
+        try { return { ok: true, ...(await netFetch(url, 0, String(args.referrer || ''), timeoutMs, extraHeaders)) }; }
         catch (err) { return { ok: false, error: String(err && err.message || err) }; }
       }
       case 'clipboard-read':
@@ -1133,6 +1357,31 @@ ipcMain.handle('ww-sys', async (e, op, args = {}) => {
           return { ok: false, active: false, error: String(err && err.message || err) };
         }
       }
+      // 本机媒体控制：桌面端 WebView 直接调时走这个 op（走 media-watch.ps1 -Action）；
+      // 手机端原生桥也有对应 API。设备互联场景下，对端发来的 media-command 会由
+      // deviceLink.mediaController 统一处理（它也走 media-watch.ps1）。
+      case 'media-control': {
+        const allowed = ['status', 'play-pause', 'play', 'pause', 'next', 'previous', 'seek'];
+        const action = String(args.action || 'status');
+        if (!allowed.includes(action)) return { ok: false, error: 'bad-action', allowed };
+        if (!PS_MEDIA_WATCH) return { ok: false, error: 'script-missing' };
+        const positionMs = Math.max(0, Math.min(24 * 3600 * 1000, Math.round(Number(args.position) || 0)));
+        const script = `param($a,$p)\n& ${JSON.stringify(path.join(__dirname, 'media-watch.ps1'))} -Action $a -PositionMs $p`;
+        try {
+          const r = await runPs(script, 12000);
+          if (!r.ok) return { ok: false, error: 'ps-failed', detail: clip(r.stderr || r.stdout, 500) };
+          const state = parseMediaStdout(r.stdout);
+          return state || { ok: false, active: false };
+        } catch (err) {
+          return { ok: false, active: false, error: String(err && err.message || err) };
+        }
+      }
+      case 'cms-bridge-start':
+        return cmsBridge.start(Number(args.port) || undefined);
+      case 'cms-bridge-stop':
+        return cmsBridge.stop();
+      case 'cms-bridge-status':
+        return cmsBridge.status();
       default:
         return { ok: false, error: 'unknown-op:' + op };
     }
@@ -1291,6 +1540,57 @@ function buildTrayMenu() {
   return Menu.buildFromTemplate([
     { label: '打开晚晚', click: () => showMain() },
     { label: '桌面模式', type: 'checkbox', checked: desktopMode, click: item => setDesktopMode(item.checked) },
+    {
+      label: '后台运行模式', type: 'checkbox', checked: backgroundMode,
+      click: item => {
+        setBackgroundMode(item.checked);
+        if (Notification.isSupported()) {
+          new Notification({
+            title: '晚晚',
+            body: backgroundMode ? '后台运行模式已开启：隐藏窗口也会继续提醒和陪伴' : '后台运行模式已关闭',
+            icon: ICON,
+          }).show();
+        }
+      },
+    },
+    {
+      label: '后台语音陪伴', type: 'checkbox', checked: bgVoice.status().on,
+      click: item => {
+        Promise.resolve(item.checked ? bgVoice.start() : bgVoice.stop()).then(r => {
+          if (r && r.ok === false && Notification.isSupported()) {
+            new Notification({ title: '后台语音陪伴', body: bgVoiceErrorText(r.error), icon: ICON }).show();
+          }
+        }).catch(() => {});
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '片源解析桥',
+      click: () => {
+        cmsBridge.status().then(st => {
+          if (st.running) {
+            cmsBridge.stop().then(() => {
+              if (Notification.isSupported()) new Notification({ title: '片源解析桥', body: '已停止，手机端将无法取源', icon: ICON }).show();
+            });
+            return;
+          }
+          cmsBridge.start().then(r => {
+            if (!r.ok) {
+              if (Notification.isSupported()) new Notification({ title: '片源解析桥', body: '启动失败：' + (r.error || '未知原因'), icon: ICON }).show();
+              return;
+            }
+            const url = (r.urls && r.urls[0]) || ('http://127.0.0.1:' + r.port);
+            if (Notification.isSupported()) {
+              new Notification({
+                title: '片源解析桥已启动',
+                body: '手机端片源地址填：' + url + '/site/<站点key>/\n共 ' + r.siteCount + ' 个站点',
+                icon: ICON,
+              }).show();
+            }
+          }).catch(() => {});
+        });
+      },
+    },
     { type: 'separator' },
     { label: '试一条提醒', click: fireTest },
     { type: 'separator' },
@@ -1307,9 +1607,11 @@ if (!singleInstanceLock) {
     // 已经在运行时，登录项再次触发不应把用户的窗口抢到前台。
     if (Array.isArray(argv) && argv.includes('--ww-autostart')) return;
     if (mainWin && !mainWin.isDestroyed()) {
+      mainBackgroundOnly = false;
       if (mainWin.isMinimized()) mainWin.restore();
       mainWin.show();
       mainWin.focus();
+      pushState();
     } else {
       showMain();
     }
@@ -1327,13 +1629,15 @@ app.whenReady().then(() => {
   loadReminders();
   if (process.env.WW_PET === '1') desktopMode = true;
   if (startedByLoginItem) {
-    // 开机不抢焦点：桌面模式用户保留桌宠，其余只驻留托盘，提醒和后台连接照常运行。
+    // 开机不抢焦点：桌面模式用户保留桌宠；后台模式创建隐藏渲染层；其余只驻留托盘。
     if (desktopMode) showPet();
+    else if (backgroundMode) ensureBackgroundRenderer();
   } else if (desktopMode) showPet(); else showMain();
   tray = new Tray(ICON);
-  tray.setToolTip('晚晚 · 住在桌面上的女朋友');
-  tray.setContextMenu(buildTrayMenu());
   tray.on('click', () => showMain());
+  bgVoice.restore().catch(() => {});
+  syncBackgroundBlocker();
+  updateTrayMenu();
   setInterval(scheduler, 15000);
   if (process.env.WW_TEST_REMIND === '1') setTimeout(fireTest, 6000);
 });
@@ -1341,6 +1645,11 @@ app.whenReady().then(() => {
 app.on('window-all-closed', e => { /* tray keeps her alive */ });
 app.on('before-quit', () => {
   quitting = true;
+  if (bgBlockerId != null) {
+    try { if (powerSaveBlocker.isStarted(bgBlockerId)) powerSaveBlocker.stop(bgBlockerId); } catch {}
+    bgBlockerId = null;
+  }
+  try { bgVoice.dispose(); } catch {}
   try { pcInput.stop(); } catch {}
   try { pcNativeCapture.stop(); } catch {}
   try { rtcPcHost.closeAll(); } catch {}

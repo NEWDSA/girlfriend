@@ -23,7 +23,9 @@ final class AiProfile {
         p.local = o.optBoolean("local", false);
         // 旧版本只传 local：保留当时的短上下文/关闭思考默认；新版显式传值可覆盖。
         p.compact = o.has("compact") ? o.optBoolean("compact") : p.local;
-        p.disableThinking = o.has("disableThinking") ? o.optBoolean("disableThinking") : p.local;
+        String lowerModel = p.model.toLowerCase();
+        boolean flashDefault = lowerModel.startsWith("deepseek-flash") || lowerModel.startsWith("deepseek-v4-flash");
+        p.disableThinking = o.has("disableThinking") ? o.optBoolean("disableThinking") : (p.local || flashDefault);
         p.historyLimit = o.optInt("historyLimit", p.local ? 6 : 0);
         p.maxTokens = o.optInt("maxTokens", p.local ? 512 : 0);
         return p.usable() ? p : null;
@@ -57,15 +59,28 @@ final class AiProfile {
     }
 
     int outputTokens(int sceneDefault) {
-        return maxTokens > 0 ? Math.min(sceneDefault, maxTokens) : sceneDefault;
+        // maxTokens 是用户在模型设置里调节的输出 Token 上限：>0 时调大或调小都直接生效，0 跟随场景默认。
+        if (maxTokens > 0) return Math.max(64, Math.min(32000, maxTokens));
+        return sceneDefault;
+    }
+
+    boolean isDeepSeek() {
+        String m = model == null ? "" : model.toLowerCase();
+        String b = base == null ? "" : base.toLowerCase();
+        return m.contains("deepseek") || b.contains("deepseek");
     }
 
     void applyRequestOptions(JSONObject body, int sceneDefaultTokens) throws Exception {
         body.put("max_tokens", outputTokens(sceneDefaultTokens));
         if (disableThinking) {
+            JSONArray messages = body.optJSONArray("messages");
+            if (isDeepSeek()) {
+                // DeepSeek V4 思考模型：reasoning 与正文共用 max_tokens，用 thinking.type=disabled 关闭。
+                body.put("thinking", new JSONObject().put("type", "disabled"));
+                return;
+            }
             body.put("reasoning_format", "auto");
             body.put("chat_template_kwargs", new JSONObject().put("enable_thinking", false));
-            JSONArray messages = body.optJSONArray("messages");
             if (messages != null) {
                 for (int i = 0; i < messages.length(); i++) {
                     JSONObject m = messages.optJSONObject(i);

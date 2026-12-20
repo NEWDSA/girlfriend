@@ -1,11 +1,28 @@
 // 自主换装/换场景的资产层：在线服装包 manifest 拉取、图片下载压缩、文生图 API、IndexedDB 图片存储、多源网上搜图。
 import { getText, getBlob } from './net.js';
 import { isPhoneApp, isElectron } from './platform.js';
+import { stripWatermark } from './watermark.js';
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem('wwp-' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('wwp-' + k, JSON.stringify(v)); } catch {} },
 };
+
+// ---------- 水印过滤：源头拦截 ----------
+// 已知水印密集的素材站域名，直接跳过，避免浪费下载/去水印算力
+const WATERMARK_DOMAINS = [
+  /\bzcool\.com\.cn/i,       // 站酷
+  /\b(istockphoto|shutterstock|gettyimages)\.com/i,
+  /\b(huaban|banzhaojie|duitang|weibo\.com\/(?:pic|tv|photo))/i,
+  /\bpinimg\.com/i,          // Pinterest 大图带水印
+  /\baliexpress\.com/i,      // 商品图水印
+];
+function isWatermarkHeavy(url) {
+  try {
+    const host = new URL(url).hostname;
+    return WATERMARK_DOMAINS.some(re => re.test(host));
+  } catch { return false; }
+}
 
 // 搜索结果的下载线索：AI 只把原图 url 传回来时，仍能找到缩略图和来源页做防盗链兜底。
 const imageHints = new Map();
@@ -128,6 +145,7 @@ export async function urlToDataURL(url, max = 768, q = 0.8, options = null) {
     cv.width = Math.max(1, Math.round(img.width * s));
     cv.height = Math.max(1, Math.round(img.height * s));
     cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+    stripWatermark(cv);
     const hasAlpha = /png|webp/.test(blob.type);
     return cv.toDataURL(hasAlpha ? 'image/webp' : 'image/jpeg', q);
   } finally { if (objUrl) URL.revokeObjectURL(objUrl); }
@@ -440,13 +458,15 @@ export async function searchImages(query, kind = 'any') {
     srcOpenverse(enQ || q).catch(() => []),
     en ? srcMet(en).catch(() => []) : Promise.resolve([]),
   ]);
-  // 中文搜图结果相关性通常更高；百度/360/Google 交替合并，别让某一家前几条占满候选。
-  const lists = [interleaveImages(baidu, so360, google), commons, commonsZh, openverse, met];
+  // 源优先级：开放版权源（Commons/Openverse/Met）先放，水印最少；
+  // 百度/360/Google 作为兜底后补。已知水印密集域名一律跳过，避免浪费下载+去水印算力。
+  const lists = [commons, commonsZh, openverse, met, interleaveImages(baidu, so360, google)];
   const seen = new Set();
   const out = [];
   for (const arr of lists) for (const r of arr) {
     if (!r.url || seen.has(r.url)) continue;
     seen.add(r.url);
+    if (isWatermarkHeavy(r.url)) continue;
     out.push(r);
   }
   if (!out.length) throw new Error('web-no-result');

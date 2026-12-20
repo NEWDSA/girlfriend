@@ -28,6 +28,24 @@ export function phonePair(host, port, code) {
   return parse(nativeBridge.linkPair(host, Number(port) || 47820, code), { ok: false, error: 'pair-failed' });
 }
 
+/** 免码连接第一步：向电脑取一次性挑战值。 */
+export function phoneTrustChallenge(host, port, deviceId) {
+  if (!nativeBridge?.linkTrustChallenge) return { ok: false, error: 'unsupported' };
+  return parse(nativeBridge.linkTrustChallenge(host, Number(port) || 47820, String(deviceId || '')), { ok: false, error: 'challenge-failed' });
+}
+
+/** 免码连接第二步：原生层用设备私钥签挑战，换回 24 小时短时 token。 */
+export function phoneTrustedConnect(host, port, deviceId, nonce) {
+  if (!nativeBridge?.linkTrustedConnect) return { ok: false, error: 'unsupported' };
+  return parse(nativeBridge.linkTrustedConnect(host, Number(port) || 47820, String(deviceId || ''), String(nonce || '')), { ok: false, error: 'connect-failed' });
+}
+
+/** 局域网发现：找出同一网络的电脑。回应里不含 token。 */
+export function phoneDiscover() {
+  if (!nativeBridge?.linkDiscover) return { ok: false, error: 'unsupported', devices: [] };
+  return parse(nativeBridge.linkDiscover(), { ok: false, error: 'discover-failed', devices: [] });
+}
+
 export function phoneSetEnabled(on) {
   if (!nativeBridge?.linkSetEnabled) return { ok: false, error: 'unsupported' };
   return parse(nativeBridge.linkSetEnabled(!!on), { ok: false });
@@ -175,6 +193,16 @@ export function pairErrorText(error) {
     case 'cannot-connect': return '连不上电脑。请检查地址、端口、同一 Wi-Fi/Tailscale 和 Windows 防火墙';
     case 'bad-host': return '电脑地址格式不正确';
     case 'bad-code': return '请输入 6 位配对码';
+    case 'trusted-disabled': return '电脑已关闭“可信设备免配对码”，请用 6 位配对码连接';
+    case 'not-trusted': return '这台电脑还没有登记本机为可信设备，请先用配对码连接一次';
+    case 'unknown-device': return '电脑端找不到这台设备的配对记录，请先重新配对一次';
+    case 'bad-or-expired-nonce': return '免码连接超时了，请再试一次';
+    case 'bad-signature': return '免码连接校验没通过，请重新配对一次';
+    case 'no-trust-key': return '本机缺少设备密钥，请重新安装或重新配对';
+    case 'need-device-id': return '缺少设备标识，请重新配对一次';
+    case 'need-nonce': return '缺少挑战值，请重新连接';
+    case 'discover-failed': return '没找到电脑。可以确认两台设备连在同一个 Wi-Fi，或直接填写电脑 IP 地址';
+    case 'unsupported': return '当前版本不支持免码连接，请更新晚晚 App';
     default: return error || '配对失败';
   }
 }

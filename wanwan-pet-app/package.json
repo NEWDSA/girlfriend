@@ -1,6 +1,6 @@
 {
   "name": "wanwan-pet-app",
-  "version": "1.2.0",
+  "version": "1.2.2",
   "description": "晚晚 · 陪伴型电子女友（Web / Windows 桌面 / Android）",
   "main": "desktop/main.js",
   "scripts": {
@@ -10,7 +10,9 @@
     "dist:win-installer": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win-installer",
     "android:sync": "powershell -ExecutionPolicy Bypass -File build.ps1 android-sync",
     "android:apk": "powershell -ExecutionPolicy Bypass -File build.ps1 android-apk",
-    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/prompt-center.test.js && node tests/skill-center.test.js && node tests/prompt-brain.test.js && node tests/device-link.test.js && node --test tests/rtc-signaling.test.js && node tests/pc-input.test.js && node tests/remote-viewport.test.js && node tests/phone-control-panel.test.js && node tests/remote-input.test.js && node tests/code-projects.test.js && node tests/code-runtime.test.js && node tests/code-tools.test.js"
+    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/prompt-center.test.js && node tests/skill-center.test.js && node tests/prompt-brain.test.js && node tests/ai-failure.test.js && node tests/device-link.test.js && node tests/link-auth.test.js && node tests/trusted-connect.test.js && node tests/backup-restore.test.js && node tests/cms-source-health.test.js && node tests/cms-plugin-detect.test.js && node tests/cms-bridge.test.js && node tests/tvbox-config.test.js && node tests/lazy-bundles.test.js && node tests/outfit-click.test.js && node tests/overlay-controls.test.js && node tests/background-mode.test.js && node --test tests/rtc-signaling.test.js && node tests/pc-input.test.js && node tests/remote-viewport.test.js && node tests/phone-control-panel.test.js && node tests/remote-input.test.js && node tests/code-projects.test.js && node tests/code-runtime.test.js && node tests/code-tools.test.js",
+    "test:ci": "node scripts/test-gate.js",
+    "release:manifest": "node scripts/release-manifest.js"
   },
   "keywords": [],
   "author": "",
@@ -32,7 +34,10 @@
       "wanwan-pet/assets2d/**/*",
       "wanwan-pet/assets3d/alina.glb",
       "wanwan-pet/assets3d/pet.js",
+      "wanwan-pet/assets3d/hls.min.js",
       "wanwan-pet/assets3d/code-workspace.js",
+      "wanwan-pet/assets3d/doc-readers.js",
+      "wanwan-pet/assets3d/scene3d.js",
       "package.json"
     ],
     "asar": true,

@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
+const dgram = require('dgram');
 const { EventEmitter } = require('events');
 const { WebSocketServer, WebSocket } = require('ws');
 const { LinkFileStore, MAX_FILE_SIZE } = require('./link-files');
@@ -18,6 +19,67 @@ const PAIR_TTL_MS = 10 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 25000;
 const MAX_BODY = 32 * 1024;
 const HISTORY_LIMIT = 40;
+// 可信设备：配对时交换设备公钥，之后用“私钥签挑战”换短时 token，不再需要 6 位码。
+const TRUSTED_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 短时 token 24 小时有效，过期后客户端无感重签
+const TRUSTED_CHALLENGE_TTL_MS = 60 * 1000;         // 挑战值 60 秒内有效且一次性使用
+const DISCOVERY_PROTOCOL = 'WANWAN_DISCOVER_v1';
+const DISCOVERY_PORT = DEFAULT_PORT;
+const DISCOVERY_RATE_LIMIT = 30;                    // 每分钟每 IP 最多回应多少次发现请求
+
+const DEFAULT_PERMISSIONS = { tasks: true, mcp: true, files: true, control: true };
+
+function defaultPermissions() {
+  return { ...DEFAULT_PERMISSIONS };
+}
+
+function normalizePermissions(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  for (const key of Object.keys(DEFAULT_PERMISSIONS)) {
+    out[key] = src[key] === undefined ? DEFAULT_PERMISSIONS[key] : !!src[key];
+  }
+  return out;
+}
+
+/** 公钥指纹：用于界面展示与发现包匹配，不泄露公钥原文。 */
+function keyFingerprint(publicKey) {
+  try {
+    return crypto.createHash('sha256').update(String(publicKey || '')).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+/** 解析 SPKI base64 公钥；解析失败返回 null（视为不可信）。 */
+function parsePublicKey(publicKey) {
+  try {
+    const raw = Buffer.from(String(publicKey || '').trim(), 'base64');
+    if (raw.length < 32) return null;
+    return crypto.createPublicKey({ key: raw, format: 'der', type: 'spki' });
+  } catch {
+    return null;
+  }
+}
+
+/** 校验 ECDSA(P-256/SHA-256, DER) 签名。签名内容就是挑战字符串本身。 */
+function verifySignature(publicKey, payload, signature) {
+  const key = parsePublicKey(publicKey);
+  if (!key) return false;
+  try {
+    const sig = Buffer.from(String(signature || '').trim(), 'base64');
+    if (!sig.length) return false;
+    return crypto.verify('sha256', Buffer.from(String(payload || ''), 'utf8'), { key, dsaEncoding: 'der' }, sig);
+  } catch {
+    return false;
+  }
+}
+
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a == null ? '' : a), 'utf8');
+  const bb = Buffer.from(String(b == null ? '' : b), 'utf8');
+  if (!ba.length || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
 
 function text(value, max = 500) {
   return String(value == null ? '' : value).trim().slice(0, max);
@@ -67,13 +129,14 @@ function cleanArgs(action, args) {
 }
 
 class DeviceLinkServer extends EventEmitter {
-  constructor({ app, shell, Notification, showMain, captureScreen = null, pcInput = null, mcp = null }) {
+  constructor({ app, shell, Notification, showMain, captureScreen = null, pcInput = null, mcp = null, discoveryPort = null }) {
     super();
     this.app = app;
     this.shell = shell;
     this.Notification = Notification;
     this.showMain = showMain;
     this.mcp = mcp; // McpManager 引用，用于 /v1/mcp/* endpoint 和 desktop.mcpCall task
+    this.discoveryPort = Number(discoveryPort) > 0 ? Number(discoveryPort) : DISCOVERY_PORT;
     this.pc = new PcControlHub({ captureScreen, input: pcInput });
     this.pc.on('update', session => {
       this.emit('pc-update', session);
@@ -100,7 +163,16 @@ class DeviceLinkServer extends EventEmitter {
       // 复用现有 link update 通道，让面板上的按钮/统计同步刷新。
       this.emitStatus();
     });
-    this.state = { enabled: false, port: DEFAULT_PORT, devices: [], history: [] };
+    this.state = {
+      enabled: false,
+      port: DEFAULT_PORT,
+      devices: [],
+      history: [],
+      // 安全开关：配对成功后默认开启免码，可一键关闭回退到 6 位码。
+      trustedAutoConnect: true,
+      lanOnly: true,
+      highRiskConfirm: false,
+    };
     this.server = null;
     this.wss = null;
     this.sockets = new Map();
@@ -113,6 +185,11 @@ class DeviceLinkServer extends EventEmitter {
     this.pairExpiresAt = 0;
     this.pairAttempts = new Map();
     this.heartbeat = null;
+    // 免码通道的内存态：短时 token 会话与一次性挑战值。
+    this.sessions = new Map();
+    this.challenges = new Map();
+    this.discovery = null;
+    this.discoveryHits = new Map();
     this.load();
   }
 
@@ -122,16 +199,26 @@ class DeviceLinkServer extends EventEmitter {
       if (s && Array.isArray(s.devices)) {
         this.state.enabled = !!s.enabled;
         this.state.port = Number(s.port) || DEFAULT_PORT;
+        // 注意：这里必须显式列出所有字段，新增字段漏写会在重启后静默丢失。
         this.state.devices = s.devices.filter(d => d && d.id && d.tokenHash).map(d => ({
           id: String(d.id),
           tokenHash: String(d.tokenHash),
           name: text(d.name, 80) || '安卓手机',
           model: text(d.model, 120),
-          platform: 'android',
+          platform: text(d.platform, 20) || 'phone',
+          trustId: text(d.trustId, 80),
+          publicKey: text(d.publicKey, 1200),
+          publicKeyFingerprint: text(d.publicKeyFingerprint, 40) || keyFingerprint(d.publicKey),
+          permissions: normalizePermissions(d.permissions),
+          revoked: !!d.revoked,
+          tokenVersion: Number(d.tokenVersion) || 1,
           pairedAt: Number(d.pairedAt) || Date.now(),
           lastSeen: Number(d.lastSeen) || 0,
         }));
         this.state.history = Array.isArray(s.history) ? s.history.slice(0, HISTORY_LIMIT) : [];
+        this.state.trustedAutoConnect = s.trustedAutoConnect === undefined ? true : !!s.trustedAutoConnect;
+        this.state.lanOnly = s.lanOnly === undefined ? true : !!s.lanOnly;
+        this.state.highRiskConfirm = s.highRiskConfirm === undefined ? false : !!s.highRiskConfirm;
       }
     } catch {}
   }
@@ -162,6 +249,74 @@ class DeviceLinkServer extends EventEmitter {
     });
   }
 
+  /**
+   * 局域网发现：UDP 广播 WANWAN_DISCOVER_v1，回应设备名与公钥指纹。
+   * 回应里不含 token，也不含公钥原文，客户端仍要靠签名挑战换取凭据。
+   */
+  discoveryPayload() {
+    return {
+      ok: true,
+      protocol: 'wanwan-link-discovery',
+      version: PROTOCOL,
+      desktopName: os.hostname(),
+      tcpPort: this.state.port,
+      devices: (this.state.devices || [])
+        .filter(d => !d.revoked)
+        .map(d => ({
+          id: d.id,
+          name: d.name,
+          platform: d.platform,
+          trusted: !!d.publicKey,
+          publicKeyFingerprint: d.publicKeyFingerprint || '',
+        })),
+    };
+  }
+
+  startDiscovery() {
+    if (this.discovery) return;
+    let sock;
+    try {
+      sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    } catch {
+      return;
+    }
+    sock.on('error', () => {
+      try { sock.close(); } catch {}
+      if (this.discovery === sock) this.discovery = null;
+    });
+    sock.on('message', (msg, rinfo) => {
+      let raw = '';
+      try { raw = String(msg || '').trim(); } catch { return; }
+      if (raw !== DISCOVERY_PROTOCOL) return;
+      const now = Date.now();
+      const key = String(rinfo?.address || '');
+      let hit = this.discoveryHits.get(key);
+      if (!hit || hit.resetAt < now) hit = { count: 0, resetAt: now + 60 * 1000 };
+      hit.count++;
+      this.discoveryHits.set(key, hit);
+      if (hit.count > DISCOVERY_RATE_LIMIT) return;
+      const payload = Buffer.from(JSON.stringify(this.discoveryPayload()));
+      try { sock.send(payload, rinfo.port, rinfo.address); } catch {}
+    });
+    try {
+      sock.bind(this.discoveryPort, () => {
+        try { sock.setBroadcast(true); } catch {}
+      });
+      this.discovery = sock;
+    } catch {
+      try { sock.close(); } catch {}
+      this.discovery = null;
+    }
+  }
+
+  stopDiscovery() {
+    const sock = this.discovery;
+    this.discovery = null;
+    this.discoveryHits.clear();
+    if (!sock) return;
+    try { sock.close(); } catch {}
+  }
+
   publicDevice(d) {
     const entry = this.sockets.get(d.id);
     return {
@@ -172,6 +327,11 @@ class DeviceLinkServer extends EventEmitter {
       // sockets 的值是 { socket, device }，不能直接读 entry.link。
       online: !!(entry && entry.socket && entry.socket.link && entry.socket.link.authed),
       control: this.controlStatus.get(d.id) || { enabled: false, connected: false },
+      // 只暴露指纹与权限，不暴露公钥原文 / tokenHash。
+      trusted: !!d.publicKey,
+      publicKeyFingerprint: d.publicKeyFingerprint || '',
+      permissions: normalizePermissions(d.permissions),
+      revoked: !!d.revoked,
       pairedAt: d.pairedAt,
       lastSeen: d.lastSeen,
     };
@@ -194,6 +354,13 @@ class DeviceLinkServer extends EventEmitter {
       history: this.state.history.slice(0, 20),
       mirrors: this.mirror.publicAll(this.publicBase()),
       pcScreens: this.pc.publicAll(this.publicBase()),
+      trust: {
+        autoConnect: this.state.trustedAutoConnect !== false,
+        lanOnly: this.state.lanOnly !== false,
+        highRiskConfirm: !!this.state.highRiskConfirm,
+        sessionTtlMs: TRUSTED_SESSION_TTL_MS,
+        discoveryPort: this.discoveryPort,
+      },
     };
   }
 
@@ -218,6 +385,7 @@ class DeviceLinkServer extends EventEmitter {
         this.state.enabled = true;
         this.save();
         this.startHeartbeat();
+        this.startDiscovery();
         this.emitStatus();
         return { ok: true, ...this.status() };
       } catch (err) {
@@ -260,6 +428,10 @@ class DeviceLinkServer extends EventEmitter {
   async stop() {
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = null;
+    this.stopDiscovery();
+    // 短时 token 与挑战值只在内存里，服务停止即作废。
+    this.sessions.clear();
+    this.challenges.clear();
     this.mirror.closeAll('link-stopped');
     this.pc.closeAll('link-stopped');
     this.failControlsForDevice('', '设备互联已停止');
@@ -340,8 +512,9 @@ class DeviceLinkServer extends EventEmitter {
       }
       // MCP 工具列表（手机端用来刷新 getTools 缓存）
       if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/v1/mcp/tools') {
+        // 先鉴权再看服务是否可用：不给未授权调用方泄露状态。
+        if (!this.authorizeDevice(req, url, { requireToken: true, permission: 'mcp' })) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
         if (!this.mcp) { this.sendJson(res, 503, { ok: false, error: 'mcp-unavailable' }); return; }
-        if (!this.authorizeDevice(req, url)) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
         this.mcp.listAllTools().then(tools => {
           this.sendJson(res, 200, { ok: true, tools: tools || [] });
         }).catch(err => {
@@ -351,8 +524,8 @@ class DeviceLinkServer extends EventEmitter {
       }
       // MCP 工具调用（手机端执行 Excel 等）
       if (req.method === 'POST' && url.pathname === '/v1/mcp/call') {
+        if (!this.authorizeDevice(req, url, { requireToken: true, permission: 'mcp' })) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
         if (!this.mcp) { this.sendJson(res, 503, { ok: false, error: 'mcp-unavailable' }); return; }
-        if (!this.authorizeDevice(req, url)) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
         this.readJson(req, res, async body => {
           const tool = text(body.tool || body.toolName, 80);
           const serverId = text(body.serverId, 120);
@@ -368,7 +541,7 @@ class DeviceLinkServer extends EventEmitter {
       }
       // 手机端上传文件到桌面（用于 Excel 处理等）
       if (req.method === 'POST' && url.pathname === '/v1/mcp/upload') {
-        if (!this.authorizeDevice(req, url)) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
+        if (!this.authorizeDevice(req, url, { requireToken: true, permission: 'mcp' })) { this.sendJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
         // 允许大文件（默认 MAX_BODY 是 32KB，Excel xlsx 可能到 20MB）
         const origLimit = MAX_BODY;
         // 临时放宽到 25MB
@@ -392,6 +565,15 @@ class DeviceLinkServer extends EventEmitter {
       }
       if (req.method === 'POST' && url.pathname === '/v1/pair') {
         this.readJson(req, res, body => this.pair(req, res, body));
+        return;
+      }
+      // 可信设备免码通道：挑战 → 签名 → 换短时 token
+      if (req.method === 'POST' && url.pathname === '/v1/trusted-challenge') {
+        this.readJson(req, res, body => this.trustedChallenge(req, res, body));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/v1/trusted-connect') {
+        this.readJson(req, res, body => this.trustedConnect(req, res, body));
         return;
       }
       if (url.pathname.startsWith('/v1/files/')) {
@@ -448,21 +630,77 @@ class DeviceLinkServer extends EventEmitter {
   }
 
   /**
-   * 设备鉴权：匹配 query.token 或允许 DeviceLinkServer 已启用时的任何请求（同一局域网 + server 开关本身就是安全边界）。
-   * 返回 true 表示通过；false 表示被拒。
-   * 注意：严格来说设备 token 匹配是最安全的，但前端 JS 侧拿不到 token（存在原生端），
-   * 所以这里做了"DeviceLinkServer 已启用"兜底——server 默认关闭，用户需手动开启。
+   * 设备鉴权：token 支持 query.token 与 Authorization: Bearer <token>。
+   * 敏感接口（MCP 工具列表/调用/文件上传）传 requireToken:true，必须提供有效 token；
+   * 普通状态接口仍保留“服务已开启”兜底，避免破坏无需配对的状态探测。
+   *
+   * 有效 token 有两种：
+   *  1. 配对时下发的长期 token（设备记录里的 tokenHash）；
+   *  2. 可信设备用私钥签挑战换来的短时 token（sessions，24 小时有效）。
+   * 两种都会被撤销操作立即作废。
    */
-  authorizeDevice(req, url) {
-    const token = url.searchParams.get('token');
-    if (token) {
-      const h = digest(token);
-      const hit = this.state.devices.find(d => d.tokenHash === h);
-      if (hit) return true;
-      return false; // 带了 token 但不对 → 拒绝
+  authorizeDevice(req, url, options = {}) {
+    const requireToken = !!options.requireToken;
+    let token = url.searchParams.get('token') || '';
+    if (!token && req && req.headers) {
+      const header = req.headers.authorization || req.headers.Authorization || '';
+      const match = /^Bearer\s+(.+)$/i.exec(String(header).trim());
+      if (match) token = match[1].trim();
     }
-    // 没带 token → 兜底：server 必须已启用
+    if (token) {
+      const hit = this.verifyToken(token);
+      if (!hit) return false;
+      if (options.permission) {
+        const perms = this.devicePermissions(hit.deviceId);
+        if (!perms[options.permission]) return false;
+      }
+      return true;
+    }
+    if (requireToken) return false;
     return !!this.state.enabled;
+  }
+
+  /** 校验 token 并返回命中的身份信息；无效返回 null。 */
+  verifyToken(token) {
+    const raw = String(token || '');
+    if (!raw) return null;
+    const h = digest(raw);
+    const device = (this.state.devices || []).find(d => d.tokenHash === h && !d.revoked);
+    if (device) return { deviceId: device.id, scope: 'device' };
+    const session = this.sessions.get(h);
+    if (!session) return null;
+    if (session.expiresAt < Date.now()) { this.sessions.delete(h); return null; }
+    const owner = (this.state.devices || []).find(d => d.id === session.deviceId);
+    if (!owner || owner.revoked) { this.sessions.delete(h); return null; }
+    return { deviceId: session.deviceId, scope: 'session' };
+  }
+
+  /** WebSocket 鉴权用：token 必须属于指定设备。 */
+  verifyTokenForDevice(token, deviceId) {
+    const raw = String(token || '');
+    if (!raw) return false;
+    const h = digest(raw);
+    const device = (this.state.devices || []).find(d => d.id === deviceId);
+    if (device && !device.revoked && safeEqual(device.tokenHash, h)) return true;
+    const session = this.sessions.get(h);
+    if (!session) return false;
+    if (session.expiresAt < Date.now()) { this.sessions.delete(h); return false; }
+    if (session.deviceId !== deviceId) return false;
+    const owner = (this.state.devices || []).find(d => d.id === deviceId);
+    return !!(owner && !owner.revoked);
+  }
+
+  devicePermissions(deviceId) {
+    const device = (this.state.devices || []).find(d => d.id === deviceId);
+    return normalizePermissions(device && device.permissions);
+  }
+
+  /** 任务动作 → 权限项。用来做每台设备的细粒度开关。 */
+  actionPermission(action) {
+    const a = text(action, 80);
+    if (a === 'phone.mirrorStart' || a === 'desktop.pcControlStart' || a === 'phone.openControlSettings') return 'control';
+    if (a === 'file.transfer' || a === 'presentation.sync') return 'files';
+    return 'tasks';
   }
 
   /** readJson 的大文件变体（给 /v1/mcp/upload 用） */
@@ -508,12 +746,22 @@ class DeviceLinkServer extends EventEmitter {
     attempt.count = 0;
     const token = crypto.randomBytes(32).toString('base64url');
     const id = 'dev_' + crypto.randomBytes(8).toString('hex');
+    const platform = ['phone', 'desktop'].includes(text(body.platform, 20)) ? text(body.platform, 20) : 'phone';
+    const publicKey = text(body.publicKey, 1200);
+    const trusted = !!publicKey && !!parsePublicKey(publicKey);
     const device = {
       id,
       tokenHash: digest(token),
-      name: text(body.name, 80) || '安卓手机',
+      name: text(body.name, 80) || (platform === 'desktop' ? '另一台电脑' : '安卓手机'),
       model: text(body.model, 120),
-      platform: 'android',
+      platform,
+      // 交换公钥即建立长期信任；之后同网段可免 6 位码连接。
+      trustId: trusted ? id : '',
+      publicKey: trusted ? publicKey : '',
+      publicKeyFingerprint: trusted ? keyFingerprint(publicKey) : '',
+      permissions: defaultPermissions(),
+      revoked: false,
+      tokenVersion: 1,
       pairedAt: now,
       lastSeen: now,
     };
@@ -531,7 +779,116 @@ class DeviceLinkServer extends EventEmitter {
       token,
       port: this.state.port,
       desktopName: os.hostname(),
+      trusted,
+      publicKeyFingerprint: device.publicKeyFingerprint,
     });
+  }
+
+  /**
+   * 可信设备挑战：已配对且带公钥的设备，先取一个一次性 nonce。
+   * 未开启免码总开关、找不到设备或设备未交换公钥时一律拒绝。
+   */
+  trustedChallenge(req, res, body) {
+    const now = Date.now();
+    if (this.state.trustedAutoConnect === false) {
+      this.sendJson(res, 403, { ok: false, error: 'trusted-disabled' });
+      return;
+    }
+    const id = text(body.deviceId, 80);
+    const device = (this.state.devices || []).find(d => d.id === id);
+    if (!device || device.revoked) {
+      this.sendJson(res, 404, { ok: false, error: 'unknown-device' });
+      return;
+    }
+    if (!device.publicKey) {
+      this.sendJson(res, 403, { ok: false, error: 'not-trusted' });
+      return;
+    }
+    this.pruneChallenges();
+    const nonce = crypto.randomBytes(24).toString('base64url');
+    const expiresAt = now + TRUSTED_CHALLENGE_TTL_MS;
+    this.challenges.set(nonce, { deviceId: id, expiresAt });
+    this.sendJson(res, 200, { ok: true, deviceId: id, nonce, expiresAt, serverTime: now });
+  }
+
+  /**
+   * 可信设备免码连接：用私钥对 nonce 签名，验签通过后签发 24 小时短时 token。
+   * nonce 一次性使用，验签失败也作废，避免暴力试探。
+   */
+  trustedConnect(req, res, body) {
+    const now = Date.now();
+    if (this.state.trustedAutoConnect === false) {
+      this.sendJson(res, 403, { ok: false, error: 'trusted-disabled' });
+      return;
+    }
+    const id = text(body.deviceId, 80);
+    const nonce = text(body.nonce, 200);
+    const signature = text(body.signature, 800);
+    const device = (this.state.devices || []).find(d => d.id === id);
+    if (!device || device.revoked) {
+      this.sendJson(res, 404, { ok: false, error: 'unknown-device' });
+      return;
+    }
+    if (!device.publicKey) {
+      this.sendJson(res, 403, { ok: false, error: 'not-trusted' });
+      return;
+    }
+    const challenge = this.challenges.get(nonce);
+    if (!challenge || challenge.deviceId !== id || challenge.expiresAt < now) {
+      this.challenges.delete(nonce);
+      this.sendJson(res, 401, { ok: false, error: 'bad-or-expired-nonce' });
+      return;
+    }
+    this.challenges.delete(nonce);
+    if (!verifySignature(device.publicKey, nonce, signature)) {
+      this.sendJson(res, 401, { ok: false, error: 'bad-signature' });
+      return;
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = now + TRUSTED_SESSION_TTL_MS;
+    this.sessions.set(digest(token), {
+      deviceId: id,
+      expiresAt,
+      permissions: normalizePermissions(device.permissions),
+    });
+    device.lastSeen = now;
+    this.save();
+    this.emitStatus();
+    this.sendJson(res, 200, {
+      ok: true,
+      protocol: PROTOCOL,
+      deviceId: id,
+      token,
+      expiresAt,
+      port: this.state.port,
+      desktopName: os.hostname(),
+    });
+  }
+
+  /** 清理过期的挑战值，避免内存堆积。 */
+  pruneChallenges() {
+    const now = Date.now();
+    for (const [nonce, row] of this.challenges.entries()) {
+      if (!row || row.expiresAt < now) this.challenges.delete(nonce);
+    }
+  }
+
+  /** 设置安全开关与每台设备的权限。 */
+  setTrustOptions(options = {}) {
+    if (options.autoConnect !== undefined) this.state.trustedAutoConnect = !!options.autoConnect;
+    if (options.lanOnly !== undefined) this.state.lanOnly = !!options.lanOnly;
+    if (options.highRiskConfirm !== undefined) this.state.highRiskConfirm = !!options.highRiskConfirm;
+    const permissions = options.permissions;
+    if (permissions && typeof permissions === 'object') {
+      for (const device of this.state.devices) {
+        const patch = permissions[device.id];
+        if (!patch) continue;
+        device.permissions = normalizePermissions({ ...normalizePermissions(device.permissions), ...patch });
+      }
+    }
+    this.save();
+    this.emitStatus();
+    return { ok: true, ...this.status() };
   }
 
   handleConnection(socket, req) {
@@ -603,13 +960,12 @@ class DeviceLinkServer extends EventEmitter {
     const id = text(msg.deviceId, 80);
     const token = text(msg.token, 300);
     const device = this.state.devices.find(d => d.id === id);
-    if (!device || !token) {
+    if (!device || device.revoked || !token) {
       try { socket.close(4003, 'unauthorized'); } catch {}
       return;
     }
-    const actual = Buffer.from(digest(token));
-    const expected = Buffer.from(device.tokenHash);
-    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+    // 长期 token 与免码换来的短时 token 都允许建立长连接。
+    if (!this.verifyTokenForDevice(token, id)) {
       try { socket.close(4003, 'unauthorized'); } catch {}
       return;
     }
@@ -695,6 +1051,11 @@ class DeviceLinkServer extends EventEmitter {
     const supported = ['desktop.openUrl', 'desktop.openBrowser', 'desktop.notify', 'desktop.ping', 'desktop.pcControlStart', 'desktop.pcControlStop'];
     if (!supported.includes(action)) {
       this.send(socket, { type: 'task-result', id, ok: false, message: 'unsupported-action' });
+      return;
+    }
+    const perms = this.devicePermissions(deviceId);
+    if (!perms[this.actionPermission(action)]) {
+      this.send(socket, { type: 'task-result', id, ok: false, message: '这台设备的权限开关已关闭' });
       return;
     }
     if (action === 'desktop.pcControlStart') {
@@ -804,6 +1165,10 @@ class DeviceLinkServer extends EventEmitter {
     const allowed = ['phone.openUrl', 'phone.notify', 'phone.speak', 'phone.forwardToWanwan', 'phone.ping', 'phone.mirrorStart', 'phone.mirrorStop', 'phone.openControlSettings'];
     action = text(action, 80);
     if (!allowed.includes(action)) return Promise.resolve({ ok: false, error: 'unsupported-action' });
+    const perms = this.devicePermissions(deviceId);
+    if (!perms[this.actionPermission(action)]) {
+      return Promise.resolve({ ok: false, error: 'permission-denied', message: '这台设备的权限开关已关闭' });
+    }
     const clean = cleanArgs(action, args);
     if ((action === 'phone.openUrl') && !safeUrl(clean.url)) {
       return Promise.resolve({ ok: false, error: 'bad-url', message: '只允许 HTTP/HTTPS 网址' });
@@ -1034,6 +1399,10 @@ class DeviceLinkServer extends EventEmitter {
     const meta = msg.file && typeof msg.file === 'object' ? msg.file : {};
     const name = text(meta.name, 180);
     const size = Number(meta.size);
+    if (!this.devicePermissions(socket.link.deviceId).files) {
+      this.send(socket, { type: 'file-rejected', offerId, reason: 'permission-denied' });
+      return;
+    }
     if (!offerId || !name || !Number.isFinite(size) || size <= 0 || size > MAX_FILE_SIZE) {
       this.send(socket, { type: 'file-result', offerId, accepted: false, error: 'bad-file' });
       return;
@@ -1190,6 +1559,13 @@ class DeviceLinkServer extends EventEmitter {
     if (entry) {
       try { entry.socket.close(4004, 'unpaired'); } catch {}
       this.sockets.delete(id);
+    }
+    // 撤销后该设备的免码通道与长期 token 同时作废。
+    for (const [hash, session] of this.sessions.entries()) {
+      if (session.deviceId === id) this.sessions.delete(hash);
+    }
+    for (const [nonce, row] of this.challenges.entries()) {
+      if (row && row.deviceId === id) this.challenges.delete(nonce);
     }
     this.state.devices = this.state.devices.filter(d => d.id !== id);
     this.save();
