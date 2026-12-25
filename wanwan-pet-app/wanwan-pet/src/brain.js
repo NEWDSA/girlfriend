@@ -646,13 +646,21 @@ export function consumePaidRequest(cfg) {
   store.set('paidUsage', u);
 }
 
-const TOOL_INTENT_RE = /(?:搜(?:一下|索)|谷歌|google|youtube|B站|bilibili|查(?:一下|查)?(?:资料|最新|新闻|天气|股价|路线|地址)|网页|链接|位置|地图|导航|打车|闹钟|提醒我|定时|倒计时|打开|关闭|调(?:大|小|亮|暗|音量|亮度)|音量|亮度|手电筒|安装|卸载|发送|发给|打(?:电话|给)|自拍|语音|文件|附件|换装|换衣服|换(?:成|个)?(?:背景|场景|天气)|背景|场景|知识库|备忘录|日程|订单|外卖|淘宝|购物|片源|爱奇艺|优酷|腾讯视频|芒果|搜狐|整理|表格|点表|敲(?:一下|敲)?屏幕|(?:写|做|生成|开发|编|来|弄|画)(?:一?[个份款张段])?[^。！？\n]{0,12}(?:游戏|小游戏|网页|页面|程序|脚本|工具|表格|文档|文件|代码|应用|小程序|动画))/i;
+const TOOL_INTENT_RE = /(?:搜(?:一下|索)|谷歌|google|youtube|B站|bilibili|查(?:一下|查)?(?:资料|最新|新闻|天气|股价|路线|地址)|网页|链接|位置|地图|导航|打车|闹钟|提醒我|定时|倒计时|打开|关闭|调(?:大|小|亮|暗|音量|亮度)|音量|亮度|手电筒|安装|卸载|发送|发给|打(?:电话|给)|自拍|语音|文件|附件|换装|换衣服|换(?:成|个)?(?:背景|场景|天气)|背景|场景|知识库|备忘录|日程|订单|外卖|淘宝|购物|片源|爱奇艺|优酷|腾讯视频|芒果|搜狐|整理|表格|点表|敲(?:一下|敲)?屏幕|(?:写|做|生成|开发|编|来|弄|画)(?:一?[个份款张段])?[^。！？\n]{0,12}(?:游戏|小游戏|网页|页面|程序|脚本|工具|表格|文档|文件|代码|应用|小程序|动画)|(?:改|加强|升级|优化|增强|扩充)(?:一?[个份款张段点下些])?[^。！？\n]{0,12}(?:游戏|小游戏|代码|程序|网页|页面|应用|小程序|动画)|柜子|(?:写|做|编|来|弄|画|生成|开发|玩|开局)(?:一?[个局份款把盘场次点下])?[^。！？\n]{0,10}(?:贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)|(?:贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)[^。！？\n]{0,10}(?:改|加强|升级|优化|增强|加点|加[几一个点]|双[人排]|重新写|再做))/i;
 const CODE_TASK_RE = /(?:改代码|修改代码|写代码|读代码|看看代码|项目代码|代码工作区|code_[a-z]|(?:修(?:复|下|一下|改)?|排查|解决)[^。！？\n]{0,16}(?:bug|报错|异常|错误)|重构|实现\s*(?:一个|这个)?\s*(?:函数|接口|页面|组件)|运行\s*(?:测试|构建|npm|node)|打开\s*(?:trae|vscode|ide))/i;
 
 /** 主动消息通常只给一次回答机会，仅在明确要执行动作时暴露工具。 */
 export function taskNeedsTools({ text = '', reason = '', withTools = false } = {}) {
   const s = String(text || '');
   return withTools === true || reason === 'kbCheck' || CODE_TASK_RE.test(s) || TOOL_INTENT_RE.test(s);
+}
+
+// 写/改游戏意图：用于给 UI 推"晚晚正在写游戏"的阶段进度。
+// 覆盖"写个游戏""改柜子里的贪吃蛇""把柜子里的游戏加强一下"等说法；提到"柜子"也兜底算创作柜操作。
+// 只用于进度提示，不决定是否走工具。
+const GAME_INTENT_RE = /(?:写|做|生成|开发|编|来|弄|画|改|加强|升级|优化|增强)(?:一?[个份款张段点下些局把盘])?[^。！？\n]{0,16}(?:游戏|小游戏|贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)|(?:游戏|小游戏|柜子|贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)[^。！？\n]{0,16}(?:改|加强|升级|优化|增强|重新写|再做|再加|加点)|柜子/i;
+export function isGameIntent(text = '') {
+  return GAME_INTENT_RE.test(String(text || ''));
 }
 
 export function canHandleAttachments(cfg, atts = []) {
@@ -1230,6 +1238,14 @@ export async function chat(text, history, atts = [], opts = {}) {
   }
   const modelText = command?.skill ? (command.text || `请按照「${command.skill.name}」技能的说明开始。`) : text;
   const toolIntent = opts.withTools === true || !!command?.skill || taskNeedsTools({ text: modelText });
+  // 游戏进度回调：opts.onProgress(stage, meta)。stage ∈ think|write|verify|repair|done。
+  // 只有"写/改游戏"意图才推，避免普通聊天也被换成"正在写游戏"。
+  const gameIntent = isGameIntent(modelText) && gameWriteEnabled();
+  const progress = (stage, meta) => {
+    if (!gameIntent || typeof opts.onProgress !== 'function') return;
+    try { opts.onProgress(stage, meta || {}); } catch {}
+  };
+  if (gameIntent) progress('think');
   const cfg = initialChatApi();
   if (command?.skill && cfg && !supportsTools(cfg)) {
     return { t: '当前模型未开启工具调用，无法按技能说明操作。请在设置 → AI 模型 → 编辑模型里打开“工具调用”，或换一个支持工具的模型。', e: 'dejected', api: false };
@@ -1282,6 +1298,10 @@ export async function chat(text, history, atts = [], opts = {}) {
     const first = lastGameFailure && Array.isArray(lastGameFailure.errors) && lastGameFailure.errors[0]
       ? String(lastGameFailure.errors[0]).slice(0, 80)
       : '启动时报错';
+    // 改柜子里的旧游戏失败时，柜子里原条目还在，措辞要区分于"新建"
+    if (lastGameFailure && lastGameFailure.tool === 'update_creation') {
+      return `这个游戏我按你说的改了，可改完跑不起来，试了几次也没通过启动检查（${first}）。柜子里原来那版我没动，还是能玩的，等我换个改法再来。`;
+    }
     return `这个游戏我写出来跑不起来，试着修了也没通过启动检查（${first}）。我先不把它放进柜子，等我换个思路重写一个再说。`;
   };
   function fallbackCandidate() {
@@ -1352,24 +1372,36 @@ export async function chat(text, history, atts = [], opts = {}) {
             msgs.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({ ok: false, error: 'bad-args', note: 'arguments 不是完整合法的 JSON（输出被截断了）。请重新调用一次，content 写得精简一些' }) });
             continue;
           }
-          const result = await execTool(tc.function ? tc.function.name : '', args);
+          const toolName = tc.function ? tc.function.name : '';
+          // 写游戏/改游戏的工具调用：告诉 UI 进入"写代码"阶段（verify 阶段由 main.js 工具处理器推）
+          const isGameTool = (toolName === 'update_creation') || (toolName === 'send_file' && /\.html?$/i.test(String(args.filename || '')));
+          if (isGameTool) progress('write');
+          const result = await execTool(toolName, args);
           msgs.push({ role: 'tool', tool_call_id: tc.id, content: result });
           let toolResult = null;
           try { toolResult = JSON.parse(result); } catch {}
           if (toolResult && toolResult.error === 'game-verify-failed') {
-            lastGameFailure = toolResult;
+            // 记下失败的是"新建"还是"改柜子"，回修提示要让模型重调同一个工具，避免改游戏时误用 send_file 造出重复条目
+            lastGameFailure = { ...toolResult, tool: toolName };
             if (gameRepairs >= MAX_GAME_REPAIRS) {
               return { t: gameGiveUpText(), e: 'dejected', api: true, gameFailed: true };
             }
             gameRepairs++;
+            progress('repair', { attempt: gameRepairs });
             const errorLines = (toolResult.errors || []).map((x, i) => `${i + 1}. ${x}`).join('\n');
+            const isEdit = toolName === 'update_creation';
+            const action = isEdit ? '改柜子里那个游戏（update_creation）' : '写游戏（send_file）';
+            const retryHint = isEdit
+              ? '请基于上一条 update_creation 的 content 和原代码修复后重新调用 update_creation 覆盖原条目；不要改用 send_file 另写一个新的。'
+              : '请基于上一条 send_file 的 content 修复后重新调用 send_file；不要只在聊天里贴代码或解释。';
             msgs.push({
               role: 'user',
-              content: `（系统：上一次 send_file 生成的小游戏没通过${toolResult.stage === 'static' ? '静态检查' : '启动验证'}，没有保存、也不会展示给用户。错误：\n${errorLines}\n请基于上一条 send_file 的 content 修复后重新调用 send_file；不要只在聊天里贴代码或解释。还剩 ${MAX_GAME_REPAIRS - gameRepairs + 1} 次修复机会。）`,
+              content: `（系统：上一次${action}的小游戏没通过${toolResult.stage === 'static' ? '静态检查' : '启动验证'}，${isEdit ? '原条目没有被覆盖' : '没有保存、也不会展示给用户'}。错误：\n${errorLines}\n${retryHint}还剩 ${MAX_GAME_REPAIRS - gameRepairs + 1} 次修复机会。）`,
             });
-          } else if (toolResult && toolResult.ok === true && /存进她的柜子/.test(String(toolResult.note || ''))) {
+          } else if (toolResult && toolResult.ok === true && (/存进她的柜子/.test(String(toolResult.note || '')) || /覆盖更新了柜子里那条/.test(String(toolResult.note || '')))) {
             gameRepairs = 0;
             lastGameFailure = null;
+            progress('done', { title: toolResult.title || '' });
           }
         }
         continue;

@@ -1566,29 +1566,35 @@ function buildTrayMenu() {
     { type: 'separator' },
     {
       label: '片源解析桥',
-      click: () => {
-        cmsBridge.status().then(st => {
-          if (st.running) {
-            cmsBridge.stop().then(() => {
-              if (Notification.isSupported()) new Notification({ title: '片源解析桥', body: '已停止，手机端将无法取源', icon: ICON }).show();
-            });
+      click: async () => {
+        // cms-bridge-manager.status() 是同步函数（返回普通对象，不是 Promise），
+        // 旧写法直接对返回值调 then，点击瞬间抛 TypeError 弹错误框。
+        // 用 await 兼容同步/异步返回，并统一兜底异常，避免未捕获错误弹窗。
+        try {
+          const st = await cmsBridge.status();
+          if (st && st.running) {
+            await cmsBridge.stop();
+            if (Notification.isSupported()) new Notification({ title: '片源解析桥', body: '已停止，手机端将无法取源', icon: ICON }).show();
             return;
           }
-          cmsBridge.start().then(r => {
-            if (!r.ok) {
-              if (Notification.isSupported()) new Notification({ title: '片源解析桥', body: '启动失败：' + (r.error || '未知原因'), icon: ICON }).show();
-              return;
-            }
-            const url = (r.urls && r.urls[0]) || ('http://127.0.0.1:' + r.port);
-            if (Notification.isSupported()) {
-              new Notification({
-                title: '片源解析桥已启动',
-                body: '手机端片源地址填：' + url + '/site/<站点key>/\n共 ' + r.siteCount + ' 个站点',
-                icon: ICON,
-              }).show();
-            }
-          }).catch(() => {});
-        });
+          const r = await cmsBridge.start();
+          if (!r || !r.ok) {
+            if (Notification.isSupported()) new Notification({ title: '片源解析桥', body: '启动失败：' + ((r && r.error) || '未知原因'), icon: ICON }).show();
+            return;
+          }
+          const url = (r.urls && r.urls[0]) || ('http://127.0.0.1:' + r.port);
+          if (Notification.isSupported()) {
+            new Notification({
+              title: '片源解析桥已启动',
+              body: '手机端片源地址填：' + url + '/site/<站点key>/\n共 ' + r.siteCount + ' 个站点',
+              icon: ICON,
+            }).show();
+          }
+        } catch (err) {
+          if (Notification.isSupported()) {
+            new Notification({ title: '片源解析桥', body: '操作失败：' + String(err && err.message || err), icon: ICON }).show();
+          }
+        }
       },
     },
     { type: 'separator' },

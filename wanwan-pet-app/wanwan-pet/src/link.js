@@ -10,6 +10,56 @@ function parse(raw, fallback) {
   try { return raw ? JSON.parse(raw) : fallback; } catch { return fallback; }
 }
 
+// ---------- 异步桥：阻塞的发现/连接操作在原生后台线程执行，结果按 requestId 回推，避免卡住 WebView 主线程 ----------
+const asyncWaiters = new Map();
+let asyncHooksInstalled = false;
+
+function installAsyncHooks() {
+  if (asyncHooksInstalled) return;
+  asyncHooksInstalled = true;
+  const settle = raw => {
+    let r = raw;
+    if (typeof raw === 'string') r = parse(raw, null);
+    if (!r || !r.requestId) return;
+    const waiter = asyncWaiters.get(r.requestId);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    asyncWaiters.delete(r.requestId);
+    waiter.resolve(r.result || { ok: false, error: 'bad-result' });
+  };
+  window.__wanwanDiscoverResult = settle;
+  window.__wanwanDiscoverWideResult = settle;
+  window.__wanwanScanResult = settle;
+  window.__wanwanTrustChallengeResult = settle;
+  window.__wanwanTrustedConnectResult = settle;
+}
+
+/**
+ * 调用原生异步桥：立刻返回 Promise，不阻塞 JS 线程。
+ * 旧 APK 没有异步方法时回退到传入的同步 fallback，保证功能不丢。
+ */
+function callLinkAsync(method, args, timeoutMs, fallback) {
+  if (!nativeBridge || typeof nativeBridge[method] !== 'function') {
+    return Promise.resolve(fallback ? fallback() : { ok: false, error: 'unsupported' });
+  }
+  installAsyncHooks();
+  const id = 'la_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      asyncWaiters.delete(id);
+      resolve({ ok: false, error: 'link-timeout' });
+    }, timeoutMs);
+    asyncWaiters.set(id, { resolve, timer });
+    let sent = false;
+    try { nativeBridge[method](id, ...args); sent = true; } catch { sent = false; }
+    if (!sent) {
+      clearTimeout(timer);
+      asyncWaiters.delete(id);
+      resolve(fallback ? fallback() : { ok: false, error: 'unsupported' });
+    }
+  });
+}
+
 export const linkSupported = isElectron || !!(isPhoneApp && nativeBridge && nativeBridge.linkStatus);
 
 export async function desktopLink(op = 'status', args = {}) {
@@ -34,16 +84,46 @@ export function phoneTrustChallenge(host, port, deviceId) {
   return parse(nativeBridge.linkTrustChallenge(host, Number(port) || 47820, String(deviceId || '')), { ok: false, error: 'challenge-failed' });
 }
 
+/** 异步版取挑战值：不阻塞主线程，旧桥回退同步。 */
+export function phoneTrustChallengeAsync(host, port, deviceId) {
+  const args = [host, Number(port) || 47820, String(deviceId || '')];
+  return callLinkAsync('linkTrustChallengeAsync', args, 22000, () => phoneTrustChallenge(host, port, deviceId));
+}
+
 /** 免码连接第二步：原生层用设备私钥签挑战，换回 24 小时短时 token。 */
 export function phoneTrustedConnect(host, port, deviceId, nonce) {
   if (!nativeBridge?.linkTrustedConnect) return { ok: false, error: 'unsupported' };
   return parse(nativeBridge.linkTrustedConnect(host, Number(port) || 47820, String(deviceId || ''), String(nonce || '')), { ok: false, error: 'connect-failed' });
 }
 
+/** 异步版签名换 token：不阻塞主线程，旧桥回退同步。 */
+export function phoneTrustedConnectAsync(host, port, deviceId, nonce) {
+  const args = [host, Number(port) || 47820, String(deviceId || ''), String(nonce || '')];
+  return callLinkAsync('linkTrustedConnectAsync', args, 25000, () => phoneTrustedConnect(host, port, deviceId, nonce));
+}
+
 /** 局域网发现：找出同一网络的电脑。回应里不含 token。 */
 export function phoneDiscover() {
   if (!nativeBridge?.linkDiscover) return { ok: false, error: 'unsupported', devices: [] };
   return parse(nativeBridge.linkDiscover(), { ok: false, error: 'discover-failed', devices: [] });
+}
+
+/** 异步版局域网发现：不阻塞主线程，旧桥回退同步。 */
+export function phoneDiscoverAsync() {
+  return callLinkAsync('linkDiscoverAsync', [], 30000, () => phoneDiscover());
+}
+
+/**
+ * 广域发现：手机开热点时广播不可用，改用「等电脑端 announce + /24 网段扫描兜底」。
+ * 旧 APK 没有该桥时回退到普通广播发现，功能不丢。
+ */
+export function phoneDiscoverWideAsync() {
+  return callLinkAsync('linkDiscoverWideAsync', [], 30000, () => phoneDiscover());
+}
+
+/** 只扫 /24 网段兜底：结果里每项都带 host/port，devices 为空（未做身份确认）。 */
+export function phoneScanAsync() {
+  return callLinkAsync('linkScanAsync', [], 30000, () => ({ ok: false, error: 'unsupported', devices: [] }));
 }
 
 export function phoneSetEnabled(on) {
@@ -202,6 +282,9 @@ export function pairErrorText(error) {
     case 'need-device-id': return '缺少设备标识，请重新配对一次';
     case 'need-nonce': return '缺少挑战值，请重新连接';
     case 'discover-failed': return '没找到电脑。可以确认两台设备连在同一个 Wi-Fi，或直接填写电脑 IP 地址';
+    case 'link-timeout': return '操作超时了。请确认电脑在线且在同一网络，再试一次';
+    case 'bad-result': return '电脑返回的数据异常，请重试或重新配对';
+    case 'async-failed': return '操作失败，请重试';
     case 'unsupported': return '当前版本不支持免码连接，请更新晚晚 App';
     default: return error || '配对失败';
   }

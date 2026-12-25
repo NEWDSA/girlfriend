@@ -571,6 +571,8 @@ body:not(.desktop-app).chat-open .dock button#chatBtn { color: var(--accent); }
 .typing i:nth-child(2) { animation-delay: .15s; }
 .typing i:nth-child(3) { animation-delay: .3s; }
 .typing span { margin-left: 4px; }
+.typing.is-game { font-size: 11.5px; color: #b8755d; }
+.typing.is-game i { background: #b8755d; }
 @keyframes blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
 .composer { flex: none; display: flex; align-items: center; gap: 5px; padding: 6px 0 2px; }
 /* 窄屏（手机）时收紧按钮尺寸，给输入框留足宽度 */
@@ -2929,7 +2931,7 @@ body.desktop-app .sheet.full-sheet.cr-sheet { width: min(600px, 52vw); }
   color: #8b7162; margin-bottom: 14px;
 }
 .ww-cms-tip code { font-family: monospace; color: var(--accent-deep); word-break: break-all; }
-.ww-cms-add { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+.ww-cms-add { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .ww-cms-input {
   flex: 1 1 220px; min-width: 0; height: 38px; padding: 8px 11px;
   border: 1px solid rgba(164, 111, 88, .22); border-radius: 10px;
@@ -2951,6 +2953,12 @@ body.desktop-app .sheet.full-sheet.cr-sheet { width: min(600px, 52vw); }
 .ww-cms-sub-row .ww-btn { flex: none; height: 38px; }
 .ww-cms-sub-hint { font-size: 11px; color: #a58b7b; margin-top: 7px; line-height: 1.5; }
 
+.ww-cms-list-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 8px; margin: 4px 0 8px;
+}
+.ww-cms-list-title { font-size: 13px; font-weight: 600; color: var(--accent-deep); }
+.ww-cms-list-sub { font-size: 11px; color: #a58b7b; }
 .ww-cms-list { display: flex; flex-direction: column; gap: 10px; }
 .ww-cms-item {
   border: 1px solid rgba(164, 111, 88, .16); border-radius: 12px;
@@ -2988,7 +2996,37 @@ body.desktop-app .sheet.full-sheet.cr-sheet { width: min(600px, 52vw); }
   font-family: monospace; outline: none; resize: vertical;
 }
 .ww-cms-import:focus { border-color: var(--accent); }
-.ww-cms-msg { min-height: 20px; margin-top: 10px; font-size: 12px; color: var(--accent-deep); line-height: 1.6; }
+.ww-cms-msg {
+  min-height: 18px; margin: 0 0 10px; font-size: 12px;
+  color: var(--accent-deep); line-height: 1.6;
+}
+.ww-cms-msg:not(:empty) {
+  padding: 6px 9px; border-radius: 8px;
+  background: rgba(201, 138, 114, .1);
+}
+/* 批量导入 / 解析桥折叠区：默认收起，避免把「我的片源」挤到下面 */
+.ww-cms-fold {
+  border: 1px dashed rgba(164, 111, 88, .3); border-radius: 12px;
+  padding: 0 12px; margin-top: 10px; background: rgba(201, 138, 114, .04);
+}
+.ww-cms-fold > summary {
+  list-style: none; cursor: pointer; padding: 11px 0;
+  display: flex; align-items: center; gap: 8px;
+  font-size: 13px; font-weight: 600; color: var(--accent-deep);
+  user-select: none;
+}
+.ww-cms-fold > summary::-webkit-details-marker { display: none; }
+.ww-cms-fold > summary > span:first-child { flex: 1; }
+.ww-cms-fold > summary::after {
+  content: '▾'; font-size: 12px;
+  color: #a4785f; transition: transform .15s;
+}
+.ww-cms-fold[open] > summary::after { transform: rotate(180deg); }
+.ww-cms-fold-tag {
+  font-size: 10.5px; font-weight: 400;
+  color: #a58b7b; white-space: nowrap;
+}
+.ww-cms-fold-body { padding: 0 0 12px; }
 .ww-site-manage { border-style: dashed; color: var(--accent-deep); }
 
 /* ---- 看片：发现页搜索 ---- */
@@ -3054,6 +3092,18 @@ body.desktop-app:not(.pet-only) #sheet.ww-video-fs .ww-topbar {
 /* ---- 看片：片源栏默认两行、区域内滑动、可展开 ---- */
 /* 只作用于片源 chips，不影响只有 4 项的分类栏 .ww-cats */
 .ww-sites-wrap { position: relative; }
+/* 片源 chips 与「＋片源」按钮并排：按钮固定在右侧，不随 chips 滚动区滚走 */
+.ww-sites-row { display: flex; align-items: flex-start; gap: 6px; }
+.ww-sites-row .ww-sites-wrap { flex: 1; min-width: 0; }
+.ww-source-manage {
+  flex: none; height: 28px; padding: 0 10px;
+  font-size: 12px; font-weight: 600; font-family: inherit; white-space: nowrap;
+  border: 1px dashed rgba(201, 138, 114, .55); border-radius: 14px;
+  background: rgba(255, 253, 248, .9); color: var(--accent-deep);
+  cursor: pointer; transition: all .12s;
+}
+.ww-source-manage:hover { border-color: var(--accent); background: #fff; }
+.ww-source-manage:active { transform: scale(.96); }
 .ww-toolbar .ww-sites {
   max-height: 62px;                 /* 约 2 行 chip */
   overflow-y: auto;

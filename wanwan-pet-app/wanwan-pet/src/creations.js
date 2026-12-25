@@ -2,7 +2,7 @@
 // 完全自包含，不 import main.js 的任何东西，保持解耦。
 // main.js 在 import 后会注册全局 postMessage 监听来接住游戏结果回传。
 
-import { injectRuntime } from './game-verify.js';
+import { injectRuntime, verifyGame, formatGameErrors } from './game-verify.js';
 
 const LS_KEY = 'wwp-creations';
 const store = {
@@ -45,6 +45,31 @@ export function addCreation(type, title, content, meta = {}) {
 
 export function listCreations() {
   return store.get(LS_KEY, []);
+}
+
+export function getCreation(id) {
+  const list = store.get(LS_KEY, []);
+  return list.find(c => c.id === id) || null;
+}
+
+// 覆盖更新某条创作的内容（不新增、不改 id/createdAt）。用于"改柜子里已有的游戏"：
+// 无论是晚晚用工具改，还是用户手动编辑，都走这里，保证不产生重复条目。
+export function updateCreation(id, content, meta = {}) {
+  const trimmed = String(content || '');
+  if (!trimmed) return null;
+  const list = store.get(LS_KEY, []);
+  const idx = list.findIndex(c => c.id === id);
+  if (idx < 0) return null;
+  const old = list[idx];
+  list[idx] = {
+    ...old,
+    content: trimmed,
+    // 只有传入的 meta 字段才覆盖，避免误删 filename/type 等既有信息
+    meta: { ...(old.meta || {}), ...meta },
+    updatedAt: Date.now(),
+  };
+  store.set(LS_KEY, list);
+  return list[idx];
 }
 
 export function deleteCreation(id) {
@@ -133,6 +158,14 @@ export function openCreationsSheet(showSheet) {
         card.appendChild(play);
       }
 
+      // 编辑按钮：任何类型都能改文本（游戏是 HTML，故事是 md/txt）
+      const edit = document.createElement('button');
+      edit.className = 'ghost';
+      edit.textContent = '✎ 改';
+      edit.style.cssText = 'padding: 6px 10px; font-size: 12px;';
+      edit.onclick = ev => { ev.stopPropagation(); openCreationEditor(c, () => openCreationsSheet(showSheet)); };
+      card.appendChild(edit);
+
       const del = document.createElement('button');
       del.className = 'ghost';
       del.textContent = '删';
@@ -171,6 +204,87 @@ export function openCreationsSheet(showSheet) {
   } else if (typeof showSheet === 'function') {
     showSheet(sheetTitle, wrap.outerHTML, 'more-sheet');
   }
+}
+
+// ========= 手动编辑某条创作 =========
+// 用轻量 textarea 全屏层，跨端可用（不依赖桌面端 CodeMirror 工作区）。
+// 游戏（.html）保存前先跑一次启动校验，失败则保留编辑内容并提示，不覆盖原条目。
+let editorMask = null;
+export function closeCreationEditor() {
+  if (!editorMask) return;
+  editorMask.remove();
+  editorMask = null;
+}
+function openCreationEditor(entry, onSaved) {
+  if (editorMask) return;
+  const mask = document.createElement('div');
+  mask.className = 'creation-edit-mask';
+  mask.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(40,30,24,.55);display:flex;flex-direction:column;padding:16px;box-sizing:border-box;';
+
+  const bar = document.createElement('div');
+  bar.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:10px;color:#fff7ef;';
+  const title = document.createElement('strong');
+  title.textContent = '改「' + (entry.title || entry.meta?.filename || '未命名') + '」';
+  title.style.cssText = 'flex:1;font-size:15px;';
+  bar.appendChild(title);
+
+  const save = document.createElement('button');
+  save.className = 'ghost';
+  save.textContent = '保存';
+  save.style.cssText = 'padding:8px 18px;font-size:14px;background:#ffe9d6;color:#7a4a2f;';
+  const cancel = document.createElement('button');
+  cancel.className = 'ghost';
+  cancel.textContent = '取消';
+  cancel.style.cssText = 'padding:8px 14px;font-size:14px;color:#fff7ef;';
+  bar.appendChild(save);
+  bar.appendChild(cancel);
+  mask.appendChild(bar);
+
+  const status = document.createElement('div');
+  status.style.cssText = 'font-size:12px;color:#ffd9b0;min-height:18px;margin-bottom:6px;';
+  status.textContent = isGame(entry) ? '这是小游戏，保存前会先检查能不能跑起来。' : '改完点保存即可。';
+  mask.appendChild(status);
+
+  const area = document.createElement('textarea');
+  area.value = String(entry.content || '');
+  area.spellcheck = false;
+  area.style.cssText = 'flex:1;width:100%;box-sizing:border-box;resize:none;border:0;border-radius:10px;padding:14px;font-family:Cascadia Code,Consolas,monospace;font-size:12.5px;line-height:1.6;background:#fffdf9;color:#3f3935;';
+  mask.appendChild(area);
+
+  const close = () => { try { area.blur(); } catch {} closeCreationEditor(); };
+  cancel.onclick = ev => { ev.stopPropagation(); close(); };
+  mask.addEventListener('click', ev => { if (ev.target === mask) close(); });
+
+  save.onclick = async ev => {
+    ev.stopPropagation();
+    const text = area.value;
+    if (!text.trim()) { status.textContent = '内容不能为空。'; return; }
+    const isHtml = isGame(entry);
+    if (isHtml) {
+      save.disabled = true; save.textContent = '检查中…';
+      status.textContent = '正在检查游戏能不能跑起来…';
+      let verdict;
+      try { verdict = await verifyGame(text); }
+      catch (e) { verdict = { ok: false, errors: ['校验出错：' + String(e && e.message || e)] }; }
+      save.disabled = false; save.textContent = '保存';
+      if (!verdict.ok) {
+        status.textContent = '还没通过启动检查，没覆盖原来的：' + formatGameErrors(verdict.errors, 3);
+        return;
+      }
+    }
+    const updated = updateCreation(entry.id, text, { filename: entry.meta?.filename, caption: entry.meta?.caption });
+    if (!updated) { status.textContent = '保存失败，原来的没动。'; return; }
+    close();
+    try { window.__wwCreationToast && window.__wwCreationToast('已保存，柜子里那条更新了'); } catch {}
+    if (typeof onSaved === 'function') onSaved();
+  };
+
+  editorMask = mask;
+  document.body.appendChild(mask);
+  setTimeout(() => { try { area.focus(); } catch {} }, 30);
+}
+function isGame(entry) {
+  return entry?.type === 'html-game' || /\.html?$/i.test(String(entry?.meta?.filename || ''));
 }
 
 // ========= HTML 游戏 iframe 预览 =========

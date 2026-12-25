@@ -2934,6 +2934,35 @@ async function openMediaSheet() {
   try { await mediaWatch.refreshRemote(); refreshMediaSheet(); } catch {}
 }
 
+// —— 写/改游戏的阶段进度（由 brain.chat 的 onProgress 驱动）——
+let gameStage = null; // null 表示不在写游戏；否则是 think|write|verify|repair|done
+const GAME_STAGE_TEXT = {
+  think: '晚晚正在想怎么改…',
+  write: '晚晚正在写游戏代码…',
+  verify: '晚晚在检查游戏能不能跑起来…',
+  repair: '没跑通，晚晚正在改…',
+  done: '写好啦！',
+};
+function setGameStage(stage, meta = {}) {
+  gameStage = stage || null;
+  const el = $('#typing');
+  if (!el) return;
+  const span = el.querySelector('span');
+  if (span) span.textContent = gameStage ? (GAME_STAGE_TEXT[gameStage] || '晚晚正在写游戏…') : '晚晚正在输入';
+  el.classList.toggle('is-game', !!gameStage);
+  // 阶段变化时也确保 typing 显示（localChatBusy 此时应为 true）
+  if (gameStage) el.classList.add('on');
+}
+function clearGameStage() {
+  gameStage = null;
+  const el = $('#typing');
+  if (el) {
+    const span = el.querySelector('span');
+    if (span) span.textContent = '晚晚正在输入';
+    el.classList.remove('is-game');
+  }
+}
+
 function typing(on) {
   const el = $('#typing');
   if (el) el.classList.toggle('on', on);
@@ -3503,7 +3532,16 @@ async function sendToHer(text, atts = []) {
     pop();
     return;
   }
-  let r = await brain.chat(text, chatLog.slice(0, -1), atts);
+  // 写/改游戏时，把阶段进度推到"正在输入"气泡，并在结束时弹通知（离开页面也知道结果）
+  let gameWriteActivity = false; // 真正动过笔（write/verify/repair/done），区别于仅"想了一下"
+  let gameDoneSeen = false;
+  let r = await brain.chat(text, chatLog.slice(0, -1), atts, {
+    onProgress: (stage, meta) => {
+      if (stage === 'write' || stage === 'verify' || stage === 'repair' || stage === 'done') gameWriteActivity = true;
+      if (stage === 'done') gameDoneSeen = true;
+      setGameStage(stage, meta);
+    },
+  });
   let msgOpts = {};
   if (!r || (!r.t && (r.modelError || r.errorCode))) {
     const reason = String((r && r.errorLabel
@@ -3519,6 +3557,19 @@ async function sendToHer(text, atts = []) {
     toast(String(r.errorLabel || r.t).slice(0, 80));
   }
   setLocalChatBusy(false);
+  // 写/改游戏结束：发一条明确通知（成功/失败），并收掉阶段提示
+  if (gameWriteActivity) {
+    const failed = !!(r && r.gameFailed) || (!gameDoneSeen && !!(r && (r.modelError || r.errorCode)));
+    try {
+      notify('晚晚 · 写游戏', failed
+        ? '这次没跑通，我把没通过的版本丢掉了，柜子里原来的还在~'
+        : '游戏写好啦，去柜子里点开玩玩看~', 'wanwan-game');
+    } catch {}
+    setTimeout(clearGameStage, 800);
+  } else if (gameStage) {
+    // 只识别到意图但实际没动笔，也要收掉阶段提示
+    setTimeout(clearGameStage, 500);
+  }
   const voiceMsgOn = store.get('voiceMsg', false) && nvoice.nativeVoiceAvailable() && nativeEngineReady();
   if (voiceMsgOn) {
     // 回复变成微信式语音气泡，点击才播；合成失败退回普通文字气泡
@@ -4227,6 +4278,21 @@ let _videoCtl = null;
 // 片源缓存：localStorage 存分类列表，10 分钟过期
 const HALL_CACHE_KEY = 'wwp-hall-cache';
 const HALL_CACHE_TTL = 10 * 60 * 1000;
+// 缓存 key 必须包含「当前启用片的源集合指纹」：否则添加/删除/切换源后，
+// 旧的 site|category|af key 仍命中 10 分钟内的旧列表，新加的源根本不会参与加载。
+// 用启用源的 id 排序后拼接做轻量 hash（djb2），id 由 cms-source 保证唯一且随源变更。
+function _sourcesFingerprint() {
+  try {
+    const ids = (cmsSource.loadSources() || [])
+      .filter(s => s.enabled !== false)
+      .map(s => String(s.id || ''))
+      .sort();
+    const sig = ids.join('|');
+    let h = 5381;
+    for (let i = 0; i < sig.length; i++) h = ((h * 33) ^ sig.charCodeAt(i)) >>> 0;
+    return ids.length + '-' + h.toString(36);
+  } catch { return 'na'; }
+}
 function _hallCacheGet(key) {
   try {
     const raw = localStorage.getItem(HALL_CACHE_KEY);
@@ -4316,13 +4382,15 @@ function openVideoPanel() {
           <button class="ww-btn mini" id="wwSearchBtn">🔍 搜索</button>
           <button class="ww-btn ghost mini" id="wwSearchClear" hidden>清空</button>
         </div>
-        <div class="ww-sites-wrap" id="wwSitesWrap">
-          <div class="ww-sites" id="wwSites">
-            <button class="ww-chip on" data-site="all">🌐 全站</button>
-            ${cmsCfgList.map(s => `<button class="ww-chip" data-site="cms:${videoPlayer.escapeHtml(s.id)}">${videoPlayer.escapeHtml(s.name)}</button>`).join('')}
-            <button class="ww-chip ww-site-manage" data-site="__manage__" title="片源管理">＋片源</button>
+        <div class="ww-sites-row">
+          <div class="ww-sites-wrap" id="wwSitesWrap">
+            <div class="ww-sites" id="wwSites">
+              <button class="ww-chip on" data-site="all">🌐 全站</button>
+              ${cmsCfgList.map(s => `<button class="ww-chip" data-site="cms:${videoPlayer.escapeHtml(s.id)}">${videoPlayer.escapeHtml(s.name)}</button>`).join('')}
+            </div>
+            <button class="ww-sites-toggle" id="wwSitesToggle" type="button" hidden></button>
           </div>
-          <button class="ww-sites-toggle" id="wwSitesToggle" type="button" hidden></button>
+          <button class="ww-source-manage" id="wwSourceManage" type="button" title="添加 / 管理片源">＋片源</button>
         </div>
         <div class="ww-cats" id="wwCats">
           ${renderCatChips()}
@@ -4388,12 +4456,34 @@ function openVideoPanel() {
     const clear = sheetBody.querySelector('#wwSearchClear');
     if (clear) clear.hidden = false;
     const myToken = ++loadToken;
-    elGrid.innerHTML = `<div class="ww-loading">⏳ 正在搜索「${videoPlayer.escapeHtml(kw)}」…</div>`;
+    elGrid.innerHTML = `<div class="ww-loading">⏳ 正在搜索「${videoPlayer.escapeHtml(kw)}」…（先到的先显示）</div>`;
+    // 渐进渲染：搜索同样按窗口并发，每完成一个源就把结果追加出来
+    const accumulated = [];
+    const failedNames = new Set();
+    let rendered = false;
+    let rafQueued = false;
+    let timedOut = false;
     let timer = null;
-    const timeoutPromise = new Promise((_, reject) => {
+    const summary = () => `<div class="ww-search-summary">搜索「${videoPlayer.escapeHtml(kw)}」· ${accumulated.length} 条结果${failedNames.size ? ' · ' + videoPlayer.escapeHtml([...failedNames].join('、')) + ' 未响应' : ''}</div>`;
+    const flush = () => {
+      rafQueued = false;
+      if (myToken !== loadToken || timedOut || !rendered) return;
+      renderGrid(summary());
+    };
+    const onBatch = (batch, failedArr) => {
+      if (myToken !== loadToken || timedOut) return;
+      if (Array.isArray(failedArr)) failedArr.forEach(n => failedNames.add(n));
+      if (batch && batch.length) {
+        const items = cmsSource.filterAdultItems(batch, cmsCfgList, { filterOn: state.adultFilter });
+        if (items.length) accumulated.push(...items);
+        if (!rendered) { rendered = true; elGrid.innerHTML = ''; }
+        if (!rafQueued) { rafQueued = true; if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush); else flush(); }
+      }
+    };
+    const timeoutPromise = new Promise(resolve => {
       timer = setTimeout(() => {
-        if (myToken === loadToken) loadToken++;
-        reject(new Error('timeout'));
+        timedOut = true;  // 超时由 onBatch/flush 的 timedOut 判断丢弃迟到结果，不再 loadToken++ 吞掉超时提示
+        resolve();
       }, 18000);
     });
     // 选中单个片源时只搜它，否则全站搜索
@@ -4401,31 +4491,29 @@ function openVideoPanel() {
       ? cmsCfgList.filter(s => s.id === state.siteKey.slice(4))
       : cmsCfgList;
     try {
-      const results = await Promise.race([
-        cmsSource.search(kw, { limit: 40, sources }),
+      await Promise.race([
+        cmsSource.search(kw, { limit: 40, sources, onBatch }),
         timeoutPromise,
       ]);
       clearTimeout(timer);
       if (myToken !== loadToken) return;
-      let rawList = results.list || [];
-      // 18+ 过滤：搜索不区分分类，直接按开关过滤
-      state.list = cmsSource.filterAdultItems(rawList, cmsCfgList, {
-        filterOn: state.adultFilter,
-      });
-      const failed = results.failed || [];
+      if (rafQueued) flush();
+      state.list = accumulated.slice();
       if (!state.list.length) {
-        const hint = state.adultFilter && rawList.length
-          ? `搜索到 ${rawList.length} 条，但 18+ 过滤开关已开启，全部被过滤了。关闭过滤可查看。`
-          : `没搜到「${videoPlayer.escapeHtml(kw)}」${failed.length ? '<br>' + videoPlayer.escapeHtml(failed.join('、')) + ' 暂时不可达' : '，换个关键词或片源试试～'}`;
+        const hint = timedOut
+          ? '搜索超时，片源站可能较慢或不可达。'
+          : state.adultFilter
+            ? `没搜到「${videoPlayer.escapeHtml(kw)}」${failedNames.size ? '<br>' + videoPlayer.escapeHtml([...failedNames].join('、')) + ' 暂时不可达' : '，换个关键词或片源试试～'}`
+            : `没搜到「${videoPlayer.escapeHtml(kw)}」${failedNames.size ? '<br>' + videoPlayer.escapeHtml([...failedNames].join('、')) + ' 暂时不可达' : '，换个关键词或片源试试～'}`;
         elGrid.innerHTML = `<div class="ww-empty-hint">😢 ${hint}</div>`;
         return;
       }
-      renderGrid(`<div class="ww-search-summary">搜索「${videoPlayer.escapeHtml(kw)}」· ${state.list.length} 条结果${failed.length ? ' · ' + videoPlayer.escapeHtml(failed.join('、')) + ' 未响应' : ''}</div>`);
+      renderGrid(summary());
     } catch (e) {
       clearTimeout(timer);
       if (myToken !== loadToken) return;
-      const timedOut = String(e.message || e) === 'timeout';
-      elGrid.innerHTML = `<div class="ww-empty-hint">😢 ${timedOut ? '搜索超时' : '搜索失败：' + videoPlayer.escapeHtml(String(e.message || e))}<br>片源可能不可达，去「＋片源」检查地址。</div>`;
+      if (accumulated.length) { state.list = accumulated.slice(); renderGrid(summary()); return; }
+      elGrid.innerHTML = `<div class="ww-empty-hint">😢 搜索失败：${videoPlayer.escapeHtml(String(e.message || e))}<br>片源可能不可达，去「＋片源」检查地址。</div>`;
     }
   }
 
@@ -4508,11 +4596,13 @@ function openVideoPanel() {
   });
 
   // ========== 发现页：站/分类切换 ==========
+  sheetBody.querySelector('#wwSourceManage')?.addEventListener('click', () => {
+    openCmsManager(() => reopenVideoPanel());
+  });
   sheetBody.querySelector('#wwSites')?.addEventListener('click', e => {
     const btn = e.target.closest('.ww-chip');
     if (!btn || !btn.dataset.site) return;
     const site = btn.dataset.site;
-    if (site === '__manage__') { openCmsManager(() => reopenVideoPanel()); return; }
     clearSearch(false);
     state.siteKey = site;
     sheetBody.querySelectorAll('#wwSites .ww-chip').forEach(b => b.classList.toggle('on', b === btn));
@@ -4530,24 +4620,57 @@ function openVideoPanel() {
     loadDiscoverList();
   });
 
-  // ========== 发现页：加载列表 ==========
+  // ========== 发现页：加载列表（滑动窗口并发 + 渐进渲染） ==========
+  // 旧版一次性并发 56 个源、全部回来才 renderGrid，首屏要干等十几秒、原生网络层被打满。
+  // 现在 cmsSource.fetchCategory/search 内部按 6 路窗口并发，每完成一个源就 onBatch 回调，
+  // 这里把先到的卡片渐进画出来，用户几乎立刻能看到内容，不必等最慢的源。
   async function loadDiscoverList() {
     if (!elGrid) return;
     const myToken = ++loadToken;
     // cache key 包含 adultFilter 状态，避免切换过滤后拿到旧缓存
-    const cacheKey = `${state.siteKey}|${state.categoryKey}|af=${state.adultFilter ? 1 : 0}`;
+    const cacheKey = `${state.siteKey}|${state.categoryKey}|af=${state.adultFilter ? 1 : 0}|src=${_sourcesFingerprint()}`;
     const cached = _hallCacheGet(cacheKey);
     if (cached && cached.length) {
       state.list = cached;
       renderGrid();
       return;
     }
-    elGrid.innerHTML = '<div class="ww-loading">⏳ 加载中…（片源站较慢，请稍候）</div>';
+    elGrid.innerHTML = '<div class="ww-loading">⏳ 加载中…（片源站较慢，先到的会先显示）</div>';
+
+    // 渐进渲染状态：accumulated 累积全部条目，rendered 是否已用卡片替换掉 loading，
+    // raf 合并同一帧内的多个批次，避免每个源都触发一次全量 innerHTML 重建。
+    const accumulated = [];
+    const failedNames = new Set();
+    let rendered = false;
+    let rafQueued = false;
+    let timedOut = false;
     let timer = null;
-    const timeoutPromise = new Promise((_, reject) => {
+    const flush = () => {
+      rafQueued = false;
+      if (myToken !== loadToken || timedOut) return;  // 超时后不再渲染迟到的卡片
+      if (!accumulated.length) return;
+      if (!rendered) { rendered = true; elGrid.innerHTML = ''; }
+      renderGrid();
+    };
+    // 每批来自一个源：即时按 18+ 开关过滤，再追加到累积区
+    const onBatch = (batch, failedArr) => {
+      if (myToken !== loadToken || timedOut) return;
+      if (Array.isArray(failedArr)) failedArr.forEach(n => failedNames.add(n));
+      if (batch && batch.length) {
+        let items = batch;
+        if (state.categoryKey !== 'adult') {
+          items = cmsSource.filterAdultItems(items, cmsCfgList, { filterOn: state.adultFilter });
+        }
+        if (items.length) accumulated.push(...items);
+      }
+      if (!rafQueued) { rafQueued = true; if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush); else flush(); }
+    };
+
+    const timeoutPromise = new Promise(resolve => {
       timer = setTimeout(() => {
-        if (myToken === loadToken) loadToken++;  // 超时后令本次结果失效，迟到结果不再覆盖提示
-        reject(new Error('timeout'));
+        timedOut = true;  // 超时后由 onBatch/flush 里的 timedOut 判断丢弃迟到结果，
+                          // 不能再 loadToken++，否则下面 myToken!==loadToken 会连超时提示一起吞掉，loading 永久挂着
+        resolve();
       }, 18000);
     });
     try {
@@ -4558,59 +4681,50 @@ function openVideoPanel() {
         const sources = state.siteKey.startsWith('cms:')
           ? cmsCfgList.filter(s => s.id === state.siteKey.slice(4))
           : cmsCfgList;
-        const settled = await Promise.allSettled(normalCats.map(k =>
-          cmsSource.fetchCategory(k, { limit: 20, sources })
-        ));
-        const merged = { list: [], failed: [] };
-        settled.forEach(r => {
-          if (r.status === 'fulfilled') {
-            merged.list.push(...(r.value.list || []));
-            merged.failed.push(...(r.value.failed || []));
+        // 4 个分类各自窗口并发，onBatch 里再叠一层 showAdultOnly 过滤
+        const adultBatch = (batch, failedArr) => {
+          if (Array.isArray(failedArr)) failedArr.forEach(n => failedNames.add(n));
+          if (batch && batch.length) {
+            const onlyAdult = cmsSource.filterAdultItems(batch, cmsCfgList, { filterOn: false, showAdultOnly: true });
+            if (onlyAdult.length) accumulated.push(...onlyAdult);
           }
-        });
-        // adult 分类必须关闭过滤，并且只保留成人条目
-        const filteredList = cmsSource.filterAdultItems(merged.list, cmsCfgList, {
-          filterOn: false, showAdultOnly: true,
-        });
-        req = Promise.resolve({ list: filteredList, failed: merged.failed });
+          if (!rafQueued) { rafQueued = true; if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush); else flush(); }
+        };
+        req = Promise.allSettled(normalCats.map(k =>
+          cmsSource.fetchCategory(k, { limit: 20, sources, onBatch: adultBatch })
+        )).then(() => ({ list: accumulated.slice(), failed: [...failedNames] }));
       } else if (state.siteKey === 'all') {
         // 只聚合使用者自己配置的片源，程序不内置任何站点
         req = cmsCfgList.length
-          ? cmsSource.fetchCategory(state.categoryKey, { limit: 40 })
+          ? cmsSource.fetchCategory(state.categoryKey, { limit: 40, onBatch })
           : Promise.resolve({ list: [], failed: [] });
       } else if (state.siteKey.startsWith('cms:')) {
         const id = state.siteKey.slice(4);
         const source = cmsCfgList.find(s => s.id === id);
         req = source
-          ? cmsSource.fetchCategory(state.categoryKey, { limit: 40, sources: [source] })
+          ? cmsSource.fetchCategory(state.categoryKey, { limit: 40, sources: [source], onBatch })
           : Promise.resolve({ list: [], failed: [] });
       } else {
         req = Promise.resolve({ list: [], failed: [] });
       }
-      let results = await Promise.race([req, timeoutPromise]);
+      //  req 完成或 18s 超时，谁先到都行；渐进渲染已经在 onBatch 里发生
+      await Promise.race([req, timeoutPromise]);
       clearTimeout(timer);
       if (myToken !== loadToken) return;  // 期间用户切换了站点/分类或已超时，丢弃旧结果
-      // 兼容旧版：直接用数组时包成 {list, failed}
-      if (Array.isArray(results)) results = { list: results, failed: results.failed || [] };
-      // 非 adult 分类：按开关过滤 18+ 内容（adult 分类已经在上面 showAdultOnly 过了）
-      let rawList = results.list || [];
-      if (state.categoryKey !== 'adult') {
-        rawList = cmsSource.filterAdultItems(rawList, cmsCfgList, {
-          filterOn: state.adultFilter,
-        });
-      }
-      state.list = rawList;
-      if (state.list.length) {
-        _hallCacheSet(cacheKey, state.list);
-        renderGrid();
+      // 等最后一帧渲染落定（flush 用 rAF 排队）
+      if (rafQueued) flush();
+      const finalList = accumulated.slice();
+      state.list = finalList;
+      if (finalList.length) {
+        _hallCacheSet(cacheKey, finalList);
+        if (!rendered) renderGrid();
       } else {
-        const failed = results.failed || [];
+        // 全部完成仍无数据才显示空提示（此时 loading 还挂着）
+        const failed = [...failedNames];
         const noSource = cmsCfgList.length === 0 && state.siteKey === 'all';
-        // 如果原请求有数据但被过滤掉，给出友好提示
-        const hasRawButFiltered = state.categoryKey !== 'adult' && results.list.length && !state.list.length;
         let hint;
-        if (hasRawButFiltered) {
-          hint = `😢 ${videoPlayer.escapeHtml(results.list[0].siteLabel || '片源')} 这个分类里的内容全被 18+ 过滤开关挡了，关闭过滤或切到别的分类试试～`;
+        if (timedOut) {
+          hint = '😢 连接超时，片源站可能较慢或不可达，去「＋片源」检查地址或稍后再试。';
         } else if (state.categoryKey === 'adult') {
           hint = '😢 暂时没找到 18+ 内容（过滤可能太严，或当前站点确实没有）';
         } else if (noSource) {
@@ -4625,8 +4739,9 @@ function openVideoPanel() {
     } catch (e) {
       clearTimeout(timer);
       if (myToken !== loadToken) return;
-      const timedOut = String(e.message || e) === 'timeout';
-      elGrid.innerHTML = `<div class="ww-empty-hint">😢 ${timedOut ? '连接超时' : '加载失败：' + videoPlayer.escapeHtml(String(e.message || e))}<br>片源可能不可达，去「＋片源」检查地址或换个分类看看。</div>`;
+      // 有部分数据就保留，不覆盖已渐进画出的卡片
+      if (accumulated.length) { state.list = accumulated.slice(); renderGrid(); return; }
+      elGrid.innerHTML = `<div class="ww-empty-hint">😢 加载失败：${videoPlayer.escapeHtml(String(e.message || e))}<br>片源可能不可达，去「＋片源」检查地址或换个分类看看。</div>`;
     }
   }
 
@@ -4911,6 +5026,11 @@ function openCmsManager(onBack) {
   const esc = videoPlayer.escapeHtml;
   // 最近一次导入的 TVBox 配置摘要（render 会重绘面板，状态需保留在闭包里）
   let cmsTvboxState = null;
+  // 折叠区展开状态：render 重绘后保持用户上次展开的面板
+  let cmsImportOpen = false;
+  let cmsBridgeOpen = false;
+  // render 会重建 DOM，操作结果先存下来，重建后再显示，避免提示被清空
+  let cmsPendingMsg = '';
   // 解析桥地址：render 会重绘面板，手动填过的地址不能丢；同时持久化到本地，重开面板也能记住
   let cmsBridgeUrlCache = cmsBridgeUi.loadBridgeUrl();
   const typeOptions = (sel, allowAuto) =>
@@ -4934,6 +5054,7 @@ function openCmsManager(onBack) {
     return t ? `${base}（${timeAgo(t)}检测）` : base;
   };
   function render() {
+    const prevScroll = $('#sheetBody')?.scrollTop || 0;
     const sources = cmsSource.loadSources();
     const body = `
       <div class="ww-cms-mgr">
@@ -4949,29 +5070,12 @@ function openCmsManager(onBack) {
           <select id="cmsType" class="ww-cms-input ww-cms-select">${typeOptions('auto', true)}</select>
           <button class="ww-btn primary mini" id="cmsAdd">添加</button>
         </div>
+        <div class="ww-cms-msg" id="cmsMsg"></div>
 
-        <div class="ww-cms-sub">
-          <div class="ww-cms-sub-title">从清单 URL 批量导入</div>
-          <div class="ww-cms-sub-row">
-            <input id="cmsSubUrl" class="ww-cms-input" type="text" placeholder="粘贴清单 JSON 地址（如 .../resources.json）">
-            <button class="ww-btn ghost mini" id="cmsSubDo">导入清单</button>
-          </div>
-          <div class="ww-cms-sub-hint">自动识别清单里的片源地址并推断格式批量添加，已存在的会跳过；爬虫插件类条目需改用「外部解析桥」自行接入。</div>
-          <div id="cmsTvboxBox" class="ww-cms-sub-hint"></div>
+        <div class="ww-cms-list-head">
+          <span class="ww-cms-list-title">我的片源（${sources.length}）</span>
+          <span class="ww-cms-list-sub">展开即管理，不用滑到底部</span>
         </div>
-
-        <div class="ww-cms-sub" id="cmsBridgeBox">
-          <div class="ww-cms-sub-title">解析桥（电脑端自建服务，手机连电脑取源）</div>
-          <div class="ww-cms-sub-row">
-            <input id="cmsBridgeUrl" class="ww-cms-input" type="text" value="${esc(cmsBridgeUrlCache)}" placeholder="桥服务地址，如 http://192.168.1.10:8899">
-            <button class="ww-btn ghost mini" id="cmsBridgeToggle" hidden>启动桥服务</button>
-            <button class="ww-btn ghost mini" id="cmsBridgeTest">测试</button>
-          </div>
-          <div class="ww-cms-sub-hint" id="cmsBridgeHint">桥服务跑在电脑上时，这里填电脑的局域网地址。桌面端可直接点「启动桥服务」；桥启动后，下面的站点可一键「添加为片源」。</div>
-          <div id="cmsBridgeSites" class="ww-cms-sub-hint"></div>
-          <div id="cmsPluginBox" class="ww-cms-sub-hint"></div>
-        </div>
-
         <div class="ww-cms-list" id="cmsList">
           ${sources.length ? sources.map(s => {
             const saved = cmsSource.loadProbeResults()[s.id];
@@ -5009,12 +5113,56 @@ function openCmsManager(onBack) {
           <textarea id="cmsImportBox" class="ww-cms-import" placeholder="粘贴以前导出的 JSON 后点导入" hidden></textarea>
           <button class="ww-btn ghost mini" id="cmsImportDo" hidden>确认导入</button>
         </div>
-        <div class="ww-cms-msg" id="cmsMsg"></div>
+
+        <details class="ww-cms-fold" id="cmsImportFold"${cmsImportOpen ? ' open' : ''}>
+          <summary><span>从清单 URL 批量导入</span><span class="ww-cms-fold-tag">批量</span></summary>
+          <div class="ww-cms-fold-body">
+            <div class="ww-cms-sub-row">
+              <input id="cmsSubUrl" class="ww-cms-input" type="text" placeholder="粘贴清单 JSON 地址（如 .../resources.json）">
+              <button class="ww-btn ghost mini" id="cmsSubDo">导入清单</button>
+            </div>
+            <div class="ww-cms-sub-hint">自动识别清单里的片源地址并推断格式批量添加，已存在的会跳过；爬虫插件类条目需改用「外部解析桥」自行接入。</div>
+            <div id="cmsTvboxBox" class="ww-cms-sub-hint"></div>
+          </div>
+        </details>
+
+        <details class="ww-cms-fold" id="cmsBridgeFold"${cmsBridgeOpen ? ' open' : ''}>
+          <summary><span>解析桥</span><span class="ww-cms-fold-tag">电脑端服务 · 手机取源</span></summary>
+          <div class="ww-cms-fold-body">
+            <div class="ww-cms-sub-row">
+              <input id="cmsBridgeUrl" class="ww-cms-input" type="text" value="${esc(cmsBridgeUrlCache)}" placeholder="自动获取，或手填 http://电脑IP:8899">
+              <button class="ww-btn ghost mini" id="cmsBridgeAuto">自动获取</button>
+              <button class="ww-btn ghost mini" id="cmsBridgeToggle" hidden>启动桥服务</button>
+              <button class="ww-btn ghost mini" id="cmsBridgeTest">测试</button>
+            </div>
+            <div class="ww-cms-sub-hint" id="cmsBridgeHint">地址会自动从同一网络的电脑带出，不用手填；没带出来时点「自动获取」重找，也可以手动填。桥启动后，下面的站点可一键「添加为片源」。</div>
+            <div id="cmsBridgeSites" class="ww-cms-sub-hint"></div>
+            <div id="cmsPluginBox" class="ww-cms-sub-hint"></div>
+          </div>
+        </details>
       </div>
     `;
     openSheet('片源管理', body, 'cms-manager-sheet full-sheet');
     const sb = $('#sheetBody');
-    const msg = (t) => { const el = sb.querySelector('#cmsMsg'); if (el) el.textContent = t || ''; };
+    if (prevScroll > 0) {
+      sb.scrollTop = prevScroll;
+      requestAnimationFrame(() => { if (sb.isConnected) sb.scrollTop = prevScroll; });
+    }
+    const msg = (t) => {
+      const el = sb.querySelector('#cmsMsg');
+      if (!el) return;
+      el.textContent = t || '';
+      if (!t) return;
+      // 提示条在顶部：如果用户已经滑到下方（导入/解析桥/长列表），不要强行把页面滚回顶部，
+      // 改用全局 toast 让操作结果始终可见，也不会把刚展开的导入框滚出视野。
+      const r = el.getBoundingClientRect();
+      const br = sb.getBoundingClientRect();
+      const visible = r.bottom > br.top && r.top < br.bottom;
+      if (!visible && typeof toast === 'function') toast(t);
+    };
+    if (cmsPendingMsg) { msg(cmsPendingMsg); cmsPendingMsg = ''; }
+    sb.querySelector('#cmsImportFold')?.addEventListener('toggle', e => { cmsImportOpen = !!e.currentTarget.open; });
+    sb.querySelector('#cmsBridgeFold')?.addEventListener('toggle', e => { cmsBridgeOpen = !!e.currentTarget.open; });
 
     // TVBox 配置摘要区：导入后展示识别结果，并提供「加为片单源」。
     // render() 会重建 sb，所以每次都要重新渲染并重新绑定事件。
@@ -5047,7 +5195,7 @@ function openCmsManager(onBack) {
           const l = tv.lives[idx];
           if (!l) return;
           const rr = cmsSource.addSource(l.name, l.url, { type: 'm3u' });
-          if (rr.ok) { msg(`已添加直播片单源：${l.name}`); render(); }
+          if (rr.ok) { cmsPendingMsg = `已添加直播片单源：${l.name}`; cmsImportOpen = true; render(); }
           else msg(rr.error || '添加失败');
         });
       });
@@ -5063,15 +5211,19 @@ function openCmsManager(onBack) {
     sb.querySelector('#cmsBack')?.addEventListener('click', goBack);
     $('#sheetClose').onclick = goBack;
 
-    sb.querySelector('#cmsAdd')?.addEventListener('click', () => {
+    const doAddSource = () => {
       const name = sb.querySelector('#cmsName').value;
       const api = sb.querySelector('#cmsApi').value;
       const type = sb.querySelector('#cmsType')?.value || 'auto';
       const r = cmsSource.addSource(name, api, { type });
       if (!r.ok) return msg(r.error || '添加失败');
-      msg('已添加：' + r.source.name);
+      cmsPendingMsg = '已添加：' + r.source.name;
       render();
-    });
+    };
+    sb.querySelector('#cmsAdd')?.addEventListener('click', doAddSource);
+    sb.querySelectorAll('#cmsName, #cmsApi').forEach(inp => inp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); doAddSource(); }
+    }));
 
     sb.querySelector('#cmsSubDo')?.addEventListener('click', async (e) => {
       const input = sb.querySelector('#cmsSubUrl');
@@ -5084,17 +5236,25 @@ function openCmsManager(onBack) {
         const r = await cmsSource.fetchSubscription(url, { timeout: 20000 });
         // 清单里的爬虫插件源（csp_XXX）本程序无法直接消费，先存下来，
         // 供用户在「解析桥」区块里挂到电脑端自建桥上。
-        if (r.plugins && r.plugins.length) cmsBridgeUi.saveDetectedPlugins(r.plugins);
+        if (r.plugins && r.plugins.length) {
+          cmsBridgeUi.saveDetectedPlugins(r.plugins);
+          cmsBridgeOpen = true;
+        }
         // TVBox 配置：headers / ads 已自动写入本地配置，这里展示摘要并让用户决定是否加直播源
         const tv = r.tvbox;
         if (tv && tv.ok) cmsTvboxState = tv;
-        msg(r.ok
+        const resultMsg = r.ok
           ? `清单导入完成：找到 ${r.total} 个，新增 ${r.added} 个，跳过 ${r.skipped} 个（已存在）`
             + (r.unsupported ? `；另有 ${r.unsupported} 个爬虫插件源需外部解析桥，已跳过` : '')
-          : (r.error || '导入失败'));
-        if (r.ok) { if (input) input.value = ''; render(); }
-        // render() 会重建面板，TVBox 摘要要在之后补画
-        renderTvboxBox();
+          : (r.error || '导入失败');
+        if (r.ok) {
+          if (input) input.value = '';
+          cmsImportOpen = true;
+          cmsPendingMsg = resultMsg;
+          render();
+        } else {
+          msg(resultMsg);
+        }
       } finally { btn.disabled = false; }
     });
 
@@ -5151,8 +5311,9 @@ function openCmsManager(onBack) {
           if (r.ok) {
             cmsBridgeUrlCache = base;
             cmsBridgeUi.saveBridgeUrl(base);
+            cmsBridgeOpen = true;
+            cmsPendingMsg = `已添加片源：${name}`;
             render();
-            msg(`已添加片源：${name}`);
           } else if (r.error === '这个地址已经加过了') {
             msg('这个片源已经加过了');
             btn.disabled = true;
@@ -5183,7 +5344,7 @@ function openCmsManager(onBack) {
           if (!base) return msg('请先填入桥服务地址');
           const pl = cmsBridgeUi.loadDetectedPlugins().find(p => p.key === key);
           const r = cmsBridgeUi.attachPluginsToBridge(base, pl ? [pl] : [], (n, api, opts) => cmsSource.addSource(n, api, opts));
-          if (r.ok && r.added) { msg(`已挂载：${pl?.name || key}`); render(); }
+          if (r.ok && r.added) { cmsBridgeOpen = true; cmsPendingMsg = `已挂载：${pl?.name || key}`; render(); }
           else msg(r.failed?.[0]?.error || '挂载失败');
         });
       });
@@ -5240,12 +5401,52 @@ function openCmsManager(onBack) {
       }
     });
 
-    // 桌面端：自动带出电脑的桥地址（手机端填这个地址）
+    // 自动带出解析桥地址：桌面端读本机桥状态；手机端复用设备互联的发现链路
+    const autoFillBridge = async (force = false) => {
+      const btn = sb.querySelector('#cmsBridgeAuto');
+      if (btn) btn.disabled = true;
+      try {
+        if (bridgeHint) bridgeHint.textContent = force
+          ? '正在重新查找同一网络的解析桥…'
+          : '正在自动带出解析桥地址…';
+        const r = await cmsBridgeUi.autoDetectBridgeUrl({
+          discoverWide: () => link.phoneDiscoverWideAsync(),
+          scan: () => link.phoneScanAsync(),
+          phoneStatus: () => link.phoneStatus(),
+        }, { force });
+        if (!sb.isConnected) return;
+        if (!r.url) {
+          if (bridgeHint) bridgeHint.textContent = r.reason === 'no-peer'
+            ? '没找到电脑。确认电脑端桥服务已启动、两台设备在同一网络；也可以手动填地址。'
+            : '找到了电脑，但连不上解析桥。请确认电脑端已启动桥服务，或点「自动获取」重试。';
+          return;
+        }
+        if (bridgeUrlInput) {
+          bridgeUrlInput.value = r.url;
+          cmsBridgeUrlCache = r.url;
+        }
+        cmsBridgeUi.saveBridgeUrl(r.url);
+        const from = r.source === 'cache' ? '上次成功地址' : r.source === 'desktop' ? '本机桥服务' : '同一网络的电脑';
+        if (bridgeHint) bridgeHint.textContent = `已自动带出解析桥：${r.url}（${from}）`;
+        await refreshBridgeSites();
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
+    };
+    sb.querySelector('#cmsBridgeAuto')?.addEventListener('click', () => autoFillBridge(true));
+
     (async () => {
       const st = await cmsBridgeUi.bridgeStatus();
-      if (!st) return;
-      setBridgeState(st);
-      if (st.running) await refreshBridgeSites();
+      if (st) {
+        setBridgeState(st);
+        // 桌面端把解析桥折叠区展开，手机端保持收起，避免占屏
+        cmsBridgeOpen = true;
+        const fold = sb.querySelector('#cmsBridgeFold');
+        if (fold) fold.open = true;
+        if (st.running) await refreshBridgeSites();
+        return;
+      }
+      await autoFillBridge(false);
     })();
 
     renderPlugins();
@@ -5273,12 +5474,12 @@ function openCmsManager(onBack) {
           if (act === 'toggle') { cmsSource.setSourceEnabled(id, btn.checked); msg(btn.checked ? '已启用' : '已停用'); }
           else if (act === 'adult') { cmsSource.setSourceAdult(id, btn.checked); msg(btn.checked ? '已标记为成人源（18+ 过滤开启时会整体屏蔽）' : '已取消成人源标记'); }
           else if (act === 'probe') runProbe();
-          else if (act === 'reset') { cmsSource.resetSourceHealth(id); msg('健康状态已重置，可以重新使用这个源'); render(); }
-          else if (act === 'del') { if (confirm('确定删除这个片源？')) { cmsSource.removeSource(id); cmsSource.clearProbeResult(id); render(); } }
+          else if (act === 'reset') { cmsSource.resetSourceHealth(id); cmsPendingMsg = '健康状态已重置，可以重新使用这个源'; render(); }
+          else if (act === 'del') { if (confirm('确定删除这个片源？')) { cmsSource.removeSource(id); cmsSource.clearProbeResult(id); cmsPendingMsg = '已删除片源'; render(); } }
           else if (act === 'rename') {
             const src = cmsSource.loadSources().find(s => s.id === id);
             const v = prompt('新名称：', src ? src.name : '');
-            if (v && v.trim()) { cmsSource.updateSource(id, { name: v.trim() }); render(); }
+            if (v && v.trim()) { cmsSource.updateSource(id, { name: v.trim() }); cmsPendingMsg = '已改名为：' + v.trim(); render(); }
           }
         });
       });
@@ -5327,10 +5528,11 @@ function openCmsManager(onBack) {
       doBtn.hidden = false;
       doBtn.onclick = () => {
         const r = cmsSource.importSources(box.value);
-        msg(r.ok
+        const resultMsg = r.ok
           ? `已导入 ${r.count} 个片源` + (r.unsupported ? `；另有 ${r.unsupported} 个爬虫插件源不是采集接口，本程序不支持，已跳过` : '')
-          : (r.error || '导入失败'));
-        if (r.ok) render();
+          : (r.error || '导入失败');
+        if (r.ok) { cmsPendingMsg = resultMsg; render(); }
+        else msg(resultMsg);
       };
     });
   }
@@ -6216,6 +6418,7 @@ async function boot() {
       // 小游戏先验再发：静态检查 + 离屏 iframe 真跑一遍。
       // 没通过就不落库、不进聊天，把错误和原代码回给模型修，避免把白屏当成品。
       if (/\.html?$/i.test(safeName)) {
+        setGameStage('verify');
         let verdict;
         try {
           verdict = await gameVerify.verifyGame(content);
@@ -6240,6 +6443,52 @@ async function boot() {
       // 归档进她的"创作柜"（自动推断类型：html → 游戏，md/txt → 故事，其他 → 杂项）
       try { creations.addCreation(creations.guessType(safeName, content), safeName.replace(/\.[^.]+$/, ''), content, { filename: safeName, caption }); } catch {}
       return JSON.stringify({ ok: true, note: '文件已发出，也存进她的柜子了' });
+    }
+    // -------- 创作柜：读/改柜子里已有的作品（基于原版改，不新建重复条目）--------
+    if (name === 'list_creations') {
+      const list = creations.listCreations();
+      if (!list.length) return JSON.stringify({ ok: true, count: 0, note: '柜子还是空的，没有可以改的作品。' });
+      const items = list.map(c => ({
+        id: c.id, title: c.title, type: c.type,
+        chars: String(c.content || '').length,
+        createdAt: c.createdAt, updatedAt: c.updatedAt || null,
+        filename: c.meta?.filename || null,
+      }));
+      return JSON.stringify({ ok: true, count: items.length, items, note: '这是柜子里的作品列表。找到目标后用 read_creation 读它的完整内容，再基于原版改。' });
+    }
+    if (name === 'read_creation') {
+      const id = String(args.id || '').trim();
+      const entry = creations.getCreation(id);
+      if (!entry) return JSON.stringify({ ok: false, error: 'not-found', note: '柜子里没有这个 id 的作品。先用 list_creations 看有哪些。' });
+      return JSON.stringify({ ok: true, id: entry.id, title: entry.title, type: entry.type, filename: entry.meta?.filename || null, content: String(entry.content || ''), note: '已读到原版完整内容。请基于它修改，再用 update_creation 覆盖更新，不要另写一个新的。' });
+    }
+    if (name === 'update_creation') {
+      const id = String(args.id || '').trim();
+      const content = args.content != null ? String(args.content) : '';
+      const caption = String(args.caption || '').trim();
+      if (!id || !content) return JSON.stringify({ ok: false, error: 'missing-param', note: 'id 和 content 都不能为空' });
+      const entry = creations.getCreation(id);
+      if (!entry) return JSON.stringify({ ok: false, error: 'not-found', note: '柜子里没有这个 id 的作品，无法更新。先用 list_creations 确认。' });
+      // 小游戏覆盖前同样做启动校验，避免把跑不起来的版本写回柜子
+      const isHtml = entry.type === 'html-game' || /\.html?$/i.test(String(entry.meta?.filename || ''));
+      if (isHtml) {
+        setGameStage('verify');
+        let verdict;
+        try { verdict = await gameVerify.verifyGame(content); }
+        catch (e) { verdict = { ok: false, stage: 'verify', errors: ['校验过程出错：' + String(e && e.message || e)] }; }
+        if (!verdict.ok) {
+          const errors = gameVerify.formatGameErrors(verdict.errors, 6);
+          return JSON.stringify({
+            ok: false, error: 'game-verify-failed', stage: verdict.stage, errors, code: content,
+            note: '改好的版本没通过启动校验，原条目没有被覆盖。请基于 code 修复后重新调用 update_creation；不要只把代码贴在聊天里。',
+          });
+        }
+      }
+      const updated = creations.updateCreation(id, content, caption ? { caption } : {});
+      if (!updated) return JSON.stringify({ ok: false, error: 'update-failed', note: '更新失败，原条目没动。' });
+      // 聊天里发一条说明气泡，让她"改好了"这件事看得见
+      if (caption) addMsg(caption, 'her', true, null, { kind: 'creation-update' });
+      return JSON.stringify({ ok: true, id, title: updated.title, note: '已基于原版改好并覆盖更新了柜子里那条（没有新增重复）。' });
     }
     if (name === 'send_link') {
       const url = String(args.url || '').trim();
@@ -9673,11 +9922,11 @@ function linkPhoneTrustedRows(s) {
   return rows.join('');
 }
 
-/** 走完挑战 → 签名 → 换 token 三步。 */
+/** 走完挑战 → 签名 → 换 token 三步（异步桥，不阻塞界面）。 */
 async function doTrustedConnect(host, port, deviceId) {
-  const challenge = link.phoneTrustChallenge(host, port, deviceId);
+  const challenge = await link.phoneTrustChallengeAsync(host, port, deviceId);
   if (!challenge.ok) { toast(link.pairErrorText(challenge.error), 9000); return false; }
-  const connected = link.phoneTrustedConnect(host, port, deviceId, challenge.nonce);
+  const connected = await link.phoneTrustedConnectAsync(host, port, deviceId, challenge.nonce);
   if (!connected.ok) { toast(link.pairErrorText(connected.error), 9000); return false; }
   linkSnapshot = link.phoneStatus();
   toast('免码连接成功');
@@ -9702,25 +9951,58 @@ async function phoneTrustedConnectFlow(host, port) {
   }
 }
 
-/** 局域网发现：找到电脑后自动免码连接。 */
+/** 局域网发现：找到电脑后自动免码连接。
+ *  手机开热点时广播不可用，所以优先走「等电脑端 announce」，没有再扫 /24 网段兜底。 */
 async function phoneDiscoverFlow() {
   linkBusy = true;
   renderLinkPanel();
   try {
-    const r = link.phoneDiscover();
-    const rows = Array.isArray(r.devices) ? r.devices : [];
+    let r = await link.phoneDiscoverWideAsync();
+    let rows = Array.isArray(r.devices) ? r.devices : [];
+    // announce 也没结果时，再单独跑一次 /24 扫描兜底。
+    if (!rows.length) {
+      const s = await link.phoneScanAsync();
+      if (Array.isArray(s.devices)) rows = s.devices;
+    }
     const st = link.phoneStatus();
     const deviceId = st.deviceId || '';
-    linkDiscovered = rows
-      .map(row => ({
-        host: String(row.host || ''),
-        port: Number(row.port) || 47820,
-        desktopName: String(row.desktopName || '电脑'),
-        matched: !!(deviceId && Array.isArray(row.devices) && row.devices.some(d => d.id === deviceId)),
-      }))
-      .filter(x => x.host);
+    // 电脑端每 2.5s 广播一次 announce，扫描兜底也会命中同一台电脑，
+    // 同一 host:port 必须合并，否则列表会出现重复条目。
+    const merged = new Map();
+    for (const row of rows) {
+      const host = String(row.host || '');
+      if (!host) continue;
+      const port = Number(row.port) || 47820;
+      const key = `${host}:${port}`;
+      const known = merged.get(key);
+      const devices = Array.isArray(row.devices) ? row.devices : [];
+      const matched = !!row.matched
+        || !!(deviceId && devices.some(d => d.id === deviceId));
+      if (!known) {
+        merged.set(key, {
+          host,
+          port,
+          desktopName: String(row.desktopName || '电脑'),
+          source: String(row.source || ''),
+          bridgeUrl: String(row.bridgeUrl || ''),
+          devices,
+          matched,
+        });
+      } else {
+        if (!known.desktopName && row.desktopName) known.desktopName = String(row.desktopName);
+        if (!known.source && row.source) known.source = String(row.source);
+        if (!known.bridgeUrl && row.bridgeUrl) known.bridgeUrl = String(row.bridgeUrl);
+        known.matched = known.matched || matched;
+        known.devices = known.devices.concat(devices);
+      }
+    }
+    linkDiscovered = [...merged.values()];
+    // 顺手把解析桥地址带给片源面板：发现报文里已中继 bridgeUrl，没中继时也记下电脑 IP 作候选。
+    for (const row of linkDiscovered) {
+      if (cmsBridgeUi.saveDiscoveredBridge(row)) break;
+    }
     if (!linkDiscovered.length) {
-      toast('没找到电脑。确认两台设备连在同一个 Wi-Fi，或展开下方手动填写地址', 9000);
+      toast('没找到电脑。确认两台设备连在同一个 Wi-Fi（或电脑连手机热点），或展开下方手动填写地址', 9000);
       return;
     }
     const hit = linkDiscovered.find(x => x.matched) || (linkDiscovered.length === 1 ? linkDiscovered[0] : null);
@@ -10193,6 +10475,7 @@ function ensureCodeWorkspace() {
 }
 window.ensureCodeWorkspace = ensureCodeWorkspace;
 window.__wwCodeToast = message => toast(String(message || ''));
+window.__wwCreationToast = message => toast(String(message || ''));
 window.__wwCodeSendToChat = text => {
   if (!document.querySelector('.chat-sheet')) openChat();
   setTimeout(() => sendToHer(String(text || '')), 320);

@@ -4,13 +4,13 @@
   "description": "晚晚 · 陪伴型电子女友（Web / Windows 桌面 / Android）",
   "main": "desktop/main.js",
   "scripts": {
-    "bundle": "powershell -ExecutionPolicy Bypass -File build.ps1 bundle",
+    "bundle": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" bundle",
     "desktop": "electron .",
-    "dist:win": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win",
-    "dist:win-installer": "powershell -ExecutionPolicy Bypass -File build.ps1 dist-win-installer",
-    "android:sync": "powershell -ExecutionPolicy Bypass -File build.ps1 android-sync",
-    "android:apk": "powershell -ExecutionPolicy Bypass -File build.ps1 android-apk",
-    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/prompt-center.test.js && node tests/skill-center.test.js && node tests/prompt-brain.test.js && node tests/ai-failure.test.js && node tests/device-link.test.js && node tests/link-auth.test.js && node tests/trusted-connect.test.js && node tests/backup-restore.test.js && node tests/cms-source-health.test.js && node tests/cms-plugin-detect.test.js && node tests/cms-bridge.test.js && node tests/tvbox-config.test.js && node tests/lazy-bundles.test.js && node tests/outfit-click.test.js && node tests/overlay-controls.test.js && node tests/background-mode.test.js && node --test tests/rtc-signaling.test.js && node tests/pc-input.test.js && node tests/remote-viewport.test.js && node tests/phone-control-panel.test.js && node tests/remote-input.test.js && node tests/code-projects.test.js && node tests/code-runtime.test.js && node tests/code-tools.test.js",
+    "dist:win": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" dist-win",
+    "dist:win-installer": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" dist-win-installer",
+    "android:sync": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" android-sync",
+    "android:apk": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" android-apk",
+    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/prompt-center.test.js && node tests/skill-center.test.js && node tests/prompt-brain.test.js && node tests/ai-failure.test.js && node tests/device-link.test.js && node tests/link-auth.test.js && node tests/trusted-connect.test.js && node tests/link-announce.test.js && node tests/phone-scan.test.js && node tests/async-link.test.js && node tests/cms-bridge-auto.test.js && node tests/cms-bridge-tray.test.js && node tests/backup-restore.test.js && node tests/cms-source-health.test.js && node tests/cms-plugin-detect.test.js && node tests/cms-bridge.test.js && node tests/tvbox-config.test.js && node tests/lazy-bundles.test.js && node tests/outfit-click.test.js && node tests/video-source-ux.test.js && node tests/video-list-lag.test.js && node tests/hall-cache-source-key.test.js && node tests/overlay-controls.test.js && node tests/background-mode.test.js && node --test tests/rtc-signaling.test.js && node tests/pc-input.test.js && node tests/remote-viewport.test.js && node tests/phone-control-panel.test.js && node tests/remote-input.test.js && node tests/cabinet-edit.test.js && node tests/code-projects.test.js && node tests/code-runtime.test.js && node tests/code-tools.test.js",
     "test:ci": "node scripts/test-gate.js",
     "release:manifest": "node scripts/release-manifest.js"
   },
@@ -58,7 +58,8 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "晚晚",
-      "artifactName": "wanwan-setup-${version}.exe"
+      "artifactName": "wanwan-setup-${version}.exe",
+      "include": "build/installer.nsh"
     }
   },
   "dependencies": {

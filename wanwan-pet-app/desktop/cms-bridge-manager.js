@@ -59,6 +59,22 @@ async function stop() {
   return { ok: true, running: false };
 }
 
+/**
+ * 供设备互联 announce 报文中继的桥地址（未启动则为空）。
+ * announce 每 2.5s 一轮，这里做 5 秒缓存，避免每次都枚举网卡 + 读站点表。
+ */
+let announceCache = { at: 0, url: '' };
+function announceUrl() {
+  if (!running) { announceCache = { at: 0, url: '' }; return ''; }
+  const now = Date.now();
+  if (now - announceCache.at < 5000) return announceCache.url;
+  const st = status();
+  const urls = st.urls || [];
+  const url = urls.find(u => !/127\.0\.0\.1|localhost/.test(u)) || urls[0] || '';
+  announceCache = { at: now, url };
+  return url;
+}
+
 function status() {
   const addrs = lanAddresses();
   // 未启动时也要能报出站点数与清单（从站点表直接读，不依赖运行中的句柄）
@@ -79,4 +95,4 @@ function status() {
   };
 }
 
-module.exports = { start, stop, status, lanAddresses, DEFAULT_PORT };
+module.exports = { start, stop, status, announceUrl, lanAddresses, DEFAULT_PORT };

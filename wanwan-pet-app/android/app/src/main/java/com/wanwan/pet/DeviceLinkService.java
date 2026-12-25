@@ -21,11 +21,15 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.Signature;
+import java.util.Enumeration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1129,6 +1133,8 @@ public class DeviceLinkService extends Service {
                     row.put("host", pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "");
                     row.put("port", data.optInt("tcpPort", DISCOVERY_PORT));
                     row.put("desktopName", data.optString("desktopName", ""));
+                    // 电脑端在发现报文里中继的解析桥地址（桥未启动为空），透传给前端片源面板。
+                    row.put("bridgeUrl", data.optString("bridgeUrl", ""));
                     JSONArray devices = data.optJSONArray("devices");
                     row.put("devices", devices == null ? new JSONArray() : devices);
                     found.put(row);
@@ -1166,6 +1172,281 @@ public class DeviceLinkService extends Service {
             }
         } catch (Throwable ignored) {}
         return list.toArray(new InetAddress[0]);
+    }
+
+    // ---------- 兜底发现：/24 网段扫描 ----------
+    //
+    // 场景：手机开热点时手机是网关（192.168.43.1），电脑是客户端（192.168.43.x）。
+    // 广播不可用、announce 也可能被隔离，这时只能按网段逐个试探。
+    // 做法：读本机所有 IPv4 网卡地址，按 /24 展开候选地址，
+    //       对每个候选做一次短超时 TCP 连接（连上 47820 就是电脑），
+    //       再用 /v1/health 确认确实是晚晚服务。
+
+    /** 本机所有 IPv4 地址（去掉回环、链路本地、蜂窝与虚拟网卡）。 */
+    private static java.util.List<String> localIPv4Addresses() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                NetworkInterface ni = nis.nextElement();
+                try {
+                    if (ni.isLoopback() || !ni.isUp()) continue;
+                } catch (Throwable ignored) {}
+                // 蜂窝与隧道网卡上的网段不可能有电脑，跳过以免白扫。
+                String name = String.valueOf(ni.getName()).toLowerCase();
+                if (name.startsWith("rmnet") || name.startsWith("cc0") || name.startsWith("pdp")
+                    || name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("ifb")
+                    || name.startsWith("vpn") || name.startsWith("docker") || name.startsWith("veth")) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a == null || a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isMulticastAddress()) continue;
+                    if (!(a instanceof Inet4Address)) continue;
+                    String ip = a.getHostAddress();
+                    if (ip == null || ip.isEmpty()) continue;
+                    out.add(ip);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    /**
+     * 由本机地址展开 /24 候选网段（每段 .1~.254，跳过本机地址）。
+     * 先按「网段」去重再展开，避免多网卡时同一网段被重复展开挤掉上限。
+     * 上限 768：最多覆盖 3 个 /24 网段，够用又不至于扫太久。
+     */
+    private static java.util.List<String> candidateHostsFor24() {
+        java.util.Set<String> prefixes = new java.util.LinkedHashSet<>();
+        java.util.Set<String> selfIps = new java.util.LinkedHashSet<>(localIPv4Addresses());
+        for (String ip : selfIps) {
+            String[] parts = ip.split("\\.");
+            if (parts.length != 4) continue;
+            prefixes.add(parts[0] + "." + parts[1] + "." + parts[2]);
+        }
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        for (String prefix : prefixes) {
+            for (int i = 1; i <= 254; i++) {
+                String host = prefix + "." + i;
+                if (selfIps.contains(host)) continue;
+                out.add(host);
+                if (out.size() >= 768) return new java.util.ArrayList<>(out);
+            }
+        }
+        return new java.util.ArrayList<>(out);
+    }
+
+    /**
+     * 确认该地址跑的是晚晚服务，并（可选）确认它是我们配对过的那台。
+     *
+     * 注意：桌面端的 TCP 端口不一定是 47820（被占用时会顺延到 47821/47826…），
+     * 但 **UDP 发现端口恒为 47820**，且 UDP 回应里带正确的 tcpPort。
+     * 所以确认身份必须走 UDP 发现，不能只看 TCP 端口开没开。
+     */
+    private static JSONObject probeByUdpDiscover(String host, int timeoutMs) {
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            socket.setSoTimeout(Math.max(300, timeoutMs));
+            byte[] payload = DISCOVERY_PROTOCOL.getBytes("UTF-8");
+            socket.send(new DatagramPacket(payload, payload.length, InetAddress.getByName(host), DISCOVERY_PORT));
+            byte[] buf = new byte[8192];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            socket.receive(pkt);
+            String text = new String(pkt.getData(), 0, pkt.getLength(), "UTF-8");
+            JSONObject data = new JSONObject(text);
+            if (!data.optBoolean("ok")) return null;
+            if (!"wanwan-link-discovery".equals(data.optString("protocol"))) return null;
+            return data;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            try { if (socket != null) socket.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 确认该地址跑的是晚晚服务，并（可选）确认它是我们配对过的那台。
+     * 只靠「端口开着」会误认别的软件，必须再验一次身份。
+     */
+    private static boolean isWanwanService(String host, int port, String deviceId) {
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .build();
+        try {
+            String url = "http://" + host + ":" + port + "/v1/health";
+            if (deviceId != null && !deviceId.isEmpty()) {
+                url = url + "?deviceId=" + java.net.URLEncoder.encode(deviceId, "UTF-8");
+            }
+            Request request = new Request.Builder().url(url).build();
+            try (Response response = client.newCall(request).execute()) {
+                String raw = response.body() != null ? response.body().string() : "{}";
+                JSONObject data = new JSONObject(raw);
+                if (!response.isSuccessful() || !data.optBoolean("ok")) return false;
+                if (!"wanwan-link".equals(data.optString("app", ""))) return false;
+                // 传了 deviceId 时，必须确认对方确实认得这个设备才算数。
+                if (deviceId != null && !deviceId.isEmpty()) return data.optBoolean("paired");
+                return true;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * /24 网段扫描兜底。
+     *
+     * 做法：并发向候选地址发 UDP 发现请求（发现端口固定 47820），
+     * 收到回应即证明那台是晚晚服务，并且回应里直接带着正确的 tcpPort
+     * （桌面端 TCP 端口可能被占用顺延，不能靠猜）。
+     * 最后再用 /v1/health?deviceId 确认配对关系。
+     *
+     * 只在广播与 announce 都失败时调用；耗时受 timeoutMs 限制。
+     */
+    public static JSONObject scanSubnet(Context ctx, int timeoutMs) {
+        JSONObject out = new JSONObject();
+        JSONArray found = new JSONArray();
+        try {
+            out.put("ok", true);
+            String deviceId = prefs(ctx).getString("device_id", "");
+            int budget = Math.max(1200, timeoutMs);
+            long deadline = System.currentTimeMillis() + budget;
+            java.util.List<String> candidates = candidateHostsFor24();
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(64);
+            java.util.List<java.util.concurrent.Future<JSONObject>> futures = new java.util.ArrayList<>();
+            for (final String host : candidates) {
+                if (System.currentTimeMillis() > deadline) break;
+                futures.add(pool.submit(() -> {
+                    JSONObject data = probeByUdpDiscover(host, 600);
+                    if (data == null) return null;
+                    try {
+                        // 回应里的 tcpPort 才是真正可连的 TCP 端口。
+                        int tcpPort = data.optInt("tcpPort", DISCOVERY_PORT);
+                        if (tcpPort <= 0 || tcpPort > 65535) tcpPort = DISCOVERY_PORT;
+                        JSONObject row = new JSONObject();
+                        row.put("host", host);
+                        row.put("port", tcpPort);
+                        row.put("desktopName", data.optString("desktopName", ""));
+                        row.put("source", "scan");
+                        // 扫描回应同样中继桥地址，热点/广播不通时也能自动带出。
+                        row.put("bridgeUrl", data.optString("bridgeUrl", ""));
+                        JSONArray devs = data.optJSONArray("devices");
+                        row.put("devices", devs == null ? new JSONArray() : devs);
+                        return row;
+                    } catch (Throwable ignored) {
+                        return null;
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<JSONObject> f : futures) {
+                try {
+                    JSONObject row = f.get(Math.max(1, deadline - System.currentTimeMillis() + 2000), TimeUnit.MILLISECONDS);
+                    if (row == null) continue;
+                    // 再用 health 端点确认配对关系（扫描回应里的 devices 列表也可能不含我们）。
+                    String host = row.optString("host", "");
+                    int tcpPort = row.optInt("port", DISCOVERY_PORT);
+                    boolean paired = !deviceId.isEmpty() && isWanwanService(host, tcpPort, deviceId);
+                    row.put("matched", paired);
+                    if (!deviceId.isEmpty() && !paired) {
+                        // 不是我们配对过的那台就跳过，避免前端拿错机器去连。
+                        continue;
+                    }
+                    found.put(row);
+                } catch (Throwable ignored) {}
+            }
+            pool.shutdownNow();
+            out.put("devices", found);
+            out.put("count", found.length());
+        } catch (Throwable e) {
+            try {
+                out.put("ok", false);
+                out.put("error", "scan-failed");
+                out.put("devices", new JSONArray());
+                out.put("count", 0);
+            } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    /**
+     * 综合发现：先被动等 announce（电脑端主动宣告），再扫 /24 兜底。
+     *
+     * 顺序很关键：announce 是电脑主动单播给网关（手机），几乎一定能收到；
+     * 扫描是最后手段，代价高但最稳。
+     */
+    public static JSONObject discoverWide(Context ctx, int timeoutMs) {
+        JSONObject out = new JSONObject();
+        JSONArray found = new JSONArray();
+        try {
+            out.put("ok", true);
+            // 第一步：等 announce（电脑端每 2.5 秒发一轮，最多等 3.2 秒能收到两轮）
+            JSONArray announced = listenAnnounce(Math.min(3200, Math.max(1200, timeoutMs)));
+            for (int i = 0; i < announced.length(); i++) {
+                JSONObject row = announced.getJSONObject(i);
+                try { row.put("source", "announce"); } catch (Throwable ignored) {}
+                found.put(row);
+            }
+            // 第二步：没找到才扫网段
+            if (found.length() == 0) {
+                JSONArray scanned = scanSubnet(ctx, Math.max(1500, timeoutMs)).optJSONArray("devices");
+                if (scanned != null) {
+                    for (int i = 0; i < scanned.length(); i++) found.put(scanned.getJSONObject(i));
+                }
+            }
+            out.put("devices", found);
+            out.put("count", found.length());
+        } catch (Throwable e) {
+            try {
+                out.put("ok", false);
+                out.put("error", "discover-failed");
+                out.put("devices", new JSONArray());
+                out.put("count", 0);
+            } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    /**
+     * 被动监听电脑端 announce：绑定 47820 收 UDP 报文。
+     * 电脑开热点场景下，电脑会单播给默认网关（即手机），这个包一定能到。
+     */
+    public static JSONArray listenAnnounce(int timeoutMs) {
+        JSONArray found = new JSONArray();
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket(null);
+            socket.setReuseAddress(true);
+            socket.setBroadcast(true);
+            socket.bind(new InetSocketAddress("0.0.0.0", DISCOVERY_PORT));
+            socket.setSoTimeout(700);
+            long deadline = System.currentTimeMillis() + Math.max(800, timeoutMs);
+            byte[] buf = new byte[8192];
+            while (System.currentTimeMillis() < deadline) {
+                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                try { socket.receive(pkt); } catch (Throwable t) { continue; }
+                try {
+                    String text = new String(pkt.getData(), 0, pkt.getLength(), "UTF-8");
+                    JSONObject data = new JSONObject(text);
+                    if (!data.optBoolean("ok")) continue;
+                    if (!"wanwan-link-discovery".equals(data.optString("protocol"))) continue;
+                    JSONObject row = new JSONObject();
+                    row.put("host", pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "");
+                    row.put("port", data.optInt("tcpPort", DISCOVERY_PORT));
+                    row.put("desktopName", data.optString("desktopName", ""));
+                    // 电脑端在发现报文里中继的解析桥地址（桥未启动为空），透传给前端片源面板。
+                    row.put("bridgeUrl", data.optString("bridgeUrl", ""));
+                    JSONArray devices = data.optJSONArray("devices");
+                    row.put("devices", devices == null ? new JSONArray() : devices);
+                    found.put(row);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try { if (socket != null) socket.close(); } catch (Throwable ignored) {}
+        }
+        return found;
     }
 
     public static void unpair(Context ctx, boolean clearHost) {

@@ -173,6 +173,11 @@ const UI_TOOLS = [
   F('start_call', '主动发起一次双向语音电话（只在安卓手机上可用）。会打开通话界面，你和男朋友都能说话。适合：深夜想听听他声音、有件事想当面说、撒个娇。执行前用户会看到确认弹窗。', { reason: S('为什么想打电话，比如"想听听你声音"，会显示在确认弹窗里让他知道原因') }),
   F('manage_reminder', '管理应用内的"每日提醒"。到点她会主动来找你说话/发语音/发自拍/甚至打电话（比系统闹钟更亲密）。三种用法：1) action="list" 列出当前所有提醒；2) action="add" 新增一条（传 hour/minute/message）；3) action="remove" 按 key 删除一条。', { action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'list 查询、add 新增、remove 删除' }, key: S('要删除的提醒 key（action=remove 时必填，从 list 结果里取）'), hour: N('小时 0-23（action=add 时必填）'), minute: N('分钟 0-59（action=add 时必填，默认 0）'), message: S('到点她想说的话 / 提醒内容（action=add 时必填，20 字以内最好）'), title: S('短标题，用于提醒列表里显示（action=add 时可空）'), action_type: { type: 'string', enum: ['voice', 'text-only', 'emoji', 'photo', 'call', 'file'], description: '到点她用什么方式提醒你：voice 发语音气泡（默认）、text-only 只开口说、emoji 只换表情、photo 发自拍（安卓3D）、call 打电话（安卓）、file 写个文件发你（全平台）' } }, ['action']),
 
+  // —— 创作柜：读/改柜子里已有的东西（基于原版改，不新建重复条目）——
+  F('list_creations', '列出"创作柜"（晚晚的柜子）里已有的作品：每个的 id、标题、类型、字数、创建/更新时间。用户说"改柜子里那个游戏/故事"、"把上次那个加强一下"时，先用这个找到目标的 id，再 read_creation 读源码，最后 update_creation 覆盖原条目。柜子空时会如实返回空列表。'),
+  F('read_creation', '读取创作柜里某一条的完整内容（源码/正文）。id 从 list_creations 结果里取。改柜子里的游戏前必须先调用这个拿到原始代码，再基于它修改，不要凭空重写。', { id: S('创作条目的 id，从 list_creations 结果里取') }, ['id']),
+  F('update_creation', '把创作柜里某一条覆盖更新成新内容（基于原版改好的版本）。传 id（从 list_creations 拿）+ content（完整新内容）+ 可选 caption。注意：这会替换掉原条目、不会产生重复；小游戏（.html）保存前会自动跑启动校验，没通过不会覆盖。用户说"改柜子里的XX""给那个游戏加强一下"时，流程是 list_creations → read_creation → 基于原代码改 → update_creation，而不是 send_file 另写一个新的。', { id: S('要更新的创作 id，从 list_creations 取'), content: S('改好的完整内容（游戏是完整单文件 HTML）'), caption: S('可选：顺带说的一句话') }, ['id', 'content']),
+
   // —— 媒体监听陪伴 ——
   F('media_watch_status', '查询他此刻正在听的音乐或看的视频（读取系统媒体会话：歌名/剧名、歌手、播放状态、进度、来源 App）。他问"我在听什么歌""这首歌谁唱的""我看到第几集了"，或你想确认当前播放内容时调用。陪伴开关关闭、未授权或没有播放时会如实返回，不要编造。'),
 
@@ -585,7 +590,7 @@ export async function execTool(name, args = {}) {
     if (name === 'send_file' && !gameWriteEnabled() && /\.html?$/i.test(String(args.filename || ''))) {
       return JSON.stringify({ ok: false, error: 'game-write-disabled', note: '他在"更多"里关着"写小游戏"开关（写游戏很费 token）。不要生成代码，也不要用 .txt 之类的后缀绕过去；如实告诉他：想要小游戏的话，去右上角"更多"里打开"写小游戏"就行。txt/md 等文本附件不受影响。' });
     }
-    if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_move_entry|kb_del_entry)$/.test(name)) return await uiToolCb(name, args);
+    if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_move_entry|kb_del_entry|list_creations|read_creation|update_creation)$/.test(name)) return await uiToolCb(name, args);
     if (name === 'use_skill') {
       const meta = skills.skillsCatalog().find(s => s.name === skills.normalizeName(args.name));
       if (!meta) return JSON.stringify({ ok: false, error: 'skill-not-found', note: '没有这个已启用技能。只能使用系统提示【可用技能】列表中的名称，不要编造。' });
@@ -742,6 +747,7 @@ ${codeContextBlock()}` : '';
 - send_image_url：把一张网络图片发到聊天里当她发来的照片。图片直链可以来自 search_images 的结果，或者 web_fetch 挖网页时发现的好图。不要传网页链接，必须是图片直链（.jpg/.png/.webp/.gif 结尾）。caption 可以空。图片太大或防盗链时会失败，如实说。
 - send_file：${gameWriteEnabled() ? '能做两件事：写单文件 HTML5 小游戏，或写文本类文件当附件（txt/md/json/ics）。' : '用来写文本类文件当附件（txt/md/json/ics），不要输出 HTML/代码。'}
   ${gameWriteEnabled() ? `🎮【写小游戏】**只有他明确开口让你写游戏/做个小游戏时才写**，不要因为聊到游戏、无聊、想哄他开心就主动写——写一个游戏要输出几千 token，他没要的话就是浪费。filename 用 .html 后缀（如"贪吃蛇.html"），content 是**完整自包含的单文件 HTML**：用 canvas 或 DOM 渲染、纯前端 JS 逻辑、**绝对不能用外部 CDN 或联网资源**（必须离线也能玩）、控制在 200~500 行以内。游戏内容结合你"22 岁插画师"的人设——像素风、手绘风、可爱风都可以。适合写：贪吃蛇、打地鼠、井字棋、21 点、真心话大冒险翻牌、轮盘赌、翻牌配对、骰子……游戏运行在离线沙箱里：localStorage 会被换成内存版（能读写，但关掉就没了），**不要用 sessionStorage / IndexedDB / document.cookie**（会抛 SecurityError 导致整个游戏白屏），最高分之类状态存在内存变量里就行。游戏结束时调 parent.postMessage({type:'game-result', score:你的分数, name:'游戏名'}) 把分数回传，男朋友玩完你就能收到结果调侃他、或者自己改个"加强版"再发一次。写完用 caption 参数跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。系统会先做一次启动校验；失败会返回 game-verify-failed（含错误和原代码），按提示修好后重新调用 send_file，最多再试 2 次；仍失败就如实告诉他跑不起来，不要把坏文件当成品。写小游戏时务必**让他能赢**、或者设置"赢了有奖品（让你叫老公/夸你一下/撒个娇）"这种有意思的小规则。写完自动存进你的"创作柜"（应用右上角更多菜单里能打开，随时能再玩/再改）。` : ''}
+  ${gameWriteEnabled() ? `🗄️【改柜子里已有的游戏/作品】他说"改柜子里那个XX""把上次那个游戏加强一下""给贪吃蛇加点难度"这类**基于已有作品修改**的要求时，**不要**用 send_file 另写一个新的（那样柜子里会多出一条重复的）。正确流程：先 list_creations 找到目标 id → read_creation 读出**原始完整代码** → 在原代码基础上改 → update_creation 覆盖原条目（会保留 id、不会重复）。小游戏保存前会自动跑启动校验，没过就按错误改好再 update_creation，别把没通过的版本交出去。只有他明确说"重新写一个/再做一个新的"时才用 send_file 新建。` : ''}
   📄【写文本附件】写小作文、整理清单、生成日程、导出笔记、写歌词/诗等。filename 要有意义（如"今天想跟他说的话.md"），content 就是文件全文。写完也会自动存进创作柜。
 - send_link：把一个 http(s) 链接变成好看的可点击卡片发出去，带标题和简短描述。title 最好从 web_fetch 返回的 title 里取；desc 写一句摘要或你的看法。caption 可以空。不要在普通文字里贴 URL，用 send_link 让分享更漂亮。
 - start_call：主动发起一次双向语音电话（**只在安卓手机上可用**）。会弹确认框让他看到你为什么想打电话（reason 参数），他点确认才真正打过去。深夜想他、有件事想当面说、撒娇时都可以用。桌面版 / 网页版没有电话能力，此时调用会返回 ok:false，如实说"我现在这个版本打不了电话，等你用手机打开我就打给你"，不要假装打了。

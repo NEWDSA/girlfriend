@@ -2,7 +2,8 @@
 //
 // 作用：把「电脑端自建解析桥」和「晚晚片源」接起来。
 //   · 桌面端：从托盘菜单启动桥服务，这里读取状态并给出手机端可用的地址；
-//   · 手机端 / 网页端：手动填桥地址，把桥上的站点加成片源；
+//   · 手机端：地址由设备互联的发现结果自动带出（电脑端 announce 报文里中继），
+//     也可手动填；桌面端直接读本机桥状态；
 //   · 清单导入时发现的 csp_ 爬虫插件源：列出来，由用户决定是否挂到桥上。
 //
 // 与 cms-source.js 的关系：bridge 协议已由 cms-source.js 实现（type='bridge'），
@@ -10,7 +11,11 @@
 import { isElectron } from './platform.js';
 
 const PLUGIN_STORE_KEY = 'wwp-cms-plugins';   // 最近一次导入发现的插件源
-const BRIDGE_URL_KEY = 'wwp-cms-bridge-url';  // 上次填写/测试通过的解析桥地址
+const BRIDGE_URL_KEY = 'wwp-cms-bridge-url';  // 上次填写/自动获取成功的解析桥地址
+const PEER_HOST_KEY = 'wwp-cms-bridge-peer-host'; // 设备互联最近一次发现的电脑 IP（换网络时作候选）
+
+/** 解析桥默认端口；桌面端 cms-bridge-manager 固定用它启动，不会顺延。 */
+export const DEFAULT_BRIDGE_PORT = 8899;
 
 /** 读取上次使用的桥地址（换面板/重启后仍保留，手机端不用每次重填）。 */
 export function loadBridgeUrl() {
@@ -90,4 +95,141 @@ export function attachPluginsToBridge(base, items, addSource) {
   }
   if (out.failed.length) out.ok = false;
   return out;
+}
+
+// ---------- 自动获取解析桥地址 ----------
+// 背景：设备互联已经能靠「电脑端 announce + /24 扫描」自动找到电脑，解析桥没必要再让人手填 IP。
+// 地址来源按可靠性排序：桌面端本机状态 → 上次成功地址（先验证）→ 发现报文中继的 bridgeUrl
+// → 发现到的电脑 IP + 桥默认端口（再验证）。任何候选都要过 /v1/health 才写入，避免填进死地址。
+
+/** 记住设备互联最近一次发现的电脑 IP，片源面板可用它直接拼桥地址。 */
+export function saveBridgePeer(host) {
+  try {
+    const v = String(host || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    if (v) localStorage.setItem(PEER_HOST_KEY, v);
+  } catch {}
+}
+
+export function loadBridgePeer() {
+  try { return String(localStorage.getItem(PEER_HOST_KEY) || '').trim(); } catch { return ''; }
+}
+
+function hostOfUrl(u) {
+  try { return new URL(u).hostname || ''; } catch { return ''; }
+}
+
+/**
+ * 发现结果 → 桥地址。
+ * 注意：row.port 是设备互联的 TCP 端口（被占用会顺延到 47826 等），**不能**当桥端口用；
+ * 桥端口固定 8899，可靠地址由电脑端通过 bridgeUrl 中继。
+ */
+export function bridgeUrlFromRow(row) {
+  if (!row) return '';
+  const relayed = String(row.bridgeUrl || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\//i.test(relayed)) return relayed;
+  const host = String(row.host || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  if (!host) return '';
+  return `http://${host}:${DEFAULT_BRIDGE_PORT}`;
+}
+
+/** 设备互联发现到电脑时顺手记下桥地址：有中继用中继，没有就只记 IP。 */
+export function saveDiscoveredBridge(row) {
+  if (!row) return '';
+  const relayed = String(row.bridgeUrl || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\//i.test(relayed)) {
+    saveBridgeUrl(relayed);
+    const h = hostOfUrl(relayed);
+    if (h) saveBridgePeer(h);
+    return relayed;
+  }
+  const host = String(row.host || '').trim();
+  if (host) saveBridgePeer(host);
+  return '';
+}
+
+/** 校验桥地址是否真的可用：/v1/health 必须返回 ok + sites 数组。 */
+export async function checkBridgeUrl(base, timeoutMs = 2500, fetchImpl = null) {
+  const b = String(base || '').trim().replace(/\/+$/, '');
+  if (!b || !/^https?:\/\//i.test(b)) return false;
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return false;
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch {} }, timeoutMs) : null;
+  try {
+    const res = await doFetch(b + '/v1/health', ctl ? { signal: ctl.signal, cache: 'no-store' } : { cache: 'no-store' });
+    const j = await res.json();
+    return !!(j && j.ok && Array.isArray(j.sites));
+  } catch { return false; }
+  finally { if (timer) clearTimeout(timer); }
+}
+
+/**
+ * 自动获取解析桥地址。
+ * @param deps 可注入依赖（便于测试）：{ bridgeStatus, discoverWide, scan, phoneStatus, check }
+ * @param opts { force: true } 跳过缓存地址、重新走一遍发现（「自动获取」按钮用）
+ * @returns { url, source }；找不到时 url 为空并给 reason
+ */
+export async function autoDetectBridgeUrl(deps = {}, opts = {}) {
+  const check = deps.check || checkBridgeUrl;
+  const getStatus = deps.bridgeStatus || bridgeStatus;
+  const force = !!opts.force;
+
+  // ① 桌面端：桥跑在本机，状态里直接带局域网地址
+  try {
+    const st = await getStatus();
+    if (st && st.running) {
+      const urls = Array.isArray(st.urls) ? st.urls : [];
+      const url = urls.find(u => !/127\.0\.0\.1|localhost/.test(u)) || urls[0] || '';
+      if (url && await check(url)) {
+        saveBridgeUrl(url);
+        return { url, source: 'desktop' };
+      }
+    }
+  } catch {}
+
+  // ② 上次成功的地址：换网络后 IP 可能变，先快速验证，通就不必再发现
+  const cached = loadBridgeUrl();
+  if (!force && cached && await check(cached)) return { url: cached, source: 'cache' };
+
+  // ③ 复用设备互联的发现链路（异步桥，不阻塞 WebView 主线程）
+  const rows = [];
+  const seen = new Set();
+  const pushRow = r => {
+    if (!r || !r.host) return;
+    const k = String(r.host);
+    if (seen.has(k)) return;
+    seen.add(k);
+    rows.push(r);
+  };
+  try {
+    const wide = deps.discoverWide ? await deps.discoverWide() : null;
+    for (const r of (wide && Array.isArray(wide.devices) ? wide.devices : [])) pushRow(r);
+    if (!rows.length && deps.scan) {
+      const s = await deps.scan();
+      for (const r of (s && Array.isArray(s.devices) ? s.devices : [])) pushRow(r);
+    }
+  } catch {}
+  // 互联面板上次发现的电脑 IP / 原生层缓存的上次地址，都作为候选，无需再广播
+  if (loadBridgePeer()) pushRow({ host: loadBridgePeer() });
+  try {
+    const stt = deps.phoneStatus ? deps.phoneStatus() : null;
+    if (stt && stt.lastPeerIp) pushRow({ host: stt.lastPeerIp });
+  } catch {}
+
+  const candidates = [];
+  for (const row of rows) {
+    const b = bridgeUrlFromRow(row);
+    if (b && !candidates.includes(b)) candidates.push(b);
+  }
+  if (force && cached && !candidates.includes(cached)) candidates.push(cached);
+
+  for (const b of candidates.slice(0, 8)) {
+    if (await check(b)) {
+      saveBridgeUrl(b);
+      const h = hostOfUrl(b);
+      if (h) saveBridgePeer(h);
+      return { url: b, source: 'discovery' };
+    }
+  }
+  return { url: '', reason: candidates.length ? 'bridge-unreachable' : 'no-peer' };
 }

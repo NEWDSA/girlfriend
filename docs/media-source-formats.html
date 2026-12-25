@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>看片 · 片源格式说明（5 类）</title>
+<style>
+  :root{
+    --bg:#f5f6fa; --card:#ffffff; --ink:#1c2030; --ink2:#4a5066; --muted:#7a8199;
+    --line:#e6e9f2; --brand:#5b5bd6; --brand-soft:#eeeefc; --brand2:#8b5cf6;
+    --code-bg:#1e2233; --code-ink:#e8ebf5; --ok:#0f9d76; --warn:#c2791b;
+    --warn-bg:#fff8ec; --warn-line:#f2dfbb; --info-bg:#f0f4ff; --info-line:#dbe3fb;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    font-size:15px; line-height:1.75; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:920px; margin:0 auto; padding:0 20px 72px}
+
+  /* hero */
+  .hero{
+    margin:0 -20px 28px; padding:52px 40px 44px;
+    background:linear-gradient(125deg,#5b5bd6 0%,#7a5ce0 48%,#a45cf0 100%);
+    color:#fff; border-radius:0 0 26px 26px;
+  }
+  .hero-inner{max-width:880px; margin:0 auto}
+  .eyebrow{font-size:12px; letter-spacing:.18em; text-transform:uppercase; opacity:.82; font-weight:600}
+  .hero h1{margin:12px 0 10px; font-size:32px; line-height:1.3; font-weight:700; letter-spacing:-.01em}
+  .hero p{margin:0; font-size:15px; opacity:.92; max-width:660px}
+  .meta{display:flex; flex-wrap:wrap; gap:10px; margin-top:22px}
+  .meta span{
+    display:inline-block; padding:5px 12px; border-radius:999px;
+    background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.22);
+    font-size:12px; font-weight:500;
+  }
+
+  /* nav */
+  .nav{
+    position:sticky; top:0; z-index:20; display:flex; flex-wrap:wrap; gap:8px;
+    padding:12px 0; margin-bottom:8px;
+    background:var(--bg); border-bottom:1px solid var(--line);
+  }
+  .nav a{
+    padding:5px 12px; border-radius:999px; font-size:13px; text-decoration:none;
+    color:var(--ink2); background:var(--card); border:1px solid var(--line);
+  }
+  .nav a:hover{color:var(--brand); border-color:var(--brand); background:var(--brand-soft)}
+
+  /* section & card */
+  section{margin-top:38px; scroll-margin-top:70px}
+  h2{
+    margin:0 0 16px; font-size:21px; font-weight:700; letter-spacing:-.01em;
+    display:flex; align-items:center; gap:10px;
+  }
+  h2::before{content:""; width:4px; height:20px; border-radius:3px; background:linear-gradient(var(--brand),var(--brand2))}
+  .sub{color:var(--muted); font-size:13.5px; margin:-8px 0 18px}
+  .card{
+    background:var(--card); border:1px solid var(--line); border-radius:var(--radius);
+    padding:24px 26px; box-shadow:0 2px 12px rgba(30,35,70,.04);
+  }
+  .card + .card{margin-top:16px}
+
+  /* format card */
+  .fmt{position:relative; overflow:hidden}
+  .fmt::before{content:""; position:absolute; left:0; top:0; bottom:0; width:3px; background:linear-gradient(var(--brand),var(--brand2))}
+  .fmt-head{display:flex; align-items:flex-start; gap:14px; flex-wrap:wrap}
+  .num{
+    flex:none; width:32px; height:32px; border-radius:9px; display:grid; place-items:center;
+    background:var(--brand-soft); color:var(--brand); font-weight:700; font-size:15px;
+  }
+  .fmt-title{font-size:18px; font-weight:700; margin:2px 0 2px}
+  .fmt-desc{color:var(--ink2); font-size:14px; margin:0}
+  .tag{
+    display:inline-block; margin-left:auto; padding:3px 10px; border-radius:6px;
+    background:var(--code-bg); color:#c9c4ff; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12.5px; font-weight:600; letter-spacing:.02em;
+  }
+  .kv{margin-top:18px; display:grid; gap:12px}
+  .kv-row{display:grid; grid-template-columns:96px 1fr; gap:14px; align-items:start}
+  .kv-k{color:var(--muted); font-size:13px; font-weight:600; padding-top:2px}
+  .kv-v{color:var(--ink2); font-size:14px; min-width:0}
+  .kv-v strong{color:var(--ink); font-weight:600}
+  code.inl{
+    background:var(--brand-soft); color:#4c46b8; padding:1.5px 6px; border-radius:5px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.8px;
+    word-break:break-all;
+  }
+  pre{
+    margin:12px 0 0; padding:16px 18px; border-radius:10px; overflow-x:auto;
+    background:var(--code-bg); color:var(--code-ink);
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Microsoft YaHei",monospace;
+    font-size:12.8px; line-height:1.7; white-space:pre;
+  }
+  pre .c{color:#7b84a6}
+  pre .k{color:#9f9cf5}
+  pre .s{color:#8fd6a9}
+  .cap{color:var(--muted); font-size:12px; margin:6px 0 0}
+
+  /* table */
+  .tbl-wrap{overflow-x:auto; border:1px solid var(--line); border-radius:var(--radius); background:var(--card)}
+  table{border-collapse:collapse; width:100%; min-width:680px; font-size:13.6px}
+  th,td{padding:12px 14px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top}
+  th{background:#fafbff; color:var(--ink2); font-weight:600; font-size:12.8px; white-space:nowrap}
+  tbody tr:last-child td{border-bottom:none}
+  tbody tr:hover{background:#fafaff}
+  td code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; color:#4c46b8; font-weight:600}
+  td:first-child{font-weight:600; color:var(--ink); white-space:nowrap}
+
+  /* notes */
+  .note{padding:14px 18px; border-radius:10px; font-size:13.8px; margin-top:16px; border:1px solid}
+  .note.info{background:var(--info-bg); border-color:var(--info-line); color:#33468c}
+  .note.warn{background:var(--warn-bg); border-color:var(--warn-line); color:#8a5a12}
+  .note b{font-weight:700}
+  ul.clean{margin:10px 0 0; padding-left:20px; color:var(--ink2); font-size:14px}
+  ul.clean li{margin:6px 0}
+  .steps{counter-reset:st; list-style:none; padding:0; margin:0}
+  .steps li{
+    position:relative; padding:10px 0 10px 42px; color:var(--ink2); font-size:14px;
+    border-bottom:1px dashed var(--line);
+  }
+  .steps li:last-child{border-bottom:none}
+  .steps li::before{
+    counter-increment:st; content:counter(st);
+    position:absolute; left:0; top:9px; width:26px; height:26px; border-radius:50%;
+    background:var(--brand-soft); color:var(--brand); font-size:12.5px; font-weight:700;
+    display:grid; place-items:center;
+  }
+  .steps b{color:var(--ink)}
+  .pill{
+    display:inline-block; padding:2px 9px; margin:2px 4px 2px 0; border-radius:999px;
+    background:var(--brand-soft); color:#4c46b8; font-size:12.5px; font-weight:500;
+  }
+  footer{
+    margin-top:48px; padding-top:20px; border-top:1px solid var(--line);
+    color:var(--muted); font-size:12.8px; text-align:center; line-height:1.9;
+  }
+  @media (max-width:640px){
+    .hero{padding:38px 22px 34px} .hero h1{font-size:25px}
+    .card{padding:20px 18px} .kv-row{grid-template-columns:1fr; gap:4px}
+    .tag{margin-left:0} h2{font-size:19px}
+  }
+  @media print{
+    body{background:#fff; font-size:12px} .nav{display:none}
+    .hero{margin:0 0 20px; border-radius:0; -webkit-print-color-adjust:exact; print-color-adjust:exact}
+    .card,.tbl-wrap{box-shadow:none; break-inside:avoid}
+    pre{background:#f4f5f9; color:#222; border:1px solid #ddd; white-space:pre-wrap}
+    pre .c,pre .k,pre .s{color:#444}
+    section{break-inside:avoid}
+    *{-webkit-print-color-adjust:exact; print-color-adjust:exact}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="hero">
+  <div class="hero-inner">
+    <div class="eyebrow">Media Source Formats</div>
+    <h1>「看片」支持的 5 类片源格式</h1>
+    <p>一份可照着配置的速查说明：每类格式的地址写法、请求参数、返回结构与接入示例。程序只做通用协议解析与展示，不内置、不提供任何站点地址。</p>
+    <div class="meta">
+      <span>版本 1.2.1</span>
+      <span>整理日期 2026-12-18</span>
+      <span>统一映射为 vod 对象后复用同一播放链路</span>
+    </div>
+  </div>
+</div>
+
+<nav class="nav">
+  <a href="#overview">格式总览</a>
+  <a href="#cms">1 苹果CMS JSON</a>
+  <a href="#cms-xml">2 苹果CMS XML</a>
+  <a href="#json">3 自定义 JSON</a>
+  <a href="#m3u">4 M3U 直链片单</a>
+  <a href="#bridge">5 外部解析桥</a>
+  <a href="#common">统一规则</a>
+  <a href="#import">如何接入</a>
+  <a href="#limits">边界与排查</a>
+</nav>
+
+<!-- ============ 总览 ============ -->
+<section id="overview">
+  <h2>格式总览</h2>
+  <p class="sub">片源管理里可以手动选择格式，默认「自动识别格式」；清单导入时按地址形态自动推断。显式指定的格式始终优先。</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>格式标识</th><th>名称</th><th>自动识别规则</th><th>典型地址</th><th>详情来源</th></tr></thead>
+      <tbody>
+        <tr><td><code>cms</code></td><td>苹果CMS JSON</td><td>地址含 <code>api.php/provide/vod</code></td><td><code>…/api.php/provide/vod/</code></td><td>独立详情接口</td></tr>
+        <tr><td><code>cms-xml</code></td><td>苹果CMS XML</td><td>含 <code>?ac=list</code> 且地址含 <code>xml</code></td><td><code>…/api.php/provide/vod/?ac=list</code>（XML 返回）</td><td>详情接口 / 缓存</td></tr>
+        <tr><td><code>json</code></td><td>自定义/聚合 JSON</td><td>默认兜底：其余地址</td><td><code>…/api/movies?cate=1</code></td><td>列表缓存</td></tr>
+        <tr><td><code>m3u</code></td><td>M3U / 直链片单</td><td><code>.m3u8/.m3u/.txt</code> 结尾，或 <code>?type=m3u</code> / <code>?ac=m3u</code></td><td><code>…/list.m3u</code></td><td>列表缓存</td></tr>
+        <tr><td><code>bridge</code></td><td>外部解析桥</td><td>不自动推断，需手动选</td><td><code>…/parse/</code>（自建服务）</td><td>详情接口 / 缓存</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="note info"><b>地址规范化分两类：</b>接口型 <span class="pill">cms</span><span class="pill">cms-xml</span><span class="pill">bridge</span> 会清掉原有 query、补尾 <code class="inl">/</code> 便于拼参数；文件/端点型 <span class="pill">json</span><span class="pill">m3u</span> 保留原有 query 和文件名，否则地址会被改坏。所有地址统一去空白、无协议时补 <code class="inl">https://</code>、去 hash。</div>
+</section>
+
+<!-- ============ 1 cms ============ -->
+<section id="cms">
+  <h2>1 · 苹果CMS V10 JSON</h2>
+  <div class="card fmt">
+    <div class="fmt-head">
+      <div class="num">1</div>
+      <div>
+        <div class="fmt-title">标准采集接口（推荐）</div>
+        <p class="fmt-desc">最通用的一种，苹果CMS V10 的 <code class="inl">provide/vod</code> 公开接口，列表、搜索、详情都是标准 JSON。</p>
+      </div>
+      <span class="tag">cms</span>
+    </div>
+    <div class="kv">
+      <div class="kv-row"><div class="kv-k">地址写法</div><div class="kv-v"><strong>接口根地址</strong>，以 <code class="inl">/</code> 结尾；不要带 <code class="inl">?ac=</code> 之类参数，参数由程序拼。</div></div>
+      <div class="kv-row"><div class="kv-k">请求参数</div><div class="kv-v">
+        列表 <code class="inl">?ac=list&amp;pg=1&amp;pagesize=40&amp;t={typeId}</code> ·
+        搜索 <code class="inl">?ac=videolist&amp;wd={关键词}</code> ·
+        详情 <code class="inl">?ac=detail&amp;ids={vodId}</code>
+      </div></div>
+      <div class="kv-row"><div class="kv-k">分类映射</div><div class="kv-v">默认 type id：电影 <code class="inl">1</code> / 剧集 <code class="inl">2</code> / 动漫 <code class="inl">3</code> / 综艺 <code class="inl">4</code>；可由该源的 <code class="inl">types</code> 配置覆盖。</div></div>
+    </div>
+    <pre><span class="c">// 地址示例</span>
+https://你的域名/api.php/provide/vod/
+
+<span class="c">// 返回示例（?ac=list）</span>
+{
+  <span class="k">"code"</span>: 1,
+  <span class="k">"list"</span>: [{
+    <span class="k">"vod_id"</span>: 1024,
+    <span class="k">"vod_name"</span>: <span class="s">"示例影片"</span>,
+    <span class="k">"vod_pic"</span>: <span class="s">"https://.../cover.jpg"</span>,
+    <span class="k">"vod_play_from"</span>: <span class="s">"线路A$$线路B"</span>,
+    <span class="k">"vod_play_url"</span>: <span class="s">"第1集$https://.../1.m3u8#第2集$https://.../2.m3u8"</span>
+  }]
+}</pre>
+    <p class="cap">详情走独立接口；接口失败时自动回落到本地列表缓存。</p>
+  </div>
+</section>
+
+<!-- ============ 2 cms-xml ============ -->
+<section id="cms-xml">
+  <h2>2 · 苹果CMS XML（老版）</h2>
+  <div class="card fmt">
+    <div class="fmt-head">
+      <div class="num">2</div>
+      <div>
+        <div class="fmt-title">老版 maccms 的 XML 返回</div>
+        <p class="fmt-desc">请求参数和 JSON 版一致，只是返回 RSS/XML。用纯文本解析，不依赖 DOMParser，桌面、手机、网页端行为一致。</p>
+      </div>
+      <span class="tag">cms-xml</span>
+    </div>
+    <div class="kv">
+      <div class="kv-row"><div class="kv-k">请求参数</div><div class="kv-v">同 <code class="inl">cms</code>：<code class="inl">ac=list</code> / <code class="inl">ac=videolist</code> / <code class="inl">ac=detail</code>。</div></div>
+      <div class="kv-row"><div class="kv-k">解析方式</div><div class="kv-v">识别 <code class="inl">&lt;video&gt;</code>（或 <code class="inl">&lt;vod&gt;</code>）块；<code class="inl">&lt;dd&gt;</code> 的 <code class="inl">flag</code> 属性或 <code class="inl">&lt;flag&gt;</code> 子标签作为线路名，去掉 flag 后的内容作为剧集串。支持 CDATA 与常见实体转义。</div></div>
+    </div>
+    <pre><span class="c">&lt;!-- 返回示例 --&gt;</span>
+&lt;rss&gt;&lt;list&gt;
+  &lt;video&gt;
+    &lt;id&gt;1024&lt;/id&gt;
+    &lt;name&gt;示例影片&lt;/name&gt;
+    &lt;pic&gt;https://.../cover.jpg&lt;/pic&gt;
+    &lt;type&gt;电影&lt;/type&gt;
+    &lt;des&gt;&lt;![CDATA[简介内容]]&gt;&lt;/des&gt;
+    &lt;dl&gt;
+      &lt;dd flag="线路A"&gt;第1集$https://.../1.m3u8#第2集$https://.../2.m3u8&lt;/dd&gt;
+    &lt;/dl&gt;
+  &lt;/video&gt;
+&lt;/list&gt;&lt;/rss&gt;</pre>
+    <p class="cap">常用字段：id / name / pic / type / des / remarks / year / area / note；详情取 XML 第一条，失败回落缓存。</p>
+  </div>
+</section>
+
+<!-- ============ 3 json ============ -->
+<section id="json">
+  <h2>3 · 自定义 / 聚合 JSON</h2>
+  <div class="card fmt">
+    <div class="fmt-head">
+      <div class="num">3</div>
+      <div>
+        <div class="fmt-title">非 provide/vod 的任意 JSON 端点</div>
+        <p class="fmt-desc">给自定义聚合站、静态 JSON 片单用的宽松解析：结构宽容、字段按别名映射，能识别就出卡片。</p>
+      </div>
+      <span class="tag">json</span>
+    </div>
+    <div class="kv">
+      <div class="kv-row"><div class="kv-k">请求方式</div><div class="kv-v">直接 GET 该地址（<strong>保留原有 query</strong>）；搜索时只在原地址上追加 <code class="inl">wd={关键词}</code>。</div></div>
+      <div class="kv-row"><div class="kv-k">结构识别</div><div class="kv-v">顶层数组，或对象里的 <code class="inl">list / data / result / results / items / videos / vod_list / rows / dataList</code>；也支持这些字段下的嵌套 <code class="inl">list / items / rows / data / videos</code>。</div></div>
+      <div class="kv-row"><div class="kv-k">字段别名</div><div class="kv-v">
+        核心几个按优先级取第一个非空值：<span class="pill">id → vod_id / id / vodId / video_id / vid</span><span class="pill">标题 → vod_name / name / title / vod_title / text / label</span><span class="pill">封面 → vod_pic / pic / cover / poster / img / image / thumb</span><span class="pill">简介 → vod_content / content / desc / description / intro</span>
+      </div></div>
+      <div class="kv-row"><div class="kv-k">播放地址</div><div class="kv-v">优先 <code class="inl">vod_play_url / play_url / playUrl</code>；否则取 <code class="inl">url / link / playurl / m3u8 / mp4</code> 的 http(s) 直链生成 <code class="inl">正片$地址</code>；再否则读剧集数组 <code class="inl">episodes / list / vod_play_list</code>（元素为字符串或含 <code class="inl">url / link / playUrl / src</code> 与 <code class="inl">name / title</code> 的对象）。</div></div>
+    </div>
+    <pre><span class="c">// 地址示例（query 会被保留）</span>
+https://你的服务/api/movies?cate=1
+
+<span class="c">// 返回示例：结构与字段名都可用别名</span>
+{
+  <span class="k">"data"</span>: {
+    <span class="k">"list"</span>: [{
+      <span class="k">"id"</span>: 77,
+      <span class="k">"title"</span>: <span class="s">"示例影片"</span>,
+      <span class="k">"cover"</span>: <span class="s">"https://.../cover.jpg"</span>,
+      <span class="k">"desc"</span>: <span class="s">"简介"</span>,
+      <span class="k">"episodes"</span>: [
+        { <span class="k">"name"</span>: <span class="s">"第1集"</span>, <span class="k">"url"</span>: <span class="s">"https://.../1.m3u8"</span> },
+        { <span class="k">"name"</span>: <span class="s">"第2集"</span>, <span class="k">"url"</span>: <span class="s">"https://.../2.m3u8"</span> }
+      ]
+    }]
+  }
+}</pre>
+    <p class="cap">没有独立详情接口，用列表拉取后暂存的原始条目做详情；缓存丢失会自动重拉一次列表。</p>
+  </div>
+</section>
+
+<!-- ============ 4 m3u ============ -->
+<section id="m3u">
+  <h2>4 · M3U / 直链片单</h2>
+  <div class="card fmt">
+    <div class="fmt-head">
+      <div class="num">4</div>
+      <div>
+        <div class="fmt-title">导入即可播，不依赖采集接口</div>
+        <p class="fmt-desc">M3U/M3U8/txt 播放列表或纯 URL 片单，每条直链变成一张卡片，直接用现有播放器播。</p>
+      </div>
+      <span class="tag">m3u</span>
+    </div>
+    <div class="kv">
+      <div class="kv-row"><div class="kv-k">地址写法</div><div class="kv-v"><code class="inl">.m3u8</code> / <code class="inl">.m3u</code> / <code class="inl">.txt</code> 结尾，或带 <code class="inl">?type=m3u</code> / <code class="inl">?ac=m3u</code>；原有 query 与文件名会保留。</div></div>
+      <div class="kv-row"><div class="kv-k">识别内容</div><div class="kv-v"><code class="inl">#EXTINF</code> 取逗号后标题、<code class="inl">tvg-logo</code> 作封面；<code class="inl">#EXTGRP</code> 作分组备注；纯 URL 行直接成条目。忽略其他 <code class="inl">#</code> 开头行与非 http(s) 行。</div></div>
+      <div class="kv-row"><div class="kv-k">产出</div><div class="kv-v">每条生成线路名「直链」+ <code class="inl">正片$地址</code>；<code class="inl">.m3u8 / .mp4 / .m4v</code> 直链会单独收集供播放器直接播。</div></div>
+    </div>
+    <pre><span class="c"># 片单示例（list.m3u）</span>
+#EXTM3U
+#EXTINF:-1 tvg-logo="https://.../a.jpg",第一部影片
+https://.../a.m3u8
+#EXTGRP:电影
+#EXTINF:-1,第二部影片
+https://.../b.mp4
+<span class="c"># 纯 URL 行也可以，标题自动补「直链 N」</span>
+https://.../c.m3u8</pre>
+  </div>
+</section>
+
+<!-- ============ 5 bridge ============ -->
+<section id="bridge">
+  <h2>5 · 外部解析桥</h2>
+  <div class="card fmt">
+    <div class="fmt-head">
+      <div class="num">5</div>
+      <div>
+        <div class="fmt-title">给 spider / csp_* 插件类源用的接法</div>
+        <p class="fmt-desc">TVBox 的 <code class="inl">csp_*</code>、jar 爬虫插件属于 Java 引擎生态，本程序是 JS 应用，<strong>不内置爬虫引擎、不下载执行第三方 jar</strong>。这类源由你自建 HTTP 服务承接插件，程序只发标准请求并做 JSON 映射。</p>
+      </div>
+      <span class="tag">bridge</span>
+    </div>
+    <div class="kv">
+      <div class="kv-row"><div class="kv-k">请求参数</div><div class="kv-v">
+        列表 <code class="inl">?action=list&amp;pg=1&amp;pagesize=40&amp;t={typeId}</code> ·
+        搜索 <code class="inl">?action=search&amp;wd={关键词}</code> ·
+        详情 <code class="inl">?action=detail&amp;id={vodId}</code>
+      </div></div>
+      <div class="kv-row"><div class="kv-k">返回要求</div><div class="kv-v">标准 <code class="inl">{list:[{vod_id, vod_name, vod_pic, vod_play_from, vod_play_url, ...}]}</code> 即可；也接受宽松 JSON 结构（按第 3 类的别名规则兜底）。</div></div>
+      <div class="kv-row"><div class="kv-k">地址处理</div><div class="kv-v">按接口型处理：清 query、补尾 <code class="inl">/</code>。详情走接口，失败回落缓存。</div></div>
+    </div>
+    <pre><span class="c">// 你的解析服务地址示例</span>
+https://你的解析服务/parse/
+
+<span class="c">// ?action=list 返回示例</span>
+{
+  <span class="k">"list"</span>: [{
+    <span class="k">"vod_id"</span>: <span class="s">"abc001"</span>,
+    <span class="k">"vod_name"</span>: <span class="s">"示例影片"</span>,
+    <span class="k">"vod_pic"</span>: <span class="s">"https://.../cover.jpg"</span>,
+    <span class="k">"vod_play_from"</span>: <span class="s">"默认"</span>,
+    <span class="k">"vod_play_url"</span>: <span class="s">"正片$https://.../play.m3u8"</span>
+  }]
+}</pre>
+    <div class="note warn"><b>注意：</b>清单里那些 <code class="inl">csp_*</code> 标识不是采集接口地址，导入时会被统计为「不支持的插件源」并跳过。要用它们，请在片源管理里把格式切到「外部解析桥」，填上你自建服务的地址。</div>
+  </div>
+</section>
+
+<!-- ============ 统一规则 ============ -->
+<section id="common">
+  <h2>统一规则：所有格式殊途同归</h2>
+  <p class="sub">5 类格式最终都映射成同一个标准 vod 对象，后面的发现页卡片、详情页、剧集列表、播放器完全复用，主流程不感知格式差异。</p>
+  <div class="card">
+    <div class="kv">
+      <div class="kv-row"><div class="kv-k">标准对象</div><div class="kv-v"><code class="inl">vod_id, vod_name, vod_pic, vod_remarks, vod_year, vod_area, type_name, vod_content, vod_director, vod_actor, vod_play_from, vod_play_url</code></div></div>
+      <div class="kv-row"><div class="kv-k">剧集串</div><div class="kv-v">
+        <strong><code class="inl">$$</code> 分线路</strong>（<code class="inl">vod_play_from</code> 与 <code class="inl">vod_play_url</code> 按位置对应）·
+        <strong><code class="inl">#</code> 分集</strong> ·
+        <strong><code class="inl">$</code> 分名称与地址</strong>（<code class="inl">名称$地址</code>）。只收 <code class="inl">http(s)</code> 开头的地址，其余段丢弃。
+      </div></div>
+      <div class="kv-row"><div class="kv-k">卡片跳转</div><div class="kv-v">列表项生成 <code class="inl">cms://{源ID}/{影片ID}</code> 伪协议，进入详情时再解析出源与影片。</div></div>
+    </div>
+    <pre><span class="c">// 剧集串示例：2 条线路、每线路若干集</span>
+vod_play_from = "线路A$$线路B"
+vod_play_url  = "第1集$https://.../a1.m3u8#第2集$https://.../a2.m3u8$$正片$https://.../b.mp4"</pre>
+  </div>
+</section>
+
+<!-- ============ 如何接入 ============ -->
+<section id="import">
+  <h2>如何接入</h2>
+  <div class="card">
+    <ol class="steps">
+      <li><b>手动添加：</b>发现页 →「＋片源」→ 选格式（默认「自动识别格式」）→ 填名称与地址。已在片源管理里的源可随时切换格式。</li>
+      <li><b>清单 URL 订阅：</b>填清单地址，自动识别清单形态、推断每个源的格式，已存在的地址会跳过。</li>
+      <li><b>粘贴 JSON 导入：</b>把清单内容直接粘进导入框，效果同上。</li>
+      <li><b>导出 / 导入本地配置：</b>用 JSON 文本备份和迁移自己的源配置。</li>
+    </ol>
+    <div class="note info"><b>清单形态兼容 4 种：</b>纯数组 <code class="inl">[{name, api}]</code> · 单接口对象 <code class="inl">{api}</code> / <code class="inl">{api_json}</code> · 任意数组分组 <code class="inl">{media, adult, failed, sites, sources…}</code>（取 <code class="inl">api_json / api / (api_source ? url)</code>）· TVBox 配置 <code class="inl">{urls:[{key/name, api/url}]}</code>。名称兼容 <code class="inl">name / key / title</code>，地址自动去重；条目里若显式写了 <code class="inl">type</code>，则以它为准。</div>
+  </div>
+</section>
+
+<!-- ============ 边界与排查 ============ -->
+<section id="limits">
+  <h2>边界与常见排查</h2>
+  <div class="card">
+    <ul class="clean">
+      <li><b>不内置站点：</b>程序只做协议解析、数据映射、配置管理与健康探测，不包含任何具体站点地址，也不判断站点内容；地址由使用者自行填入并自行判断是否合规。</li>
+      <li><b>不做反爬绕过：</b>只发标准 HTTP 请求 + 通用解析；返回 markdown 等非 JSON/XML 内容的代理响应会直接判失败。</li>
+      <li><b>不支持的生态：</b>需要 Java 引擎的 <code class="inl">csp_*</code> / jar 插件源（请走「外部解析桥」）、以及依赖爬虫引擎的配置项。</li>
+      <li><b>源可能不可达：</b>属正常现象，可在片源管理里做健康探测（取一页、统计条数与延迟），再自行启用/停用/删除。</li>
+    </ul>
+    <div class="note warn">
+      <b>排查速查：</b>
+      <ul class="clean" style="margin-top:8px">
+        <li>地址被改坏 / 参数丢失 → 检查是否该用文件-端点型格式（<code class="inl">json</code> / <code class="inl">m3u</code> 保留 query）。</li>
+        <li>提示「返回格式不是采集接口 JSON」等 → 格式选错，到片源管理切换类型。</li>
+        <li>有卡片但点开没剧集 → 确认剧集串符合 <code class="inl">$$ / # / $</code> 规则，且地址以 <code class="inl">http(s)://</code> 开头。</li>
+        <li>清单导入提示「另有 N 个爬虫插件源」→ 这些是 <code class="inl">csp_*</code> 标识，需用「外部解析桥」接自建服务。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<footer>
+  看片 · 片源格式说明（5 类）｜版本 1.2.1｜整理于 2026-12-18<br>
+  程序不内置、不提供任何站点地址；片源由使用者自行配置并判断合规性。
+</footer>
+
+</div>
+</body>
+</html>

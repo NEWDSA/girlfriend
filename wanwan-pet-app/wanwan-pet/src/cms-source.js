@@ -932,15 +932,44 @@ export async function probeAll(opts = {}) {
   return results;
 }
 
+// 聚合/搜索的默认并发上限：源多时一次性 Promise.allSettled 会把手机端原生网络层打满，
+// 造成看片页首屏长时间卡住。滑动窗口始终只放 CONCURRENCY 个在飞，完成一个立刻补下一个。
+// 桌面端/Capacitor 都受益；健康检查 probeAll 早已用同样的模式。
+const FETCH_CONCURRENCY = 6;
+
+/** 滑动窗口并发：最多 concurrency 个 worker 同时跑，每个 item 完成后回调 onResult。
+ *  返回与输入顺序无关，但保证所有 item 都被处理；单个 worker 抛错不会中断其它 worker。 */
+async function mapWithConcurrency(items, worker, concurrency, onResult) {
+  const size = Math.max(1, Math.min(20, Number(concurrency) || FETCH_CONCURRENCY));
+  let next = 0;
+  const runner = async () => {
+    while (next < items.length) {
+      const i = next++;
+      let value;
+      try { value = await worker(items[i], i); }
+      catch (e) { value = { __error: e }; }
+      if (typeof onResult === 'function') {
+        try { onResult(value, items[i], i); } catch {}
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, runner));
+}
+
 /** 聚合拉取某分类下所有启用源，返回 {list, failed}。
  *  typeKey: movie/tv/anime/variety，映射到各源配置的 typeId。
- *  默认跳过冷却中的源并按健康分排序，失败会写回健康状态。 */
+ *  默认跳过冷却中的源并按健康分排序，失败会写回健康状态。
+ *  opts.concurrency 限制在飞请求数（默认 6）；opts.onBatch(items, failedNames) 每完成一个源回调一次，
+ *  供 UI 渐进渲染，避免 57 个源全回来才出卡片。返回结构与旧版完全一致。 */
 export async function fetchCategory(typeKey, opts = {}) {
   const rawSources = Array.isArray(opts.sources) ? opts.sources : loadSources().filter(s => s.enabled !== false);
   const sources = selectHealthySources(rawSources, opts);
   const limit = opts.limit || 40;
   const per = Math.max(5, Math.ceil(limit / Math.max(1, sources.length)));
-  const settled = await Promise.allSettled(sources.map(async source => {
+  const list = [];
+  const failed = [];
+  // items 已按健康分排好序，窗口从高分行开始，优先展示质量好的源
+  await mapWithConcurrency(sources, async source => {
     const t0 = Date.now();
     const typeId = (source.types && source.types[typeKey]) || DEFAULT_TYPES[typeKey];
     try {
@@ -948,59 +977,68 @@ export async function fetchCategory(typeKey, opts = {}) {
       recordSourceOutcome(source.id, r.list && r.list.length
         ? { ok: true, count: r.list.length, latency: Date.now() - t0, error: '' }
         : { ok: false, count: 0, latency: Date.now() - t0, error: r.error || '返回空列表' });
-      return r;
+      return { ok: true, r, source };
     } catch (e) {
       recordSourceOutcome(source.id, { ok: false, count: 0, latency: Date.now() - t0, error: String(e && e.message || e) });
-      throw e;
+      return { ok: false, source };
     }
-  }));
-  const list = [];
-  const failed = [];
-  settled.forEach((r, i) => {
-    const source = sources[i];
-    if (r.status === 'fulfilled' && r.value.list && r.value.list.length) {
-      for (const vod of r.value.list.slice(0, limit)) {
-        const item = parseListItem(vod, source);
-        if (item) list.push(item);
+  }, opts.concurrency, (value, source) => {
+    if (value && value.ok && value.r && value.r.list && value.r.list.length) {
+      const got = [];
+      for (const vod of value.r.list.slice(0, limit)) {
+        const item = parseListItem(vod, value.source || source);
+        if (item) { list.push(item); got.push(item); }
+      }
+      if (typeof opts.onBatch === 'function') {
+        try { opts.onBatch(got, failed.slice()); } catch {}
       }
     } else {
       failed.push(source.name);
+      if (typeof opts.onBatch === 'function') {
+        try { opts.onBatch([], failed.slice()); } catch {}
+      }
     }
   });
   return { list, failed };
 }
 
 /** 按关键词跨源搜索；opts.sources 可限定到选中的单个/多个源。
- *  与分类聚合一样跳过冷却源、按健康分排序，并记录真实使用结果。 */
+ *  与分类聚合一样跳过冷却源、按健康分排序，并记录真实使用结果。
+ *  opts.concurrency / opts.onBatch 语义同 fetchCategory。 */
 export async function search(keyword, opts = {}) {
   const rawSources = Array.isArray(opts.sources)
     ? opts.sources
     : loadSources().filter(s => s.enabled !== false);
   const sources = selectHealthySources(rawSources, opts);
-  const settled = await Promise.allSettled(sources.map(async source => {
+  const list = [];
+  const failed = [];
+  await mapWithConcurrency(sources, async source => {
     const t0 = Date.now();
     try {
       const r = await fetchList(source, { keyword, pagesize: opts.limit || 20, timeout: opts.timeout || 15000 });
       recordSourceOutcome(source.id, r.list && r.list.length
         ? { ok: true, count: r.list.length, latency: Date.now() - t0, error: '' }
         : { ok: false, count: 0, latency: Date.now() - t0, error: r.error || '返回空列表' });
-      return r;
+      return { ok: true, r };
     } catch (e) {
       recordSourceOutcome(source.id, { ok: false, count: 0, latency: Date.now() - t0, error: String(e && e.message || e) });
-      throw e;
+      return { ok: false };
     }
-  }));
-  const list = [];
-  const failed = [];
-  settled.forEach((r, i) => {
-    const source = sources[i];
-    if (r.status === 'fulfilled' && r.value.list && r.value.list.length) {
-      for (const vod of r.value.list) {
+  }, opts.concurrency, (value, source) => {
+    if (value && value.ok && value.r && value.r.list && value.r.list.length) {
+      const got = [];
+      for (const vod of value.r.list) {
         const item = parseListItem(vod, source);
-        if (item) list.push(item);
+        if (item) { list.push(item); got.push(item); }
+      }
+      if (typeof opts.onBatch === 'function') {
+        try { opts.onBatch(got, failed.slice()); } catch {}
       }
     } else {
       failed.push(source.name);
+      if (typeof opts.onBatch === 'function') {
+        try { opts.onBatch([], failed.slice()); } catch {}
+      }
     }
   });
   return { list, failed };

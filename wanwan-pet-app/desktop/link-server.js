@@ -9,6 +9,8 @@ const dgram = require('dgram');
 const { EventEmitter } = require('events');
 const { WebSocketServer, WebSocket } = require('ws');
 const { LinkFileStore, MAX_FILE_SIZE } = require('./link-files');
+const { LinkDiscovery } = require('./link-discovery');
+const { announceUrl: cmsBridgeAnnounceUrl } = require('./cms-bridge-manager');
 const { MirrorHub } = require('./mirror-session');
 const { PcControlHub } = require('./pc-control');
 const { RtcSignaling } = require('./rtc-signaling');
@@ -190,6 +192,7 @@ class DeviceLinkServer extends EventEmitter {
     this.challenges = new Map();
     this.discovery = null;
     this.discoveryHits = new Map();
+    this.announcer = null;
     this.load();
   }
 
@@ -253,13 +256,18 @@ class DeviceLinkServer extends EventEmitter {
    * 局域网发现：UDP 广播 WANWAN_DISCOVER_v1，回应设备名与公钥指纹。
    * 回应里不含 token，也不含公钥原文，客户端仍要靠签名挑战换取凭据。
    */
-  discoveryPayload() {
+  discoveryPayload(kind = 'reply') {
     return {
       ok: true,
       protocol: 'wanwan-link-discovery',
       version: PROTOCOL,
+      // kind: 'reply' = 回应手机端的发现请求；'announce' = 电脑端主动宣告。
+      kind,
       desktopName: os.hostname(),
       tcpPort: this.state.port,
+      // 解析桥地址随发现报文中继：手机端片源面板据此自动带出地址，不用人工填。
+      // 桥未启动时为空字符串，不含 token / 公钥原文等敏感材料。
+      bridgeUrl: cmsBridgeAnnounceUrl(),
       devices: (this.state.devices || [])
         .filter(d => !d.revoked)
         .map(d => ({
@@ -270,6 +278,26 @@ class DeviceLinkServer extends EventEmitter {
           publicKeyFingerprint: d.publicKeyFingerprint || '',
         })),
     };
+  }
+
+  /**
+   * 主动宣告（announce）：手机开热点时手机是网关，广播不可用，
+   * 改成电脑端定时把报文单播给默认网关（即手机）+ 各网段广播地址。
+   */
+  startAnnounce() {
+    if (this.announcer) return;
+    this.announcer = new LinkDiscovery({
+      port: this.discoveryPort,
+      buildPayload: () => this.discoveryPayload('announce'),
+      logger: (...args) => this.emit('discovery-log', args),
+    });
+    this.announcer.start();
+  }
+
+  stopAnnounce() {
+    if (!this.announcer) return;
+    try { this.announcer.stop(); } catch {}
+    this.announcer = null;
   }
 
   startDiscovery() {
@@ -360,6 +388,7 @@ class DeviceLinkServer extends EventEmitter {
         highRiskConfirm: !!this.state.highRiskConfirm,
         sessionTtlMs: TRUSTED_SESSION_TTL_MS,
         discoveryPort: this.discoveryPort,
+        announce: this.announcer ? this.announcer.status() : null,
       },
     };
   }
@@ -386,6 +415,7 @@ class DeviceLinkServer extends EventEmitter {
         this.save();
         this.startHeartbeat();
         this.startDiscovery();
+        this.startAnnounce();
         this.emitStatus();
         return { ok: true, ...this.status() };
       } catch (err) {
@@ -429,6 +459,7 @@ class DeviceLinkServer extends EventEmitter {
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = null;
     this.stopDiscovery();
+    this.stopAnnounce();
     // 短时 token 与挑战值只在内存里，服务停止即作废。
     this.sessions.clear();
     this.challenges.clear();
@@ -494,6 +525,21 @@ class DeviceLinkServer extends EventEmitter {
     try {
       const url = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/v1/health') {
+        // 可选 deviceId 参数：只回答「这个已知 deviceId 是否已配对且未被撤销」。
+        // 不泄露设备列表、不泄露公钥，调用方必须本来就知道这个 id 才能问。
+        // 手机端 /24 扫描兜底用它一步确认「这台电脑是不是我配对过的那台」。
+        const askedId = text(url.searchParams.get('deviceId'), 80);
+        let paired = false;
+        if (askedId) {
+          const dev = (this.state.devices || []).find(d => d.id === askedId && !d.revoked);
+          paired = !!dev && !!dev.publicKey;
+        }
+        const base = {
+          ok: true,
+          app: 'wanwan-link',
+          protocol: PROTOCOL,
+          paired,
+        };
         // 扩展：如果 mcp 已注册，额外返回可用的 MCP 工具列表（公开，无敏感信息）
         let mcpTools = [];
         if (this.mcp) {
@@ -502,12 +548,12 @@ class DeviceLinkServer extends EventEmitter {
             mcpTools = tools || [];
           }).catch(() => {});
           // 同步发送空列表 + 标记 mcp 可用（手机端会单独请求 /v1/mcp/tools 来刷新）
-          this.sendJson(res, 200, { ok: true, app: 'wanwan-link', protocol: PROTOCOL, mcpAvailable: true, mcpToolsCount: 0 });
+          this.sendJson(res, 200, { ...base, mcpAvailable: true, mcpToolsCount: 0 });
           // 下一次请求就能拿到完整列表——但先等异步完成再发一次？不行，handleHttp 必须同步响应。
           // 解决方案：让手机端独立请求 /v1/mcp/tools。这里只标记 mcpAvailable。
           return;
         }
-        this.sendJson(res, 200, { ok: true, app: 'wanwan-link', protocol: PROTOCOL, mcpAvailable: false });
+        this.sendJson(res, 200, { ...base, mcpAvailable: false });
         return;
       }
       // MCP 工具列表（手机端用来刷新 getTools 缓存）

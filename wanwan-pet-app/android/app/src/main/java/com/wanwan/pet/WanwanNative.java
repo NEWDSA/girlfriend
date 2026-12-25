@@ -731,6 +731,34 @@ public class WanwanNative {
         return o.toString();
     }
 
+    private static JSONObject jsonErr(String msg) {
+        JSONObject o = new JSONObject();
+        try { o.put("ok", false); o.put("error", msg); } catch (Exception ignored) {}
+        return o;
+    }
+
+    /**
+     * 异步桥通用执行器：把阻塞操作丢到后台线程，完成后把 {requestId, result} 回推给页面。
+     * 这样 JS 调 @JavascriptInterface 时能立刻返回，不会占住 WebView 渲染主线程导致页面卡住。
+     */
+    private void asyncLinkOp(String requestId, String callback, java.util.concurrent.Callable<JSONObject> op) {
+        final String rid = requestId == null ? "" : requestId;
+        final String cb = callback == null ? "" : callback;
+        new Thread(() -> {
+            JSONObject env = new JSONObject();
+            try { env.put("requestId", rid); } catch (Exception ignored) {}
+            JSONObject result;
+            try {
+                result = op.call();
+                if (result == null) result = new JSONObject();
+            } catch (Throwable t) {
+                result = jsonErr("async-failed");
+            }
+            try { env.put("result", result); } catch (Exception ignored) {}
+            pushToJs("window." + cb + " && window." + cb + "(" + env.toString() + ")");
+        }, "wwp-link-async").start();
+    }
+
     private void start(Intent i) {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(i);
@@ -877,6 +905,59 @@ public class WanwanNative {
     @JavascriptInterface
     public String linkDiscover() {
         return DeviceLinkService.discover(ctx, 2200).toString();
+    }
+
+    // ---------- 异步版设备互联桥：阻塞操作放后台线程，结果回推页面，避免卡住 WebView 主线程 ----------
+    /** 异步发现：结果回推 window.__wanwanDiscoverResult({requestId, result})。 */
+    @JavascriptInterface
+    public void linkDiscoverAsync(String requestId) {
+        asyncLinkOp(requestId, "__wanwanDiscoverResult", () -> DeviceLinkService.discover(ctx, 2200));
+    }
+
+    /** 局域网发现（含 announce 监听 + /24 扫描兜底）：结果回推 window.__wanwanDiscoverWideResult。 */
+    @JavascriptInterface
+    public String linkDiscoverWide() {
+        return DeviceLinkService.discoverWide(ctx, 3200).toString();
+    }
+
+    /** 异步版广域发现：等 announce 优先，没有再扫 /24 网段。 */
+    @JavascriptInterface
+    public void linkDiscoverWideAsync(String requestId) {
+        asyncLinkOp(requestId, "__wanwanDiscoverWideResult", () -> DeviceLinkService.discoverWide(ctx, 3200));
+    }
+
+    /** 只做 /24 网段扫描兜底：结果回推 window.__wanwanScanResult。 */
+    @JavascriptInterface
+    public void linkScanAsync(String requestId) {
+        asyncLinkOp(requestId, "__wanwanScanResult", () -> DeviceLinkService.scanSubnet(ctx, 2500));
+    }
+
+    /** 异步取挑战值：结果回推 window.__wanwanTrustChallengeResult({requestId, result})。 */
+    @JavascriptInterface
+    public void linkTrustChallengeAsync(String requestId, String host, int port, String deviceId) {
+        final String h = host == null ? "" : host.trim();
+        final int p = (port < 1 || port > 65535) ? 47820 : port;
+        final String id = deviceId == null ? "" : deviceId.trim();
+        asyncLinkOp(requestId, "__wanwanTrustChallengeResult", () -> {
+            if (!h.matches("[A-Za-z0-9.\\-]{1,253}")) return jsonErr("bad-host");
+            if (id.isEmpty()) return jsonErr("need-device-id");
+            return DeviceLinkService.trustedChallenge(ctx, h, p, id);
+        });
+    }
+
+    /** 异步签名换 token：结果回推 window.__wanwanTrustedConnectResult({requestId, result})。 */
+    @JavascriptInterface
+    public void linkTrustedConnectAsync(String requestId, String host, int port, String deviceId, String nonce) {
+        final String h = host == null ? "" : host.trim();
+        final int p = (port < 1 || port > 65535) ? 47820 : port;
+        final String id = deviceId == null ? "" : deviceId.trim();
+        final String n = nonce == null ? "" : nonce.trim();
+        asyncLinkOp(requestId, "__wanwanTrustedConnectResult", () -> {
+            if (!h.matches("[A-Za-z0-9.\\-]{1,253}")) return jsonErr("bad-host");
+            if (id.isEmpty()) return jsonErr("need-device-id");
+            if (n.isEmpty()) return jsonErr("need-nonce");
+            return DeviceLinkService.trustedConnect(ctx, h, p, id, n);
+        });
     }
 
     @JavascriptInterface
