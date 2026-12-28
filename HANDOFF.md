@@ -513,3 +513,22 @@
 ### 下一步
 - 用户端点一下托盘「片源解析桥」实测：应弹「片源解析桥已启动」通知并给出 `http://<电脑IP>:8899/site/<站点key>/`，不再报错；再点一次应「已停止」。
 - 真机自测自动获取地址链路（见 00:15 章节末）：电脑端开桥 → 手机片源管理展开解析桥 → 应自动带出地址并列出站点；点「自动获取」可重找。
+
+## 追加：本地模型超时秒数可调（2026-12-26 21:20）— 源码+JS bundle 已落地
+承接用户「晚晚接入本地大模型请求超时怎么处理」→「把本地模型超时秒数做成设置面板可调」。
+
+### 改动
+- `wanwan-pet/src/brain.js`：`normalizeProfile` 新增 `localTimeout`（秒，钳制 0~1800，0=场景默认）；新增 `localTimeoutMs(cfg, withTools)`（local 档案显式 >0 返回 `clamp(10,1800)*1000`，否则沿用默认普通 180s / 带工具 300s；非 local 返回 0）；替换聊天（`call`）、主动消息、`learnFromChat`、`testApi` 四处本地超时。
+- `wanwan-pet/src/main.js`：模型设置「模型能力与高级参数」新增「本地模型超时秒数（0 = 默认 180 秒；仅『本地部署』生效）」+ 快捷 0/60/180/300/600；回填编辑、保存时 `localTimeout: 0..1800`。
+- 原生侧同步生效：`AiProfile.java` 增 `localTimeout` 字段 + `readTimeoutMs(sceneDefaultMs)`（local 且 >0 时统一覆盖读超时）；`CallActivity`（3 处）、`BackgroundVoiceService`（2 处）、`MediaWatchService`（1 处）、`TelegramService`（1 处 + `ai_localTimeout` 同步/清理）改走该方法。未设值时所有原生默认读超时保持不变。
+- 缓存戳两个 index.html 141→**142**；`pet.js` 重打包 822.5kb（MD5 `f134d78598ae2d58bc92d29bbd9228c8`），已复制到 android assets，两侧一致；解码校验含 `mLocalTimeout` / `mLocalTimeoutQuick` / 新中文文案。
+- 测试：`tests/ai-failure.test.js` 新增本地超时断言（默认/显式/工具/上下限/非 local/归档钳制/端到端 600s 捕获/native 透传/0 回退）。
+
+### 验证
+- `node tests/ai-failure.test.js` 通过；`npm run test:ci` 61 项全绿、0 失败、0 取消。
+- Java 5 个改动文件括号配平（AiProfile 17/17、CallActivity 172/172、BackgroundVoiceService 67/67、MediaWatchService 121/121、TelegramService 225/225）；`grep setReadTimeout` 复核剩余调用均为非模型聊天（ModelManager 下载 / PcFrameProxy / Telegram Bot API）。
+- **未重打 APK/EXE、未真机验证**：装机端仍需重打包并安装才生效。基线备份 `.backup/pre-local-timeout-20261226-2118/`（12 文件；用户表示不需要基线，保留不碍事）。
+
+### 下一步
+- 需要时 `build.ps1 android-apk` / `dist-win-installer` 双端重打并验证：设置页改 600 保存 → 本地模型慢请求不再 180 秒报超时；安卓通话/后台语音读超时同步跟随。
+- 桌面端/APK 装机包当前仍是 v141 旧 bundle，重打前不要按 v142 验证。

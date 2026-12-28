@@ -13,6 +13,8 @@ final class AiProfile {
     boolean disableThinking = false;
     int historyLimit = 0;
     int maxTokens = 0;
+    /** 本地模型请求超时（秒）：0 = 沿用各场景默认，>0 时由前端设置面板统一调节。 */
+    int localTimeout = 0;
 
     static AiProfile fromJson(JSONObject o) {
         if (o == null) return null;
@@ -28,6 +30,7 @@ final class AiProfile {
         p.disableThinking = o.has("disableThinking") ? o.optBoolean("disableThinking") : (p.local || flashDefault);
         p.historyLimit = o.optInt("historyLimit", p.local ? 6 : 0);
         p.maxTokens = o.optInt("maxTokens", p.local ? 512 : 0);
+        p.localTimeout = o.optInt("localTimeout", 0);
         return p.usable() ? p : null;
     }
 
@@ -46,6 +49,7 @@ final class AiProfile {
         p.disableThinking = hasOptions ? sp.getBoolean(prefix + "disableThinking", local) : local;
         p.historyLimit = sp.getInt(prefix + "historyLimit", local ? 6 : 0);
         p.maxTokens = sp.getInt(prefix + "maxTokens", local ? 512 : 0);
+        p.localTimeout = sp.getInt(prefix + "localTimeout", 0);
         return p.usable() ? p : null;
     }
 
@@ -62,6 +66,14 @@ final class AiProfile {
         // maxTokens 是用户在模型设置里调节的输出 Token 上限：>0 时调大或调小都直接生效，0 跟随场景默认。
         if (maxTokens > 0) return Math.max(64, Math.min(32000, maxTokens));
         return sceneDefault;
+    }
+
+    /** 本地模型读超时（毫秒）：面板填了 localTimeout（秒）就统一生效，否则沿用该场景默认。 */
+    int readTimeoutMs(int sceneDefaultMs) {
+        if (local && localTimeout > 0) {
+            return Math.max(10, Math.min(1800, localTimeout)) * 1000;
+        }
+        return sceneDefaultMs;
     }
 
     boolean isDeepSeek() {

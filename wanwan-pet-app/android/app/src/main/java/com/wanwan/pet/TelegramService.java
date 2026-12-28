@@ -394,7 +394,7 @@ public class TelegramService extends Service {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setConnectTimeout(10000);
-            conn.setReadTimeout(90000);
+            conn.setReadTimeout(profile != null ? profile.readTimeoutMs(90000) : 90000);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             if (cfg[2] != null && !cfg[2].isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + cfg[2]);
@@ -976,12 +976,13 @@ public class TelegramService extends Service {
                         .putString("ai_model", model)
                         .putString("ai_key", key)
                         .putBoolean("ai_local", ai.optBoolean("local", false))
+                        .putInt("ai_localTimeout", ai.optInt("localTimeout", 0))
                         .putLong("ai_config_at", System.currentTimeMillis())
                         .apply();
             }
         } else {
             // 前端显式传 null：当前没有可用模型，不能继续用旧配置后台回复。
-            prefs(ctx).edit().remove("ai_base").remove("ai_model").remove("ai_key").remove("ai_local").apply();
+            prefs(ctx).edit().remove("ai_base").remove("ai_model").remove("ai_key").remove("ai_local").remove("ai_localTimeout").apply();
         }
         JSONArray clean = new JSONArray();
         if (history != null) {

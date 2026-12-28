@@ -352,7 +352,7 @@ public class MediaWatchService extends NotificationListenerService {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setConnectTimeout(profile.local ? 15000 : 8000);
-            conn.setReadTimeout(profile.local ? 60000 : 15000);
+            conn.setReadTimeout(profile.readTimeoutMs(profile.local ? 60000 : 15000));
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             if (!profile.key.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + profile.key);
 

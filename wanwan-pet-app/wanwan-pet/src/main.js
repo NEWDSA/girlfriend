@@ -7544,6 +7544,15 @@ function openSettings() {
             <button type="button" data-tok="16000">16K</button>
           </div>
           <p class="sheet-sub">例如调到 4000 普通回复最多 4000 token；工具调用最低保持 8000，调到 8000 以上时工具输出也可更长。DeepSeek Flash 建议配合「关闭思考模式」使用。</p>
+          <label class="field"><span>本地模型超时秒数（0 = 默认 180 秒；仅「本地部署」生效）</span><input id="mLocalTimeout" type="number" min="0" max="1800" step="10" inputmode="numeric"></label>
+          <div class="token-quick" id="mLocalTimeoutQuick">
+            <button type="button" data-sec="0">默认</button>
+            <button type="button" data-sec="60">60s</button>
+            <button type="button" data-sec="180">180s</button>
+            <button type="button" data-sec="300">300s</button>
+            <button type="button" data-sec="600">600s</button>
+          </div>
+          <p class="sheet-sub">本地模型推理慢时可调大（如 600 秒）；想更快触发故障备用可调小（最低 10 秒）。云端模型不受此项影响。</p>
         </details>
         <div class="sheet-actions">
           <button class="solid" id="mSave">保存并测试</button>
@@ -7784,6 +7793,13 @@ function openSettings() {
     $('#mMaxTokens').value = b.dataset.tok;
     syncMaxTokenQuick();
   };
+  $('#mLocalTimeout').oninput = syncLocalTimeoutQuick;
+  $('#mLocalTimeoutQuick').onclick = e => {
+    const b = e.target.closest('button[data-sec]');
+    if (!b) return;
+    $('#mLocalTimeout').value = b.dataset.sec;
+    syncLocalTimeoutQuick();
+  };
 
   // 预设模型下拉变更 → 同步到隐藏的 #mModel
   $('#mModelPreset').onchange = () => {
@@ -7897,6 +7913,7 @@ function openSettings() {
       disableThinking: $('#mNoThink').checked,
       historyLimit: Math.max(0, Math.min(100, parseInt($('#mHistory').value, 10) || 0)),
       maxTokens: Math.max(0, Math.min(32000, parseInt($('#mMaxTokens').value, 10) || 0)),
+      localTimeout: Math.max(0, Math.min(1800, parseInt($('#mLocalTimeout').value, 10) || 0)),
     };
     if (!p.base || !p.model) return toast('接口地址和模型要填');
     const saved = brain.upsertProfile(p);
@@ -8411,6 +8428,11 @@ function syncMaxTokenQuick() {
   $$('#mMaxTokensQuick button').forEach(b => b.classList.toggle('on', b.dataset.tok === v));
 }
 
+function syncLocalTimeoutQuick() {
+  const v = String(Math.max(0, parseInt($('#mLocalTimeout').value, 10) || 0));
+  $$('#mLocalTimeoutQuick button').forEach(b => b.classList.toggle('on', b.dataset.sec === v));
+}
+
 let capsTouched = false;
 function openModelForm(p) {
   capsTouched = !!p;
@@ -8437,7 +8459,9 @@ function openModelForm(p) {
   $('#mNoThink').checked = p ? !!p.disableThinking : false;
   $('#mHistory').value = p ? (p.historyLimit || 0) : 0;
   $('#mMaxTokens').value = p ? (p.maxTokens || 0) : 0;
+  $('#mLocalTimeout').value = p ? (p.localTimeout || 0) : 0;
   syncMaxTokenQuick();
+  syncLocalTimeoutQuick();
   $('#mKey').placeholder = p && p.local ? '本地服务通常留空' : 'sk-…';
 
   // 决定落在哪个 tab：优先用来源标记 presetId 精确还原（新数据）；

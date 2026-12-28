@@ -133,5 +133,56 @@ const deepseekBase = {
   assert.strictEqual(r.errorCode, 'tool-loop-exhausted');
   assert(r.t.includes('5 轮') && r.errorLabel.includes('5 轮'));
 
-  console.log('PASS ai-failure: thinking disabled + token limit + tool intent + visible errors + tool loop exhausted');
+  // 本地模型超时秒数可调：写入档案、钳制范围并驱动聊天/测试请求的超时。
+  const localBase = {
+    id: 'local-timeout-test', name: '本地超时测试', base: 'http://127.0.0.1:11434/v1', key: '', model: 'qwen2.5:7b',
+    local: true, caps: { tools: false, image: false, video: false, file: true, memory: false }, embedModel: '',
+  };
+  assert.strictEqual(brain.localTimeoutMs({ ...localBase, localTimeout: 0 }), 180000, 'local default plain timeout keeps 180s');
+  assert.strictEqual(brain.localTimeoutMs({ ...localBase, localTimeout: 0 }, true), 300000, 'local default tool timeout keeps 300s');
+  assert.strictEqual(brain.localTimeoutMs({ ...localBase, localTimeout: 600 }), 600000, 'explicit localTimeout drives plain chat');
+  assert.strictEqual(brain.localTimeoutMs({ ...localBase, localTimeout: 600 }, true), 600000, 'explicit localTimeout drives tool chat');
+  assert.strictEqual(brain.localTimeoutMs({ ...localBase, localTimeout: 5 }), 10000, 'localTimeout clamps to 10s minimum');
+  assert.strictEqual(brain.localTimeoutMs({ ...localBase, localTimeout: 99999 }), 1800000, 'localTimeout clamps to 1800s maximum');
+  assert.strictEqual(brain.localTimeoutMs({ base: 'https://api.deepseek.com/v1', model: 'deepseek-flash', localTimeout: 600 }), 0, 'cloud profile ignores localTimeout');
+  assert.strictEqual(brain.normalizeProfile({ ...localBase, localTimeout: 99999 }).localTimeout, 1800, 'normalizeProfile clamps localTimeout');
+  assert.strictEqual(brain.normalizeProfile({ ...localBase, localTimeout: -5 }).localTimeout, 0, 'negative localTimeout falls back to default');
+
+  brain.upsertProfile({ ...localBase, localTimeout: 600 });
+  brain.setActiveId('local-timeout-test');
+  handler = async () => ({ ok: true, status: 200, async json() { return { choices: [{ message: { role: 'assistant', content: '在呢' } }] }; } });
+  const origSetTimeout = global.setTimeout;
+  const delays = [];
+  global.setTimeout = (fn, ms, ...args) => { delays.push(ms); return origSetTimeout(fn, ms, ...args); };
+  try {
+    await brain.chat('你好', [], [], {});
+    assert(delays.includes(600000), 'chat request should use configured localTimeout seconds');
+    delays.length = 0;
+    const tr = await brain.testApi(brain.getApi());
+    assert(tr.ok, 'testApi should succeed');
+    assert(delays.includes(600000), 'testApi request should use configured localTimeout seconds');
+  } finally {
+    global.setTimeout = origSetTimeout;
+  }
+  const nativeCfg = JSON.parse(brain.getNativeAiConfig());
+  assert.strictEqual(nativeCfg.primary.localTimeout, 600, 'native sync should carry localTimeout');
+  brain.upsertProfile({ ...localBase, localTimeout: 0 });
+  assert.strictEqual(brain.localTimeoutMs(brain.getApi()), 180000, 'localTimeout=0 falls back to default after save');
+
+  // 安卓 CapacitorHttp 会忽略 AbortSignal：fetch 挂起不返回时，超时护栏仍必须到点拒绝。
+  brain.upsertProfile({ ...localBase, localTimeout: 10 });
+  brain.setActiveId('local-timeout-test');
+  handler = () => new Promise(() => {}); // 永不返回，且不响应 abort
+  const origST = global.setTimeout;
+  global.setTimeout = (fn, ms, ...args) => origST(fn, ms === 10000 ? 30 : ms, ...args);
+  try {
+    const t0 = Date.now();
+    const hung = await brain.chat('挂起测试', [], [], {});
+    assert.strictEqual(hung.errorCode, 'timeout', 'hanging fetch ignoring AbortSignal must still time out');
+    assert(Date.now() - t0 < 5000, 'timeout guard should fire without waiting real seconds');
+  } finally {
+    global.setTimeout = origST;
+  }
+
+  console.log('PASS ai-failure: thinking disabled + token limit + tool intent + visible errors + tool loop exhausted + local timeout configurable + hanging fetch guard');
 })().catch(e => { console.error(e); process.exitCode = 1; });

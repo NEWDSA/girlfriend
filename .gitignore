@@ -109,3 +109,12 @@ wanwan-pet-app/tests/artifacts/
 
 # Electron
 out/
+
+# Local cleanup: debug probes, mock LLM, session notes and uiautomator dumps
+wanwan-pet-app/.backup/
+wanwan-pet-app/.cdp-eval.js
+wanwan-pet-app/.mock-llm.js
+wanwan-pet-app/.mock-llm.log
+wanwan-pet-app/_probe_*.mjs
+*.miora
+docs/*.xml

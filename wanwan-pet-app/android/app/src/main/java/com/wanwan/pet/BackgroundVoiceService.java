@@ -256,7 +256,7 @@ public class BackgroundVoiceService extends Service {
             c = (HttpURLConnection) new URL(primaryProfile.base + "/chat/completions").openConnection();
             c.setRequestMethod("POST");
             c.setConnectTimeout(15000);
-            c.setReadTimeout(60000);
+            c.setReadTimeout(primaryProfile.readTimeoutMs(60000));
             c.setRequestProperty("Content-Type", "application/json");
             setLlmAuth(c, primaryProfile.key);
             c.setDoOutput(true);
@@ -341,7 +341,7 @@ public class BackgroundVoiceService extends Service {
             c = (HttpURLConnection) new URL(profile.base + "/chat/completions").openConnection();
             c.setRequestMethod("POST");
             c.setConnectTimeout(15000);
-            c.setReadTimeout(profile.local ? 90000 : 60000);
+            c.setReadTimeout(profile.readTimeoutMs(profile.local ? 90000 : 60000));
             c.setRequestProperty("Content-Type", "application/json");
             setLlmAuth(c, profile.key);
             c.setDoOutput(true);

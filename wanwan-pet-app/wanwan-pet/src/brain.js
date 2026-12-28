@@ -57,6 +57,8 @@ export function normalizeProfile(p) {
     embedModel: String(p.embedModel || ''),
     historyLimit: intField(p.historyLimit, local ? LOCAL_MAX_HISTORY : 0, 100),
     maxTokens: intField(p.maxTokens, local ? (has('tools') && oldCaps.tools ? 1200 : LOCAL_MAX_TOKENS) : 0, 32000),
+    // 本地模型请求超时（秒）：0 = 按场景默认，显式设置时钳制在 10~1800 秒。
+    localTimeout: intField(p.localTimeout, 0, 1800),
     compact: typeof p.compact === 'boolean' ? p.compact : local,
     disableThinking: typeof p.disableThinking === 'boolean'
       ? p.disableThinking
@@ -370,11 +372,9 @@ export async function fetchRemoteModels(cfg) {
   try {
     const headers = authHeaders(cfg);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-    const res = await fetch(url, { headers, signal: ctrl.signal });
-    clearTimeout(timer);
+    const res = await withTimeout(fetch(url, { headers, signal: ctrl.signal }), 8000, () => ctrl.abort());
     if (!res.ok) return null;
-    const j = await res.json();
+    const j = await withTimeout(res.json(), 8000, () => ctrl.abort());
     const items = p === 'google' ? (j.models || []) : (j.data || []);
     return items.map(m => p === 'google' ? m.name.replace(/^models\//, '') : m.id).filter(Boolean);
   } catch { return null; }
@@ -442,7 +442,17 @@ export function setFallbackId(id) { store.set('fallbackProfile', id || ''); }
 export function isLocalProfile(cfg) { return !!(cfg && cfg.local); }
 export const LOCAL_MAX_HISTORY = 6;
 export const LOCAL_TIMEOUT_MS = 180000;
+export const LOCAL_TIMEOUT_MIN_SEC = 10;
+export const LOCAL_TIMEOUT_MAX_SEC = 1800;
 export const LOCAL_MAX_TOKENS = 512;
+
+/** 本地模型请求超时（毫秒）：档案 localTimeout 以秒为单位；0/未设置沿用场景默认（普通 180s、带工具 300s）。 */
+export function localTimeoutMs(cfg, withTools = false) {
+  if (!cfg || !cfg.local) return 0;
+  const n = Number.parseInt(cfg.localTimeout, 10);
+  if (!Number.isFinite(n) || n <= 0) return withTools ? 300000 : LOCAL_TIMEOUT_MS;
+  return Math.max(LOCAL_TIMEOUT_MIN_SEC, Math.min(LOCAL_TIMEOUT_MAX_SEC, n)) * 1000;
+}
 
 export function supportsTools(cfg) {
   return profileReady(cfg) && !!(cfg.caps && cfg.caps.tools);
@@ -1047,9 +1057,26 @@ function canFailover(error) {
   return status === 408 || status === 429 || status >= 500;
 }
 
+/**
+ * 超时护栏：安卓 CapacitorHttp 会把 fetch 代理到原生实现并忽略 AbortSignal，
+ * 仅调用 abort() 不会让挂起的请求结束；Promise.race 在到点后强制以 AbortError 拒绝。
+ */
+function withTimeout(promise, ms, onTimeout) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { onTimeout && onTimeout(); } catch {}
+      const e = new Error('timeout');
+      e.name = 'AbortError';
+      reject(e);
+    }, ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
 async function postChat(cfg, body, timeoutMs, scene = '') {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const abort = () => ctrl.abort();
   try {
     const p = detectProvider(cfg);
     let url;
@@ -1065,11 +1092,11 @@ async function postChat(cfg, body, timeoutMs, scene = '') {
       url = cfg.base.replace(/\/+$/, '') + '/chat/completions';
     }
     const payload = encodeRequestBody(cfg, prepareRequestBody(cfg, body, scene));
-    const res = await fetch(url, {
+    const res = await withTimeout(fetch(url, {
       method: 'POST', headers: authHeaders(cfg),
       body: JSON.stringify(payload, (k, v) => k === 'localContent' ? undefined : v),
       signal: ctrl.signal,
-    });
+    }), timeoutMs, abort);
     if (!res.ok) {
       const e = new Error('HTTP ' + res.status);
       e.status = res.status;
@@ -1078,10 +1105,10 @@ async function postChat(cfg, body, timeoutMs, scene = '') {
         : '';
       throw e;
     }
-    const raw = await res.json();
+    const raw = await withTimeout(res.json(), timeoutMs, abort);
     return decodeResponse(cfg, raw);
   } finally {
-    clearTimeout(timer);
+    try { ctrl.abort(); } catch {}
   }
 }
 
@@ -1316,7 +1343,7 @@ export async function chat(text, history, atts = [], opts = {}) {
     const local = isLocalProfile(activeCfg);
     const withTools = useTools && supportsTools(activeCfg) && tools.length > 0;
     // 长输出生成慢，带工具的请求给更长的超时；本地服务也保留更宽裕的等待。
-    const timeoutMs = local ? Math.max(LOCAL_TIMEOUT_MS, withTools ? 300000 : 0) : (withTools ? 240000 : (atts.length ? 90000 : 30000));
+    const timeoutMs = local ? localTimeoutMs(activeCfg, withTools) : (withTools ? 240000 : (atts.length ? 90000 : 30000));
     const body = {
       model: activeCfg.model, messages: msgs,
       temperature: temp == null ? 0.9 : temp,
@@ -1529,7 +1556,7 @@ export async function proactiveChat(reason, opts = {}) {
     if (withTools) body.max_tokens = toolMaxTokensFor(activeCfg, 1200);
     if (withTools) { body.tools = tools; body.tool_choice = 'auto'; }
     if (!paidCharged && !local) { consumePaidRequest(activeCfg); paidCharged = true; }
-    const j = await postChat(activeCfg, body, local ? LOCAL_TIMEOUT_MS : (withTools ? 120000 : 30000), 'proactive');
+    const j = await postChat(activeCfg, body, local ? localTimeoutMs(activeCfg) : (withTools ? 120000 : 30000), 'proactive');
     return j.choices && j.choices[0] && j.choices[0].message;
   }
 
@@ -1691,7 +1718,7 @@ export async function learnFromChat(history) {
   const known = getMem().map(m => m.t).join('；');
   const dlg = history.slice(-10).map(m => (m.who === 'me' ? '他：' : '晚晚：') + m.text).join('\n');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), cfg.local ? 60000 : 20000);
+  const timeoutMs = cfg.local ? localTimeoutMs(cfg) : 20000;
   try {
     consumePaidRequest(cfg);
     const p = detectProvider(cfg);
@@ -1711,14 +1738,14 @@ export async function learnFromChat(history) {
           : { chat_template_kwargs: { enable_thinking: false } })
         : {}),
     };
-    const res = await fetch(url, {
+    const res = await withTimeout(fetch(url, {
       method: 'POST',
       headers: authHeaders(cfg),
       body: JSON.stringify(encodeRequestBody(cfg, openaiBody)),
       signal: ctrl.signal,
-    });
+    }), timeoutMs, () => ctrl.abort());
     if (!res.ok) return 0;
-    const rawJ = await res.json();
+    const rawJ = await withTimeout(res.json(), timeoutMs, () => ctrl.abort());
     const j = decodeResponse(cfg, rawJ);
     const raw = (j.choices?.[0]?.message?.content || '').trim();
     const arr = JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim());
@@ -1735,7 +1762,7 @@ export async function learnFromChat(history) {
   } catch {
     return 0;
   } finally {
-    clearTimeout(timer);
+    try { ctrl.abort(); } catch {}
   }
 }
 
@@ -1746,7 +1773,7 @@ export async function testApi(cfg = getApi()) {
     // 只返回 reasoning_content 而 content 为空；原本 64 会把「已连通」误判成失败。
     const j = await postChat(cfg, {
       model: cfg.model, messages: [{ role: 'user', content: '回复"嗯"一个字' }], max_tokens: cfg.local ? 64 : 512,
-    }, cfg.local ? 180000 : 30000);
+    }, cfg.local ? localTimeoutMs(cfg) : 30000);
     if (!j.choices) return { ok: false, msg: '返回格式不对' };
     const choice = j.choices[0];
     const message = choice && choice.message;
