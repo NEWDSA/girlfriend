@@ -532,3 +532,10 @@
 ### 下一步
 - 需要时 `build.ps1 android-apk` / `dist-win-installer` 双端重打并验证：设置页改 600 保存 → 本地模型慢请求不再 180 秒报超时；安卓通话/后台语音读超时同步跟随。
 - 桌面端/APK 装机包当前仍是 v141 旧 bundle，重打前不要按 v142 验证。
+
+## 追加：仓库清理与 GitHub 提交（2026-12-28 13:53）
+- 已按用户确认范围清理 25 个临时/诊断文件：`_probe_deploy.mjs`、`_probe_read.mjs`、`.cdp-eval.js`、`.mock-llm.js`、`.mock-llm.log`、`.build.lock.json`、`assets3d/pet.js.bak`、根目录 2 个 `.miora` 会话草稿、`docs/u*.xml`（10 个 uiautomator dump）与 `docs/*.png`（6 张诊断截图）。
+- `.gitignore` 新增 7 条：`wanwan-pet-app/.backup/`、`wanwan-pet-app/.cdp-eval.js`、`wanwan-pet-app/.mock-llm.js`、`wanwan-pet-app/.mock-llm.log`、`wanwan-pet-app/_probe_*.mjs`、`*.miora`、`docs/*.xml`。`.backup/` 下 7 个基线备份本地保留、不入库。
+- 保留 `alina.glb`（仍被 `scene.js`/`package.json` 引用）、根目录 apk/exe、`docs/ui-ia/` 与 `docs/media-source-formats.html`；`wanwan-pet/src/` 全部 44 个模块均有引用，无死代码。
+- 连同本地模型超时可调的 11 个已修改文件一并提交并推送到 `origin/master`：commit `92ecfec`（chore: 清理临时调试脚本与诊断产物，完善 .gitignore；feat: 本地模型超时秒数可调）。本轮未重打 APK/EXE、未真机验证。
+- 注：当前 `wanwan-pet/index.html` 缓存戳已到 `v=143`（上文 12-26 记录写 v142，属当时快照），以仓库当前文件为准。
