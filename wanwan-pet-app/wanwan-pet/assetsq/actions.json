@@ -1,0 +1,36 @@
+{
+  "default": "idle",
+  "actions": {
+    "idle": "idle.webm",
+    "sleep": "sleep.webm",
+    "wake": "wake.webm",
+    "happy": "happy.webm",
+    "wave": "wave.webm",
+    "shy": "shy.webm",
+    "angry": "angry.webm",
+    "laugh": "laugh.webm",
+    "drag": "drag.webm",
+    "dizzy": "dizzy.webm",
+    "rice": "rice.webm",
+    "token": "token.webm",
+    "wantfood": "wantfood.webm",
+    "coding": "coding.webm",
+    "thinking": "thinking.webm",
+    "busy": "busy.webm",
+    "celebrate": "celebrate.webm",
+    "deepthink": "deepthink.webm",
+    "mutter": "mutter.webm",
+    "knock": "knock.webm",
+    "tail": "tail.webm",
+    "bubble": "bubble.webm",
+    "greet": "greet.webm",
+    "run": "run.webm"
+  },
+  "meta": {
+    "source": "PC2005-cloud/dsh-pet (dsh-pet/assets/webm/)",
+    "sourceUrl": "https://github.com/PC2005-cloud/dsh-pet",
+    "format": "VP9-alpha WebM, 640x360",
+    "license": "CC BY-NC-SA 4.0",
+    "credits": "wanwan-pet/CREDITS.md"
+  }
+}

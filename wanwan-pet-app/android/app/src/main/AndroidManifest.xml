@@ -46,7 +46,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="desktop companion pet overlay and girlfriend reminders" />
+                android:value="desktop companion pet overlay and pet reminders" />
         </service>
 
         <service
@@ -85,7 +85,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- 聊天链接的应用内浏览器（独立 WebView，不注入晚晚的原生桥） -->
+        <!-- 聊天链接的应用内浏览器（独立 WebView，不注入大肥鱼的原生桥） -->
         <activity
             android:name=".WebBrowserActivity"
             android:exported="false"
@@ -116,7 +116,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- 晚晚网络通话接入系统 Telecom 自管理通话（不是 SIM 拨号账号） -->
+        <!-- 大肥鱼网络通话接入系统 Telecom 自管理通话（不是 SIM 拨号账号） -->
         <service
             android:name=".WanwanConnectionService"
             android:exported="true"

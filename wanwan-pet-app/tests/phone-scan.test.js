@@ -54,7 +54,7 @@ const read = p => fs.readFileSync(path.join(root, p), 'utf8');
   // 不带 deviceId：老行为不变，且不泄露任何设备信息
   const h0 = await get('/v1/health');
   assert.equal(h0.status, 200);
-  assert.equal(h0.body.app, 'wanwan-link');
+  assert.equal(h0.body.app, 'dafeiyu-link');
   assert.equal(h0.body.paired, false, '不带 deviceId 时 paired 应为 false');
   assert.ok(!('devices' in h0.body), 'health 不应泄露设备列表');
   assert.ok(!JSON.stringify(h0.body).includes(pubB64), 'health 不应包含公钥原文');
@@ -78,7 +78,7 @@ const read = p => fs.readFileSync(path.join(root, p), 'utf8');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 
   // ================= ② ③ 手机端扫描的静态结构 =================
-  const svc = read('android/app/src/main/java/com/wanwan/pet/DeviceLinkService.java');
+  const svc = read('android/app/src/main/java/com/dafeiyu/pet/DeviceLinkService.java');
   assert.ok(/public static JSONObject scanSubnet\(/.test(svc), '应有 scanSubnet 扫描方法');
   assert.ok(/public static JSONObject discoverWide\(/.test(svc), '应有 discoverWide 综合发现方法');
   assert.ok(/public static JSONArray listenAnnounce\(/.test(svc), '应有 listenAnnounce 被动监听方法');
@@ -102,7 +102,7 @@ const read = p => fs.readFileSync(path.join(root, p), 'utf8');
 
   // 监听 announce 必须绑定 47820 且解析 announce 报文
   assert.ok(/socket\.bind\(new InetSocketAddress\("0\.0\.0\.0", DISCOVERY_PORT\)\)/.test(svc), 'announce 监听应绑定发现端口');
-  assert.ok(/wanwan-link-discovery/.test(svc), 'announce 监听应校验协议标识');
+  assert.ok(/dafeiyu-link-discovery/.test(svc), 'announce 监听应校验协议标识');
 
   // ================= ④ 前端接线 =================
   const linkSrc = read('wanwan-pet/src/link.js');
@@ -113,7 +113,7 @@ const read = p => fs.readFileSync(path.join(root, p), 'utf8');
   assert.ok(/linkDiscoverWideAsync/.test(linkSrc), 'wide 发现应走原生异步桥');
   assert.ok(/linkScanAsync/.test(linkSrc), '扫描应走原生异步桥');
 
-  const nativeSrc = read('android/app/src/main/java/com/wanwan/pet/WanwanNative.java');
+  const nativeSrc = read('android/app/src/main/java/com/dafeiyu/pet/WanwanNative.java');
   for (const m of ['linkDiscoverWideAsync', 'linkScanAsync', 'linkDiscoverWide']) {
     assert.ok(new RegExp('public (void|String) ' + m + '\\(').test(nativeSrc), `WanwanNative 应有 ${m}`);
   }

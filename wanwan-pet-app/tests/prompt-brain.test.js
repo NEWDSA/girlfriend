@@ -68,7 +68,7 @@ brain.setActiveId(profile.id);
   await brain.chat('你好', [], [], {});
   let sys = requests.at(-1).parsed.messages[0].content;
   assert(!sys.includes('【用户自定义规则】'), 'default request must not add custom section');
-  assert(sys.includes('你是林晚'), 'default persona must remain');
+  assert(sys.includes('你是大肥鱼'), 'default persona must remain');
   assert(sys.includes('【知识库'), 'tool/runtime instructions must remain');
 
   brain.savePromptConfig({ append: '叫我测试哥哥，回复不超过两行。', scenes: { chat: false } });
@@ -86,7 +86,7 @@ brain.setActiveId(profile.id);
   await brain.chat('你好', [], [], {});
   sys = requests.at(-1).parsed.messages[0].content;
   assert(sys.includes('你是测试角色。'), 'advanced core should replace persona');
-  assert(!sys.includes('你是林晚，小名晚晚'), 'default core should be replaced');
+  assert(!sys.includes('你是大肥鱼，小名鱼片'), 'default core should be replaced');
   assert(sys.endsWith('自定义核心也要保留追加规则。'));
 
   const call = brain.getCallConfig();
@@ -236,7 +236,7 @@ description: 整理 MES PLC 点表时使用
   assert.strictEqual(brain.cleanModelText('<think>分析过程</think>\n\n我在呢。'), '我在呢。');
   assert.strictEqual(brain.cleanModelText('Thinking Process:\nabc\nFinal Response: 今天有点冷，多穿点。'), '今天有点冷，多穿点。');
   assert.strictEqual(brain.cleanModelText('<|im_start|>assistant\n完整回答<|im_end|>'), '完整回答');
-  assert.strictEqual(brain.cleanModelText('【底层设定·最高优先级】你是林晚……'), '');
+  assert.strictEqual(brain.cleanModelText('【底层设定·最高优先级】你是大肥鱼……'), '');
 
   const qwen = brain.upsertProfile({
     ...local, id: 'qwen-regression', model: 'Qwen3.5-4B',
@@ -260,7 +260,7 @@ description: 整理 MES PLC 点表时使用
   const qwenResult = await brain.chat('在吗', [
     { who: 'me', text: '大模型' },
     { who: 'her', text: 'Thinking Process:\n1. **Analyze the Request:**' },
-    { who: 'her', text: '【底层设定·最高优先级】你是林晚……' },
+    { who: 'her', text: '【底层设定·最高优先级】你是大肥鱼……' },
   ], [], {});
   assert.strictEqual(qwenResult.t, '我在呀，刚画完一张稿子。');
   assert.strictEqual(qwenResult.truncated, false);

@@ -285,7 +285,7 @@ export function pairErrorText(error) {
     case 'link-timeout': return '操作超时了。请确认电脑在线且在同一网络，再试一次';
     case 'bad-result': return '电脑返回的数据异常，请重试或重新配对';
     case 'async-failed': return '操作失败，请重试';
-    case 'unsupported': return '当前版本不支持免码连接，请更新晚晚 App';
+    case 'unsupported': return '当前版本不支持免码连接，请更新大肥鱼 App';
     default: return error || '配对失败';
   }
 }

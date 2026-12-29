@@ -14,12 +14,12 @@ const desktopPreload = read('desktop/preload.js');
 const platform = read('wanwan-pet/src/platform.js');
 const frontMain = read('wanwan-pet/src/main.js');
 const index = read('wanwan-pet/index.html');
-const service = read('android/app/src/main/java/com/wanwan/pet/FloatingPetService.java');
-const nativeBridge = read('android/app/src/main/java/com/wanwan/pet/WanwanNative.java');
-const bootReceiver = read('android/app/src/main/java/com/wanwan/pet/BootReceiver.java');
-const reminderReceiver = read('android/app/src/main/java/com/wanwan/pet/ReminderReceiver.java');
-const notifier = read('android/app/src/main/java/com/wanwan/pet/Notifier.java');
-const overlayPlugin = read('android/app/src/main/java/com/wanwan/pet/WanwanOverlayPlugin.java');
+const service = read('android/app/src/main/java/com/dafeiyu/pet/FloatingPetService.java');
+const nativeBridge = read('android/app/src/main/java/com/dafeiyu/pet/WanwanNative.java');
+const bootReceiver = read('android/app/src/main/java/com/dafeiyu/pet/BootReceiver.java');
+const reminderReceiver = read('android/app/src/main/java/com/dafeiyu/pet/ReminderReceiver.java');
+const notifier = read('android/app/src/main/java/com/dafeiyu/pet/Notifier.java');
+const overlayPlugin = read('android/app/src/main/java/com/dafeiyu/pet/WanwanOverlayPlugin.java');
 const guide = read('wanwan-pet/启动说明.txt');
 
 // ---------- 桌面端 ----------
@@ -93,7 +93,7 @@ assert.ok(/backgroundModeEnabled\(ctx\)[\s\S]*?startForegroundService/.test(remi
   /backgroundModeEnabled\(ctx\)[\s\S]*?startServiceCompat/.test(reminderReceiver),
   '心跳广播在后台模式下应确保承载服务存活');
 assert.ok(/FloatingPetService\.backgroundModeEnabled\(ctx\)/.test(notifier) &&
-  /晚晚在后台运行/.test(notifier),
+  /大肥鱼在后台运行/.test(notifier),
   '常驻通知应根据后台模式更新文案');
 assert.ok(/o\.put\("background", FloatingPetService\.backgroundModeEnabled/.test(overlayPlugin),
   '悬浮层插件状态应返回后台模式');
@@ -117,7 +117,7 @@ assert.ok(/id="bgBatteryBtn"/.test(frontMain) && /id="bgAutoStartBtn"/.test(fron
   '安卓后台模式设置块应提供电池优化与自启动入口');
 assert.ok(/if \(!BG_WEBVIEW_HOST\) \{[\s\S]*?proactiveLoop\(\);/.test(frontMain),
   '隐藏后台承载页不应重复跑 UI 主动闲聊');
-assert.ok(/后台运行模式/.test(guide) && /晚晚在后台运行/.test(guide),
+assert.ok(/后台运行模式/.test(guide) && /大肥鱼在后台运行/.test(guide),
   '启动说明应补充两端后台运行模式说明');
 
 // 缓存戳必须同步到新 bundle

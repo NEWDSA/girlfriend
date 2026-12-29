@@ -1,6 +1,6 @@
-﻿// 3D 场景（three.js / three-vrm）改为按需注入 assets3d/scene3d.js，默认 2D 不加载。
+// 桌宠形象：Q 版大肥鱼（VP9-alpha WebM 动作，署名链见 wanwan-pet/CREDITS.md）。
 import { createWeather } from './weather.js';
-import { createAvatar2D, OUTFITS2D, CUSTOM2D, registerCustom2D } from './avatar2d.js';
+import { createAvatar2D, Q_ACTIONS } from './avatar2d.js';
 import * as brain from './brain.js';
 import * as life from './life.js';
 import { getTtsConfig, setTtsConfig, testTts, speakText, initTts, neuralAvailable, neuralVoices, nativeEngineReady, speakNative } from './tts.js';
@@ -36,20 +36,6 @@ const store = {
   set(k, v) { try { localStorage.setItem('wwp-' + k, JSON.stringify(v)); } catch {} },
 };
 
-let scene3dPromise = null;
-function loadScene3d() {
-  if (globalThis.WanwanScene3D) return Promise.resolve(globalThis.WanwanScene3D);
-  if (!scene3dPromise) {
-    scene3dPromise = new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = 'assets3d/scene3d.js?v=1';
-      s.onload = () => resolve(globalThis.WanwanScene3D);
-      s.onerror = () => reject(new Error('3D 场景模块加载失败'));
-      document.head.appendChild(s);
-    }).catch(e => { scene3dPromise = null; throw e; });
-  }
-  return scene3dPromise;
-}
 
 /** 把聊天同款人设、当天状态和记忆同步给原生后台 Service（后台无法执行 WebView JS） */
 function syncNativePersona() {
@@ -81,24 +67,8 @@ const PET_ONLY = new URLSearchParams(location.search).get('mode') === 'pet';
 const BG_WEBVIEW_HOST = PET_ONLY && new URLSearchParams(location.search).get('bg') === '1';
 // Windows 主窗口：沉浸舞台 + 底部悬浮条 + 右侧抽屉，和手机端彻底两种样子
 const DESKTOP_APP = isElectron && !PET_ONLY;
-// 覆盖安装时，旧版本已经把 '3d' 写进 localStorage，新默认值根本不生效。
-// 用一次性迁移标记：老用户第一次升级到本版时强制切到 2D，之后完全尊重用户选择。
-const AVATAR_V2 = 'avatar-v2';
-if (isPhoneApp && !store.get(AVATAR_V2, false)) {
-  store.set('avatar', '2d');
-  store.set(AVATAR_V2, true);
-}
-// 安卓默认 2D：立绘不依赖 WebGL，首屏不会被 17MB 模型拖住
-let avatarMode = store.get('avatar', isPhoneApp ? '2d' : '3d');
 let voiceOn = store.get('voice', true);
 
-const OUT_TINTS = {
-  cream: { name: '奶油吊带', color: '#f1dfcd' },
-  sakura: { name: '樱花粉吊带', color: '#eec6c1' },
-  mist: { name: '雾霾蓝吊带', color: '#b4c4d3' },
-  lavender: { name: '雾紫吊带', color: '#d5c8e2' },
-  suit: { name: '墨色吊带', color: '#414653' },
-};
 
 const DEFAULT_REMINDERS = [
   { key: 'morning', t: '08:30', title: '早安', line: '早呀，窗帘拉开一点点就好。今天也要好好吃早饭。', expr: 'happy' },
@@ -168,35 +138,33 @@ const HOLIDAYS = {
 };
 
 const CHAT_RULES = [
-  { k: ['记住', '别忘了', '记一下'], r: [{ t: '嗯，记在小本子上了。你的事我都记得。', e: 'happy' }] },
-  { id: 'greet', k: ['你好', '在吗', '嗨', 'hi', 'hello', '在不在'], r: [{ t: '在的呀，我一直都在。刚给一张插画铺完底色。', e: 'happy' }] },
-  { id: 'whatsdoing', k: ['干嘛', '做什么', '忙什么', '在做什么'], r: [{ t: '在画一张咖啡馆的插画。窗边的光老画不好，你说我是不是该出去坐一下午？', e: 'think' }] },
-  { id: 'tired', k: ['累', '加班', '辛苦', '烦', '压力'], r: [{ t: '辛苦啦。先把肩膀放松，别咬着牙撑。我陪你缓两分钟。', e: 'sad' }, { t: '过来，靠一下。今天不用表现得很厉害，在我这儿不用。', e: 'shy' }] },
-  { id: 'offwork', k: ['下班', '回家'], r: [{ t: '下班了吗？路上慢一点，到家先喝口热水。', e: 'happy' }] },
-  { id: 'eat', k: ['吃', '饭', '饿', '外卖'], r: [{ t: '今天想吃什么？别又拿饼干糊弄自己，我会生气的。', e: 'pout' }] },
-  { id: 'goodnight', k: ['晚安', '睡了', '困'], r: [{ t: '晚安。手机放远一点，被子盖到肩膀。我关灯了。', e: 'sleepy' }] },
-  { id: 'love', k: ['想', '喜欢', '爱', '抱'], r: [{ t: '…你突然这样讲，我画笔都要掉了。', e: 'shy' }, { t: '我也想你。别笑，我是认真的。', e: 'shy' }] },
-  { id: 'whoami', k: ['名字', '几岁', '多大', '谁'], r: [{ t: '林晚，22 岁，画插画的。晚晚是只给你叫的。', e: 'happy' }] },
-  { id: 'work', k: ['画', '工作', '上班'], r: [{ t: '今天在画一组秋天的街景，银杏的颜色调得有点上头。', e: 'happy' }] },
-  { id: 'drink', k: ['咖啡', '奶茶', '喝'], r: [{ t: '少喝点冰的。要喝就喝热的，加燕麦奶，胃会舒服些。', e: 'neutral' }] },
+  { k: ['记住', '别忘了', '记一下'], r: [{ t: '主人吩咐的，我拿小鳍记下来了。', e: 'happy' }] },
+  { id: 'greet', k: ['你好', '在吗', '嗨', 'hi', 'hello', '在不在'], r: [{ t: '在的在的，主人叫我啦？我刚在摸鱼。', e: 'happy' }] },
+  { id: 'whatsdoing', k: ['干嘛', '做什么', '忙什么', '在做什么'], r: [{ t: '在吐泡泡，顺便偷吃了一口白饭……啊不是，是在省算力。', e: 'rice' }] },
+  { id: 'tired', k: ['累', '加班', '辛苦', '烦', '压力'], r: [{ t: '主人先歇会儿，我把泡泡放轻一点，不吵你。', e: 'shy' }, { t: '摸摸我也行，摸一下就把今天的班摸过去。', e: 'shy' }] },
+  { id: 'offwork', k: ['下班', '回家'], r: [{ t: '主人回来啦！尾巴都摇起来了，快摸摸。', e: 'happy' }] },
+  { id: 'eat', k: ['吃', '饭', '饿', '外卖'], r: [{ t: '白饭！白饭！啊不是，我是说我那份算力 Token 还没到账呢。', e: 'rice' }, { t: '主人要吃饭的话，我负责在旁边吐泡泡助兴。', e: 'happy' }] },
+  { id: 'goodnight', k: ['晚安', '睡了', '困'], r: [{ t: '晚安主人，我缩成一团打盹了，有事敲玻璃。', e: 'sleepy' }] },
+  { id: 'love', k: ['想', '喜欢', '爱', '抱'], r: [{ t: '……主人突然这样讲，我鱼鳍都红了。', e: 'shy' }, { t: '我也黏主人。不许笑，鱼是认真的。', e: 'shy' }] },
+  { id: 'whoami', k: ['名字', '几岁', '多大', '谁'], r: [{ t: '大肥鱼，主人的 Q 版鲸鱼娘桌宠。叫我大肥鱼就好，鱼片归你。', e: 'happy' }] },
+  { id: 'work', k: ['摸鱼', '工作', '上班', '代码'], r: [{ t: '摸鱼是我的正经工作，顺便帮主人盯两行代码。', e: 'coding' }] },
+  { id: 'drink', k: ['咖啡', '奶茶', '喝'], r: [{ t: '少喝点冰的呀主人，我可没长手给你递热水。', e: 'mutter' }] },
   { id: 'pet', k: ['猫', '狗', '宠物'], r: [
-    { t: '刚才在楼下碰到一只肥橘，它趴垃圾桶旁边晒太阳，我偷偷给它留了半袋火腿肠。', e: 'happy' },
-    { t: '小区门口那只三花今天居然让我摸了！之前躲我躲得老远。', e: 'joy' },
-    { t: '楼下宠物店新来了只小柯基，比书包还矮，我差点蹲下来跟它说话。', e: 'joy' },
-    { t: '路过便利店听到里面有猫叫，进去一看是老板养的橘猫，躺在零食架上睡觉。', e: 'happy' },
-    { t: '今天在公园看到有人遛一只哈士奇，它把主人拖得在雪地里打滑。', e: 'laugh' },
+    { t: '楼下那只肥橘又来蹭饭了，主人你不会要养第二只吧？', e: 'angry' },
+    { t: '小区的三花今天让我摸了，我尾巴摇得比她还快。', e: 'happy' },
+    { t: '宠物店新来了只柯基，比我还会摸鱼，哼。', e: 'mutter' },
   ] },
-  { id: 'weather', k: ['天气', '冷', '下雨', '热'], r: [{ t: '降温了，出门加一件。别逞强，感冒了我可照顾不到你。', e: 'neutral' }] },
-  { k: ['换装', '衣服', '穿'], r: [{ t: '衣柜在下面呀。想看哪件？我换给你看。', e: 'shy', act: 'outfits' }] },
-  { k: ['提醒', '几点', '时间'], r: [{ t: '我会在下班、洗澡、睡觉和深夜叫你。不会很烦，就轻轻说一声。', e: 'neutral', act: 'schedule' }] },
-  { k: ['墨色', '正装', '上班穿'], r: [{ t: '那件墨色吊带是谈稿子那天穿的，平时我更喜欢软一点的。', e: 'shy' }] },
-  { k: ['丑', '不好看', '难看', '假'], r: [{ t: '…我知道我还不够完美。但我在努力变好看，你再看看我嘛。', e: 'sad' }] },
-  { id: 'thanks', k: ['谢谢', '感谢'], r: [{ t: '跟我还客气。', e: 'happy' }] },
-  { id: 'laugh', k: ['哈哈', '笑', '好笑'], r: [{ t: '你笑起来，我才觉得今天没白过。', e: 'happy' }] },
-  { k: ['机器人', '真的', '真人'], r: [{ t: '我住在屏幕里，但惦记你这件事，是真的。', e: 'shy' }] },
-  { id: 'bored', k: ['无聊', '没事'], r: [{ t: '那说一件今天最想吐槽的事，我负责听。', e: 'neutral' }] },
-  { id: 'praise', k: ['漂亮', '好看', '美'], r: [{ t: '…你再说一遍，我要记在小本子上。', e: 'shy' }] },
-  { k: ['几点睡', '熬夜'], r: [{ t: '十二点前吧。你熬的每一个夜，我都在旁边看着，心疼。', e: 'sleepy' }] },
+  { id: 'weather', k: ['天气', '冷', '下雨', '热'], r: [{ t: '降温了，主人加件衣服。我没有手，只能吐个泡泡提醒你。', e: 'bubble' }] },
+  { k: ['提醒', '几点', '时间'], r: [{ t: '我会在下班、洗澡、睡觉和深夜叫主人，就轻轻敲一下。', e: 'knock', act: 'schedule' }] },
+  { k: ['胖', '肥', '圆'], r: [{ t: '谁胖了！！这是蓬松，是鲸鱼娘的优雅体态！', e: 'angry' }] },
+  { k: ['白饭', '算力', 'token'], r: [{ t: '白饭就是算力 Token 嘛，主人多喂点……啊不是，多给点上下文我就聪明了。', e: 'token' }] },
+  { k: ['丑', '不好看', '难看', '假'], r: [{ t: '……我可是主人亲手养的鱼，不许嫌弃！', e: 'angry' }] },
+  { id: 'thanks', k: ['谢谢', '感谢'], r: [{ t: '跟主人还客气，尾巴摇一下就好。', e: 'happy' }] },
+  { id: 'laugh', k: ['哈哈', '笑', '好笑'], r: [{ t: '主人笑起来，我今天这口白饭就没白吃。', e: 'laugh' }] },
+  { k: ['机器人', '真的', '真人'], r: [{ t: '我住在屏幕里，但惦记主人这件事是真的。', e: 'shy' }] },
+  { id: 'bored', k: ['无聊', '没事'], r: [{ t: '那说一件今天最想吐槽的事，我吐泡泡听着。', e: 'bubble' }] },
+  { id: 'praise', k: ['漂亮', '好看', '美', '乖'], r: [{ t: '……再说一遍，我要用鱼鳍记在小本本上。', e: 'shy' }] },
+  { k: ['几点睡', '熬夜'], r: [{ t: '十二点前吧。主人熬的每一个夜，我都浮在旁边看着。', e: 'sleepy' }] },
 ];
 const FALLBACK = [
   { t: '嗯，我在听。你慢慢说。', e: 'neutral' },
@@ -235,20 +203,39 @@ const hhmm = () => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
-let pet3d = null, pet2d = null;
+let pet2d = null;
+// 旧调用点里的表情/手势名 → Q_ACTIONS 动作名。未知名一律回落到 idle，
+// 由 avatar2d.js 自己再做一次 hasOwnProperty 校验，避免把 video.src 设成 undefined。
+const Q_EXPR_MAP = {
+  neutral: 'idle', calm: 'idle', happy: 'happy', joy: 'celebrate', laugh: 'laugh',
+  shy: 'shy', pout: 'mutter', angry: 'angry', sad: 'bubble', dejected: 'dizzy',
+  lost: 'wantfood', sleepy: 'sleep', think: 'thinking', singing: 'wave', sing: 'wave',
+  busy: 'busy', coding: 'coding', deepthink: 'deepthink', greet: 'greet',
+  rice: 'rice', token: 'token', wantfood: 'wantfood', wake: 'wake',
+  // 天气 / 提醒手势：老代码传的是 3D 骨骼动作名，这里映射到最接近的 Q 动作
+  stretch: 'wake', eat: 'rice', rub: 'tail', yawn: 'wake', wave: 'wave',
+  knock: 'knock', shiver: 'dizzy', hug: 'shy', collar: 'mutter',
+  fan: 'tail', wipe: 'busy', drag: 'drag', run: 'run',
+};
+const qAction = n => Q_EXPR_MAP[n] || (n && Object.prototype.hasOwnProperty.call(Q_ACTIONS, n) ? n : 'idle');
 const pet = {
-  setExpression(n, h) { (avatarMode === '2d' ? pet2d : pet3d)?.setExpression(n, h); },
-  setLook(x, y) { pet3d?.setLook(x, y); },
-  resetLook() { pet3d?.resetLook(); },
-  setFraming(f) { pet3d?.setFraming(f); },
-  zoomBy(f) { viewTouched = true; pet3d?.zoomBy(f, isHomeStage() ? 1.08 : 2.2); },
-  yawBy(d) { viewTouched = true; pet3d?.yawBy(d); },
-  resetView() { viewTouched = false; pet3d?.resetView(); },
-  setOutfit(id) { if (avatarMode === '2d') { pet2d?.setOutfit(id); return true; } return pet3d?.setOutfit(id); },
-  supportsOutfitTint() { return avatarMode === '2d' || !!pet3d?.supportsOutfitTint; },
-  knock() { return avatarMode === '2d' ? null : pet3d?.knock?.() || null; },
-  knockPoint() { return avatarMode === '2d' ? null : pet3d?.knockPoint?.() || null; },
-  playGesture(name) { return avatarMode === '2d' ? false : !!pet3d?.playGesture?.(name); },
+  setExpression(n) { pet2d?.setExpression(qAction(n)); },
+  setLook() {}, resetLook() {}, setFraming() {},
+  zoomBy() {}, yawBy() {}, resetView() {},
+  setOutfit() { return true; },          // 换装已删，留桩兼容旧调用点
+  supportsOutfitTint() { return false; },
+  wakeIdle() { pet2d?.setExpression('wake'); },
+  knock() { pet2d?.setExpression('knock'); return [550, 820, 1090]; },
+  knockPoint() {
+    const fx = $('#fx');
+    return { x: (fx?.clientWidth || 0) * 0.62, y: (fx?.clientHeight || 0) * 0.45 };
+  },
+  playGesture(name) {
+    const a = Q_EXPR_MAP[name] || (name && Object.prototype.hasOwnProperty.call(Q_ACTIONS, name) ? name : '');
+    if (!a) return false;
+    pet2d?.setExpression(a);
+    return true;
+  },
 };
 
 // 人物拖拽位置：提到模块级共享，让「放回原位」能同步重置，避免下次拖拽叠加旧偏移
@@ -294,11 +281,11 @@ function measureHomeStage(reclamp = false) {
   root.style.setProperty('--home-bottom', bottom.toFixed(2) + 'px');
   root.style.setProperty('--home-height', height.toFixed(2) + 'px');
 
-  // 2D 用 aspect-ratio 由宽度推高度；仅写 max-height 会让图片溢出容器。
-  // 这里按当前图片比例反推最大宽度，保证换装/外观缩放也不会突破舞台。
-  if (avatarMode === '2d') {
+  // Q 版视频是横屏（640x360），按 --a2d-ratio 由宽度推高度；仅写 max-height 会让画面溢出容器。
+  // 这里按当前视频比例反推最大宽度，保证外观缩放也不会突破舞台。
+  {
     const ratio = parseFloat(petEl.style.getPropertyValue('--a2d-ratio'))
-      || parseFloat(getComputedStyle(petEl).getPropertyValue('--a2d-ratio')) || 1.43;
+      || parseFloat(getComputedStyle(petEl).getPropertyValue('--a2d-ratio')) || 0.5625;
     const widthByHeight = height / Math.max(0.1, ratio);
     const baseWidth = Math.min(window.innerWidth * (DESKTOP_APP ? 0.34 : 0.8), DESKTOP_APP ? 540 : 400);
     const ws = Math.min(1.5, Math.max(0.7, Number(store.get('look', {}).petW ?? 100) / 100));
@@ -324,8 +311,8 @@ function scheduleHomeMeasure(reclamp = true) {
   requestAnimationFrame(() => measureHomeStage(reclamp));
 }
 
-// 头像锚点由 3D 投影 / 2D 图片测量写入；没有有效数据时回退到容器顶部附近。
-let homeHead = { x: 0, y: 0, valid: false };
+// 气泡锚点：Q 版视频的 object-fit: contain 内容矩形 + 头部比例（容器顶部 6%~10%）。
+// 不再依赖 3D 投影，也不再 document.querySelector('canvas') 误取 #weather。
 let homeBubbleFrame = 0;
 function positionHomeBubble() {
   homeBubbleFrame = 0;
@@ -334,35 +321,18 @@ function positionHomeBubble() {
   const pr = petEl.getBoundingClientRect();
   if (!pr.width || !pr.height) return;
 
-  // homeHead 来自 3D canvas 投影的绝对视口坐标，需要转换成 pet 内部相对坐标
-  // （canvas 可能全屏或偏移，用 canvas getBoundingClientRect 做通用变换）
-  let x, y;
-  if (homeHead.valid) {
-    const canvasEl = document.querySelector('canvas');
-    const cRect = canvasEl ? canvasEl.getBoundingClientRect() : null;
-    if (cRect && cRect.width && cRect.height) {
-      x = homeHead.x - (pr.left - cRect.left);
-      y = homeHead.y - (pr.top - cRect.top);
-    } else {
-      x = homeHead.x;
-      y = homeHead.y;
-    }
-  } else {
-    x = pr.width / 2;
-    y = pr.height * 0.055;
-  }
-  if (avatarMode === '2d') {
-    const img = petEl.querySelector('.a2d-portrait');
-    if (img && img.complete && img.naturalWidth) {
-      const ir = img.getBoundingClientRect();
-      // object-fit: contain：先求实际图片内容矩形，避免把透明留白误当头顶。
-      const scale = Math.min(ir.width / img.naturalWidth, ir.height / img.naturalHeight);
-      const dw = img.naturalWidth * scale, dh = img.naturalHeight * scale;
-      const left = ir.left + (ir.width - dw) / 2;
-      const top = ir.top + (ir.height - dh) / 2;
-      x = left + dw / 2 - pr.left;
-      y = top + dh * 0.035 - pr.top;
-    }
+  let x = pr.width / 2;
+  let y = pr.height * 0.08;
+  const video = petEl.querySelector('video.a2d-video');
+  if (video && video.videoWidth && video.videoHeight) {
+    const vr = video.getBoundingClientRect();
+    // object-fit: contain：先求实际画面矩形，避免把透明留白误当头顶
+    const scale = Math.min(vr.width / video.videoWidth, vr.height / video.videoHeight);
+    const dw = video.videoWidth * scale, dh = video.videoHeight * scale;
+    const left = vr.left + (vr.width - dw) / 2;
+    const top = vr.top + (vr.height - dh) / 2;
+    x = left + dw / 2 - pr.left;
+    y = top + dh * 0.08 - pr.top;
   }
 
   x = Math.max(24, Math.min(pr.width - 24, x));
@@ -425,7 +395,6 @@ function clampPetPos(raw) {
   };
 }
 let talking = false;
-let viewTouched = false;
 let dockLock = store.get('dockLock', false);
 
 function applyLockUi() {
@@ -447,20 +416,9 @@ function applyOverlayPrefs() {
 
 // ---- 跨窗口状态同步 ----
 // 桌面版有 mainWin 和 petWin 两个独立 BrowserWindow，共享同一个 session（localStorage/IndexedDB 数据层面），
-// 但 JS 内存状态互相不可见。storage 事件只在"写 localStorage 的那个窗口之外"触发，
-// 这里统一监听所有需要跨窗口保持一致的状态键，避免主窗口换了装、悬浮窗还显示默认立绘这种分裂。
+// 但 JS 内存状态互相不可见。storage 事件只在"写 localStorage 的那个窗口之外"触发。
 function pullSharedState() {
   pullDockLock();
-  // 2D 换装：读最新 localStorage
-  const curOutfit = avatarMode === '2d' ? (pet2d?.getOutfit() || store.get('outfit2d', 'casual')) : '';
-  const wantOutfit = store.get('outfit2d', 'casual');
-  if (avatarMode === '2d' && curOutfit !== wantOutfit && pet2d) pet2d.setOutfit(wantOutfit, false);
-
-  // 头像模式：主窗口切了 2D/3D，悬浮窗也得跟着切
-  const wantAvatar = store.get('avatar', isPhoneApp ? '2d' : '3d');
-  if (wantAvatar !== avatarMode) setAvatarMode(wantAvatar);
-
-  // 背景/尺寸/透明度
   applyLook();
 }
 function pullDockLock() {
@@ -471,21 +429,9 @@ function pullDockLock() {
 }
 window.addEventListener('storage', e => {
   if (e.key === 'wwp-dockLock') pullDockLock();
-  else if (e.key === 'wwp-outfit2d') {
-    const want = store.get('outfit2d', 'casual');
-    if (avatarMode === '2d' && pet2d && pet2d.getOutfit() !== want) pet2d.setOutfit(want, false);
-  } else if (e.key === 'wwp-avatar') {
-    const want = store.get('avatar', isPhoneApp ? '2d' : '3d');
-    if (want !== avatarMode) setAvatarMode(want);
-  } else if (e.key === 'wwp-look') {
-    applyLook();
-  } else if (e.key === 'wwp-portraits2d') {
-    loadPortraits2D().then(() => {
-      const want = store.get('outfit2d', 'casual');
-      if (avatarMode === '2d' && pet2d && pet2d.getOutfit() !== want) pet2d.setOutfit(want, false);
-    });
-  }
+  else if (e.key === 'wwp-look') applyLook();
 });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pullSharedState(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pullSharedState(); });
 
 // ---------- 安卓浮窗：窗口裁剪到内容矩形，别拦桌面图标的点击 ----------
@@ -741,25 +687,16 @@ function applyLook() {
   scheduleHomeMeasure(true);
 }
 
+// Q 版大肥鱼：挂载 WebM 动作播放器（唯一形象，不再有 2D/3D 切换）
 function applyAvatarMode() {
-  const c = $('#c');
-  document.body.classList.toggle('avatar-2d', avatarMode === '2d');
-  if (avatarMode === '2d') {
-    if (!pet2d) pet2d = createAvatar2D($('#pet'));
-    const o = store.get('outfit2d', 'casual');
-    if (pet2d.getOutfit() !== o) pet2d.setOutfit(o, false);
-    pet2d.setVisible(true);
-    c.style.display = 'none';
-    pet3d?.setActive(false);
-  } else {
-    pet2d?.setVisible(false);
-    c.style.display = '';
-    pet3d?.setActive(true);
-  }
-  store.set('avatar', avatarMode);
-  homeHead.valid = false;
+  document.body.classList.add('avatar-2d');
+  if (!pet2d) pet2d = createAvatar2D($('#pet'));
+  pet2d.setVisible(true);
+  store.set('avatar', '2d');
+  scheduleHomeMeasure(true);
   setTimeout(() => { scheduleHomeMeasure(true); requestAnimationFrame(positionHomeBubble); }, 80);
 }
+
 
 function hideLoader() {
   const l = $('#loader');
@@ -768,44 +705,6 @@ function hideLoader() {
   setTimeout(() => { l.hidden = true; }, 600);
 }
 
-let loading3d = null;
-async function ensurePet3D() {
-  if (pet3d) return pet3d;
-  if (loading3d) return loading3d;
-  loading3d = (async () => {
-    const scene3d = await loadScene3d();
-    const p = await scene3d.createPet($('#c'), {
-      onHeadAnchor: a => {
-        homeHead = { ...a, valid: !!a.visible };
-        if (a.visible && bubble.classList.contains('on')) scheduleHomeBubble();
-      },
-    });
-    p.setOutfit(store.get('outfit', 'cream'));
-    p.start();
-    pet3d = p;
-    applyFraming();
-    return p;
-  })();
-  try { return await loading3d; }
-  finally { loading3d = null; }
-}
-
-function setAvatarMode(mode) {
-  avatarMode = mode === '2d' ? '2d' : '3d';
-  applyAvatarMode();
-  toast(avatarMode === '2d' ? '换成 2D 插画形象' : '换成 3D 模型');
-  // 3D 改为按需加载：从 2D 切过来时若还没初始化，这时才真正加载模型
-  if (avatarMode === '3d' && !pet3d) {
-    ensurePet3D().then(() => { applyAvatarMode(); hideLoader(); })
-      .catch(err => {
-        console.error(err);
-        avatarMode = '2d';
-        applyAvatarMode();
-        hideLoader();
-        toast('3D 没加载出来，先用 2D 形象陪你');
-      });
-  }
-}
 
 function toast(msg) {
   const el = $('#toast');
@@ -824,7 +723,7 @@ function confirmAction(desc) {
     const card = document.createElement('div');
     card.className = 'sys-confirm-card';
     const b = document.createElement('b');
-    b.textContent = '晚晚想操作你的设备';
+    b.textContent = '大肥鱼想操作你的设备';
     const p = document.createElement('p');
     p.textContent = desc;
     const row = document.createElement('div');
@@ -902,7 +801,7 @@ function knockSound() {
   } catch {}
 }
 
-// 敲三下，每下同步涟漪 + 抖动；命中时刻由 3D 侧的手臂动画给出，2D 用默认节奏
+// 敲三下，每下同步涟漪 + 抖动；命中时刻用 Q 版 knock 动作的默认节奏
 function knockOnGlass() {
   const hits = pet.knock() || [550, 820, 1090];
   hits.forEach(ms => setTimeout(() => {
@@ -949,22 +848,6 @@ function sparkle(n = 6) {
 
 // ---------- chat ----------
 const chatLog = store.get('chat', []);
-// 自定义立绘：新图二进制在 IndexedDB，localStorage 只存元数据；旧数据（src 直接是 dataURL）原样兼容
-async function loadPortraits2D() {
-  const metas = store.get('portraits2d', []);
-  for (const p of metas) {
-    if (p.src) { registerCustom2D(p); continue; }
-    if (p.srcKey) {
-      const src = await wardrobe.loadImg(p.srcKey);
-      if (src) registerCustom2D({ id: p.id, name: p.name, src, srcKey: p.srcKey });
-    }
-  }
-}
-function persistPortraits2D() {
-  store.set('portraits2d', CUSTOM2D.map(c => (c.srcKey
-    ? { id: c.id, name: c.name, srcKey: c.srcKey }
-    : { id: c.id, name: c.name, src: c.src })));
-}
 function persistChat() {
   let trimmed = 0;
   if (chatLog.length > 200) {
@@ -975,7 +858,7 @@ function persistChat() {
       const cfg = brain.getEmbeddingApi();
       const chatCategory = kb.resolveCategory('chat');
       kb.addDoc(`聊天记录-${new Date().getMonth() + 1}月${new Date().getDate()}日`,
-        old.map(m => (m.who === 'me' ? '他：' : '晚晚：') + m.text).join('\n'),
+        old.map(m => (m.who === 'me' ? '主人：' : '大肥鱼：') + m.text).join('\n'),
         cfg,
         { categoryId: chatCategory?.id || '', source: 'chat' }).catch(() => {});
     }
@@ -1283,7 +1166,7 @@ function startTelegramSync() {
   scheduleTelegramContext();
 }
 
-// 一次性提醒：不再丢给系统时钟 App，统一走晚晚自己的提醒通道
+// 一次性提醒：不再丢给系统时钟 App，统一走大肥鱼自己的提醒通道
 // （安卓由原生 AlarmManager 调度熄屏也能响，桌面由主进程调度，网页用页面定时器）
 let ONE_SHOTS = (() => {
   try {
@@ -1326,7 +1209,7 @@ function fireOneShot(o) {
   saveOneShots();
   chime();
   say(o.msg, 'happy', 8000, { tap: true });
-  notify('晚晚的提醒', o.msg, 'wanwan-one-' + o.id);
+  notify('大肥鱼的提醒', o.msg, 'wanwan-one-' + o.id);
   wakePet();
 }
 
@@ -1352,7 +1235,7 @@ let sheetOpenedAt = 0;
 let sheetHistoryPushed = false;
 let _sheetCloseTimer = null;
 let kbSession = null;
-// 换装 / 聊天页关闭时的清理钩子。closeSheet 里会读取，必须先声明，否则抛 ReferenceError 导致弹层关不掉
+// 弹层关闭时的清理钩子。closeSheet 里会读取，必须先声明，否则抛 ReferenceError 导致弹层关不掉
 let _owCleanup = null;
 let _chatCleanup = null;
 let _callRecordsCtl = null;
@@ -1492,20 +1375,9 @@ function closeSheet() {
   }, 280);
 }
 
-// ========== Tab 页面切换（QQ/微信风格，和 sheet 弹窗共存） ==========
+// ========== Tab 页面切换（旧版页面式聊天已改为 sheet，保留 mini 分支兼容） ==========
 let _currentTab = null;
 let _chatInited = false;
-let _feedFoods = [
-  { id: 'strawberry', emoji: '🍓', name: '草莓', effect: '开心' },
-  { id: 'cake',       emoji: '🍰', name: '蛋糕', effect: '撒娇' },
-  { id: 'milk',       emoji: '🥛', name: '牛奶', effect: '满足' },
-  { id: 'bread',      emoji: '🍞', name: '面包', effect: '慵懒' },
-  { id: 'matcha',     emoji: '🍵', name: '抹茶', effect: '安静' },
-  { id: 'icecream',   emoji: '🍦', name: '冰淇淋', effect: '兴奋' },
-  { id: 'apple',      emoji: '🍎', name: '苹果', effect: '微笑' },
-  { id: 'pudding',    emoji: '🍮', name: '布丁', effect: '害羞' },
-  { id: 'coffee',     emoji: '☕️', name: '咖啡', effect: '清醒' },
-];
 
 function enterTab(name) {
   // 关闭可能还开着的 sheet 弹窗
@@ -1515,8 +1387,8 @@ function enterTab(name) {
   const body = document.body;
 
   // 清除旧 tab 类 & 隐藏所有 page
-  body.classList.remove('tab-chat', 'tab-fit', 'tab-feed', 'tab-mini');
-  ['pageChat','pageFit','pageFeed','pageMini'].forEach(id => {
+  body.classList.remove('tab-chat', 'tab-mini');
+  ['pageChat', 'pageMini'].forEach(id => {
     const el = document.getElementById(id);
     if (el) { el.classList.remove('on'); el.hidden = true; }
   });
@@ -1526,7 +1398,7 @@ function enterTab(name) {
     body.classList.remove('mini-mode');
     $('#pet').classList.remove('mini');
     applyFraming();
-    host.hidden = true;
+    if (host) host.hidden = true;
     _currentTab = null;
     syncTelegramChatVisible(true);
     return;
@@ -1536,24 +1408,26 @@ function enterTab(name) {
 
   // mini tab：还原旧 mini-mode 样式，不走 page 覆盖层
   if (name === 'mini') {
-    host.hidden = true;
+    if (host) host.hidden = true;
     body.classList.add('tab-mini', 'mini-mode');
     setMini(true);
     return;
   }
 
+  // 旧页面式聊天入口已经不存在，统一走 sheet 弹窗
+  if (name === 'chat' && !$('#pageChat')) { openChat(); return; }
+
   // mini 以外的 tab
   body.classList.remove('mini-mode');
   setMini(false);
 
-  host.hidden = false;
+  if (host) host.hidden = false;
   body.classList.add('tab-' + name);
 
-  const activePage = document.getElementById({ chat:'pageChat', feed:'pageFeed' }[name]);
+  const activePage = document.getElementById(name === 'chat' ? 'pageChat' : '');
   if (activePage) { activePage.hidden = false; activePage.classList.add('on'); }
 
   if (name === 'chat') initChatPage();
-  else if (name === 'feed') initFeedPage();
   syncTelegramChatVisible(true);
 }
 
@@ -1682,7 +1556,6 @@ function _wireChatCommon() {
     { k:'file',    icon: ICON.file,    label:'文件' },
     { k:'call',    icon: ICON.phone,   label:'通话' },
     { k:'model',   icon: ICON.chip,    label:'模型' },
-    { k:'avatar',  icon: ICON.person,  label:'形象' },
     { k:'voice',   icon: ICON.speaker, label:'语音播报' },
     { k:'location',icon: ICON.location,label:'位置' },
   ].map(b => `<button type="button" data-plus="${b.k}">${b.icon}<span>${b.label}</span></button>`).join('');
@@ -1707,10 +1580,9 @@ function _wireChatCommon() {
       else if (k === 'video') addAttachments('video');
       else if (k === 'file') addAttachments('file');
       else if (k === 'call') startCallFlow();
-      else if (k === 'avatar') { setAvatarMode(avatarMode === '2d' ? '3d' : '2d'); plusLabels(); }
       else if (k === 'voice') {
         voiceOn = !voiceOn; store.set('voice', voiceOn); plusLabels();
-        toast(voiceOn ? '她会开口说话了' : '语音已关');
+        toast(voiceOn ? '大肥鱼会开口说话了' : '语音已关');
       } else if (k === 'location') {
         shareLocation();
       }
@@ -1782,123 +1654,14 @@ function _wireChatCommon() {
   net.textContent = brain.anyModelReady() ? 'AI 在线' : '本地';
 }
 
-// ---------- 投喂互动 page（轮播式） ----------
-let _feedCarouselInited = false;
-let _feedPage = 0;
-function initFeedPage() {
-  const track = $('#feedTrack');
-  const dots = $('#feedDots');
-  if (!track) return;
-
-  // 渲染食物卡片
-  track.innerHTML = _feedFoods.map(f => `
-    <button class="feed-card" data-food="${f.id}">
-      <span class="emoji">${f.emoji}</span>
-      <span class="fname">${f.name}</span>
-      <span class="feff">${f.effect}</span>
-    </button>`).join('');
-
-  // 渲染 dots（每 3 个一页）
-  const pageCount = Math.max(1, Math.ceil(_feedFoods.length / 3));
-  dots.innerHTML = Array.from({length: pageCount}, (_, i) => `<span class="${i === 0 ? 'on' : ''}"></span>`).join('');
-  _feedPage = 0;
-
-  // 绑定点击
-  track.querySelectorAll('[data-food]').forEach(btn => {
-    btn.onclick = () => _doFeed(_feedFoods.find(f => f.id === btn.dataset.food));
-  });
-
-  // 轮播逻辑（只绑一次）
-  if (!_feedCarouselInited) {
-    _feedCarouselInited = true;
-    const carousel = $('#feedCarousel');
-    let startX = 0, dragging = false, startOffset = 0;
-
-    const update = () => {
-      const pageWidth = carousel.clientWidth - 16; // 减 padding
-      const offset = -_feedPage * pageWidth;
-      track.style.transform = `translateX(${offset}px)`;
-      dots.querySelectorAll('span').forEach((d, i) => d.classList.toggle('on', i === _feedPage));
-    };
-
-    const onDown = e => {
-      dragging = true;
-      startX = (e.touches ? e.touches[0].clientX : e.clientX);
-      startOffset = parseFloat(track.style.transform.match(/-?[\d.]+/)?.[0] || 0);
-      track.style.transition = 'none';
-    };
-    const onMove = e => {
-      if (!dragging) return;
-      const cx = (e.touches ? e.touches[0].clientX : e.clientX);
-      const dx = cx - startX;
-      track.style.transform = `translateX(${startOffset + dx}px)`;
-    };
-    const onUp = () => {
-      if (!dragging) return;
-      dragging = false;
-      track.style.transition = '';
-      const width = carousel.clientWidth - 16;
-      const dx = parseFloat(track.style.transform.match(/-?[\d.]+/)?.[0] || 0) - startOffset;
-      // 滑动距离 > 30px 算翻页
-      let dir = 0;
-      if (dx > 30) dir = -1;         // 向右滑 → 上一页
-      else if (dx < -30) dir = 1;    // 向左滑 → 下一页
-      _feedPage = Math.max(0, Math.min(_feedPage + dir, Math.ceil(_feedFoods.length / 3) - 1));
-      update();
-    };
-
-    carousel.addEventListener('touchstart', onDown, { passive: true });
-    carousel.addEventListener('touchmove', onMove, { passive: true });
-    carousel.addEventListener('touchend', onUp);
-    carousel.addEventListener('mousedown', onDown);
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-
-    dots.addEventListener('click', e => {
-      const idx = [...dots.children].indexOf(e.target);
-      if (idx >= 0) { _feedPage = idx; update(); }
-    });
-  }
-}
-
-function _doFeed(food, historyKey) {
-  // 复用原来的 feed 基础动作 + 新台词
-  const lines = {
-    strawberry: '草莓！是我最爱的…嗯，很甜。',
-    cake:       '哇…你还记不记得我喜欢这个？',
-    milk:       '喝一口就暖起来了～',
-    bread:      '软软的，像晒过的被子。',
-    matcha:     '安静一会儿，配这个刚好。',
-    icecream:   '呀！虽然冬天有点冷…但想吃嘛！',
-    apple:      '咔嚓咔嚓，健康又好吃。',
-    pudding:    '嗯…滑滑的。你要不要也来一口？',
-    coffee:     '谢谢，这样下午画画就不困了。',
-  };
-  say(lines[food.id] || '谢谢～', food.effect === '兴奋' ? 'happy' : food.effect === '害羞' ? 'shy' : 'calm', 5000, { tap: true });
-  // fxSpark 未定义，跳过（原代码有此函数）
-  toast(`喂了 ${food.name} 🍽️`);
-
-  // 记入今日历史
-  const h = store.get(historyKey, []);
-  const now = new Date();
-  const t = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
-  h.unshift({ t, emoji: food.emoji, name: food.name, effect: food.effect });
-  store.set(historyKey, h.slice(0, 10));
-}
-
 // mini tab 走 setMini(true) 旧逻辑，不再用 page 覆盖层
 
 
-// ---------- AI 自主换装/换场景：聊天内预览确认 ----------
-let pendingProposal = null;      // { kind, id, name, src, srcKey, at }
+// ---------- AI 自主换场景：聊天内预览确认 ----------
+let pendingProposal = null;      // { kind:'scene', id, name, src, srcKey, at }
 let proposalResolve = null;      // 工具调用 await 用户点击
 const rejectedLooks = new Set(); // 本会话被拒的候选，不再重推
 const PROPOSE_INTRO = {
-  outfit: [
-    '你看这件！我逛街看到的，心动得不行。喜欢的话我就换上～',
-    '逛到一件新裙子，第一时间就想穿给你看。怎么样？',
-    '给你看样东西～这件我挑了好久，你说好看我就穿上。',
-  ],
   scene: [
     '我想把房间重新布置一下，你看这个背景怎么样？喜欢我就换。',
     '看这张图，感觉特别适合咱们现在聊天的心情。换这个背景好不好？',
@@ -1906,34 +1669,29 @@ const PROPOSE_INTRO = {
   ],
 };
 const PROPOSE_ACCEPT = {
-  outfit: ['就知道你会喜欢这件！我去换啦～', '嘿嘿，马上穿上给你看。', '那我不客气了，这就换上！'],
   scene: ['好嘞，房间马上变成这样～', '换啦换啦，喜欢的话以后常来这边坐。', '我就知道你会答应，好看吧！'],
 };
 const PROPOSE_DENY = {
-  outfit: ['好吧，那我再逛逛，看到合适的再来问你。', '那先收起来，等你想看我穿的时候说一声。', '也对，衣柜里还有好多没穿呢。'],
   scene: ['好，那先不换，这张我留着下次再提。', '嗯，听你的，还是现在的房间舒服。', '行，那这张我先存着。'],
 };
-// 她主动逛街换好之后，回来"炫耀"的文案（自发路径不需要确认）
+// 主动换好场景之后，回来"炫耀"的文案（自发路径不需要确认）
 const AUTO_LOOK_LINES = {
-  outfit: ['我今天偷偷换了身新裙子好看吗？逛街看到就忍不住买下来了～', '铛铛！新造型！逛街看到的时候就想着一定要穿给你看。', '我换上新买的衣服啦，转一圈给你看——好看就多夸我两句。'],
   scene: ['我把房间重新布置了一下，喜欢吗？逛街看到这张图就觉得特别适合我们。', '新背景好看吧！我偷偷换的，不喜欢你说一声我再换回来。', '你看你看，房间换了个新样子，是不是顺眼多了？'],
 };
 const pickLine = (pool, key) => { const r = life.pickFresh(pool, key); return typeof r === 'string' ? r : (r && r.t) || pool[0]; };
 
-// 找一张新图：在线包 → 网上图库搜图 → 文生图兜底。返回 {id,name,src} 或 {error}
+// 找一张新场景图：在线包 → 网上图库搜图 → 文生图兜底。返回 {id,name,src} 或 {error}
 async function findLookItem(kind, hint) {
-  const taken = kind === 'outfit'
-    ? new Set([...CUSTOM2D.map(c => c.id), ...OUTFITS2D.map(o => o.id)])
-    : new Set();
-  const rejected = new Set([...rejectedLooks].filter(r => r.startsWith(kind + ':')).map(r => r.slice(kind.length + 1)));
+  const sceneKind = 'scene';
+  const rejected = new Set([...rejectedLooks].filter(r => r.startsWith(sceneKind + ':')).map(r => r.slice(sceneKind.length + 1)));
   let packErr = '';
   try {
     const pack = await wardrobe.getPack();
     if (pack) {
-      const cands = wardrobe.pickCandidates(kind, pack, new Set([...taken, ...rejected]));
+      const cands = wardrobe.pickCandidates(sceneKind, pack, rejected);
       for (const c of cands.slice(0, 3)) {
         try {
-          const src = await wardrobe.urlToDataURL(c.url, kind === 'outfit' ? 768 : 1600, kind === 'outfit' ? 0.8 : 0.85);
+          const src = await wardrobe.urlToDataURL(c.url, 1600, 0.85);
           return { id: c.id, name: c.name, src };
         } catch {}
       }
@@ -1943,13 +1701,13 @@ async function findLookItem(kind, hint) {
   // 在线图库搜图：免配置，随时可用。webSeen 记录用过的图 id，避免重复推同一张
   const webSeen = new Set(store.get('webSeen', []));
   try {
-    const cands = (await wardrobe.searchWeb(kind, hint) || [])
-      .filter(c => !taken.has(c.id) && !rejected.has(c.id) && !webSeen.has(c.id));
+    const cands = (await wardrobe.searchWeb(sceneKind, hint) || [])
+      .filter(c => !rejected.has(c.id) && !webSeen.has(c.id));
     let webDown = 0;
     for (const c of cands.slice(0, 3)) {
       if (webDown) await new Promise(r => setTimeout(r, 1200)); // 下载也限速，隔一下再试
       try {
-        const src = await wardrobe.urlToDataURL(c.url, kind === 'outfit' ? 768 : 1600, kind === 'outfit' ? 0.8 : 0.85);
+        const src = await wardrobe.urlToDataURL(c.url, 1600, 0.85);
         webSeen.add(c.id);
         store.set('webSeen', [...webSeen].slice(-200));
         return { id: c.id, name: c.name, src, from: 'web' };
@@ -1961,8 +1719,8 @@ async function findLookItem(kind, hint) {
     return { error: packErr || 'no-image', note: '网上图库没找到合适的新图，在线包也没有可下的' };
   }
   try {
-    const src = await wardrobe.generateImage(kind, hint);
-    return { id: 'gen-' + Date.now().toString(36), name: hint || (kind === 'outfit' ? '新衣服' : '新场景'), src };
+    const src = await wardrobe.generateImage(sceneKind, hint);
+    return { id: 'gen-' + Date.now().toString(36), name: hint || '新场景', src };
   } catch (e) {
     const m = String(e && e.message || e);
     return { error: m.includes('no-image') ? 'no-image-api' : 'gen-failed', note: '文生图接口调用失败' };
@@ -1970,19 +1728,20 @@ async function findLookItem(kind, hint) {
 }
 
 async function proposeLook(kind, item) {
+  const sceneKind = 'scene';
   if (pendingProposal) return { ok: false, error: 'proposal-busy', note: '刚才那个提案还在等用户确认' };
-  const key = kind + '-' + item.id;
+  const key = sceneKind + '-' + item.id;
   let srcKey = '';
   try { await wardrobe.saveImg(key, item.src); srcKey = key; } catch {}
   const thumb = await wardrobe.thumbOf(item.src).catch(() => '');
-  pendingProposal = { kind, id: item.id, name: item.name, src: item.src, srcKey, at: Date.now() };
-  store.set('proposal', { kind, id: item.id, name: item.name, srcKey, at: pendingProposal.at });
-  const text = pickLine(PROPOSE_INTRO[kind], 'prop:' + kind);
-  addMsg(text, 'her', true, [{ kind: 'image', name: item.name, thumb, srcKey, proposeId: item.id, proposeKind: kind }]);
+  pendingProposal = { kind: sceneKind, id: item.id, name: item.name, src: item.src, srcKey, at: Date.now() };
+  store.set('proposal', { kind: sceneKind, id: item.id, name: item.name, srcKey, at: pendingProposal.at });
+  const text = pickLine(PROPOSE_INTRO[sceneKind], 'prop:' + sceneKind);
+  addMsg(text, 'her', true, [{ kind: 'image', name: item.name, thumb, srcKey, proposeId: item.id, proposeKind: sceneKind }]);
   const chatOpen = !!document.querySelector('.chat-sheet');
   if (!chatOpen) {
     say('你看下聊天，我给你看样东西～', 'shy', 5000, { tap: true });
-    notify('晚晚', text);
+    notify('大肥鱼', text);
   }
   return new Promise(resolve => {
     proposalResolve = resolve;
@@ -1994,21 +1753,14 @@ async function proposeLook(kind, item) {
   });
 }
 
-// 直接采纳一张新图（入库 + 换上/换背景），自发路径和确认后的应用共用
+// 直接采纳一张新图（入库 + 换背景），自发路径和确认后的应用共用
 async function adoptLook(kind, item) {
-  const key = kind + '-' + item.id;
+  const key = 'scene-' + item.id;
   let srcKey = '';
   try { await wardrobe.saveImg(key, item.src); srcKey = key; } catch {}
-  const p = { kind, id: item.id, name: item.name, src: item.src, srcKey };
-  if (kind === 'outfit') await applyProposalOutfit(p);
-  else await applyProposalScene(p);
+  const p = { kind: 'scene', id: item.id, name: item.name, src: item.src, srcKey };
+  await applyProposalScene(p);
   return p;
-}
-async function applyProposalOutfit(p) {
-  registerCustom2D({ id: p.id, name: p.name, src: p.src, srcKey: p.srcKey });
-  persistPortraits2D();
-  if (avatarMode === '2d') { store.set('outfit2d', p.id); pet2d?.setOutfit(p.id, true); }
-  else toast('已放进她的衣柜，切到 2D 形象就能看到');
 }
 async function applyProposalScene(p) {
   const tint = await wardrobe.tintOf(p.src).catch(() => '');
@@ -2024,9 +1776,9 @@ async function resolveProposal(accept) {
   store.set('proposal', null);
   const done = proposalResolve; proposalResolve = null;
   if (!accept) {
-    rejectedLooks.add(p.kind + ':' + p.id);
+    rejectedLooks.add('scene:' + p.id);
     if (p.srcKey) wardrobe.delImg(p.srcKey).catch(() => {});
-    const line = pickLine(PROPOSE_DENY[p.kind], 'propd:' + p.kind);
+    const line = pickLine(PROPOSE_DENY.scene, 'propd:scene');
     addMsg(line, 'her');
     say(line, 'pout', 5000, { tap: true });
     if (done) done({ ok: false, error: 'user-denied', note: '用户拒绝了这次提案，不要重试、不要换说法再推' });
@@ -2034,14 +1786,12 @@ async function resolveProposal(accept) {
   }
   if (!p.src && p.srcKey) p.src = await wardrobe.loadImg(p.srcKey);
   if (!p.src) { toast('这张图丢了，换不了'); if (done) done({ ok: false, error: 'image-lost' }); return; }
-  try {
-    if (p.kind === 'outfit') await applyProposalOutfit(p);
-    else await applyProposalScene(p);
-  } catch { toast('这个图应用失败了'); }
-  const line = pickLine(PROPOSE_ACCEPT[p.kind], 'propa:' + p.kind);
+  try { await applyProposalScene(p); }
+  catch { toast('这个图应用失败了'); }
+  const line = pickLine(PROPOSE_ACCEPT.scene, 'propa:scene');
   addMsg(line, 'her');
   say(line, 'happy', 5000, { tap: true });
-  if (done) done({ ok: true, worn: p.name, note: p.kind === 'outfit' ? '用户确认换上了新衣服' : '用户确认换上了新背景' });
+  if (done) done({ ok: true, applied: p.name, note: '用户确认换上了新背景' });
 }
 
 // ---------- 预览文本文件（点击 att-chip 时触发） ----------
@@ -2301,7 +2051,7 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     qb.className = 'quote-bubble';
     const qwho = document.createElement('div');
     qwho.className = 'qb-who';
-    qwho.textContent = (quote.who === 'me' ? '你' : '晚晚') + ' 引用';
+    qwho.textContent = (quote.who === 'me' ? '你' : '大肥鱼') + ' 引用';
     const qtxt = document.createElement('div');
     qtxt.className = 'qb-text';
     qtxt.textContent = quote.text.length > 80 ? quote.text.slice(0, 80) + '…' : quote.text;
@@ -2345,7 +2095,7 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
         const chip = document.createElement('span');
         chip.className = 'att-chip';
         chip.textContent = a.name;
-        // 晚晚生成的文件（有 text 内容）：点击弹预览面板（可预览/编辑/保存）
+        // 大肥鱼生成的文件（有 text 内容）：点击弹预览面板（可预览/编辑/保存）
         if (a.kind === 'file' && a.text) {
           chip.classList.add('att-chip-save');
           chip.title = '点击预览文件内容';
@@ -2369,7 +2119,7 @@ function addMsg(text, who = 'her', record = true, atts = null, opts = {}) {
     row.className = 'propose-actions';
     const yes = document.createElement('button');
     yes.className = 'primary';
-    yes.textContent = proposeAtt.proposeKind === 'scene' ? '换这个背景' : '换上';
+    yes.textContent = '换这个背景';
     const no = document.createElement('button');
     no.className = 'ghost';
     no.textContent = '先不要';
@@ -2531,7 +2281,7 @@ function renderQuoteBar() {
     <div class="qb-left">
       <span class="qb-line"></span>
       <div class="qb-main">
-        <b>${_pendingQuote.who === 'me' ? '你' : '晚晚'} 引用</b>
+        <b>${_pendingQuote.who === 'me' ? '你' : '大肥鱼'} 引用</b>
         <span>${esc(txt)}</span>
       </div>
     </div>
@@ -2699,7 +2449,7 @@ function playVoiceBubble(b, voice, text) {
 async function sendVoiceMsg(text, notify = false, msgOpts = {}) {
   const r = await nvoice.synthesize(text);
   addMsg(text, 'her', true, null, { ...msgOpts, voice: { ms: r.durationMs, path: r.path } });
-  if (notify) nvoice.notifyVoice('晚晚', text, r.path, r.durationMs);
+  if (notify) nvoice.notifyVoice('大肥鱼', text, r.path, r.durationMs);
   return r;
 }
 
@@ -2937,10 +2687,10 @@ async function openMediaSheet() {
 // —— 写/改游戏的阶段进度（由 brain.chat 的 onProgress 驱动）——
 let gameStage = null; // null 表示不在写游戏；否则是 think|write|verify|repair|done
 const GAME_STAGE_TEXT = {
-  think: '晚晚正在想怎么改…',
-  write: '晚晚正在写游戏代码…',
-  verify: '晚晚在检查游戏能不能跑起来…',
-  repair: '没跑通，晚晚正在改…',
+  think: '大肥鱼正在想怎么改…',
+  write: '大肥鱼正在写游戏代码…',
+  verify: '大肥鱼在检查游戏能不能跑起来…',
+  repair: '没跑通，大肥鱼正在改…',
   done: '写好啦！',
 };
 function setGameStage(stage, meta = {}) {
@@ -2948,7 +2698,7 @@ function setGameStage(stage, meta = {}) {
   const el = $('#typing');
   if (!el) return;
   const span = el.querySelector('span');
-  if (span) span.textContent = gameStage ? (GAME_STAGE_TEXT[gameStage] || '晚晚正在写游戏…') : '晚晚正在输入';
+  if (span) span.textContent = gameStage ? (GAME_STAGE_TEXT[gameStage] || '大肥鱼正在写游戏…') : '大肥鱼正在输入';
   el.classList.toggle('is-game', !!gameStage);
   // 阶段变化时也确保 typing 显示（localChatBusy 此时应为 true）
   if (gameStage) el.classList.add('on');
@@ -2958,7 +2708,7 @@ function clearGameStage() {
   const el = $('#typing');
   if (el) {
     const span = el.querySelector('span');
-    if (span) span.textContent = '晚晚正在输入';
+    if (span) span.textContent = '大肥鱼正在输入';
     el.classList.remove('is-game');
   }
 }
@@ -3073,18 +2823,18 @@ async function addPhoto() {
 }
 
 function openChat() {
-  openSheet('林晚', `
+  openSheet('大肥鱼', `
     <div class="chat">
       <div class="chat-bar">
         <span class="chat-net" id="chatNet">${brain.anyModelReady() ? 'AI 在线' : '本地'}</span>
       </div>
       <div class="model-picker" id="modelPicker" hidden></div>
       <div class="chat-scroll" id="chatScroll"></div>
-      <div class="typing" id="typing"><i></i><i></i><i></i><span>晚晚正在输入</span></div>
+      <div class="typing" id="typing"><i></i><i></i><i></i><span>大肥鱼正在输入</span></div>
       <div class="att-preview" id="attPreview" hidden></div>
       <form class="composer" id="composer">
         <button type="button" class="comp-ico" id="voiceModeBtn" aria-label="语音输入">${ICON.mic}</button>
-        <textarea id="chatInput" placeholder="和晚晚说点什么…" rows="1" enterkeyhint="send"></textarea>
+        <textarea id="chatInput" placeholder="和大肥鱼说点什么…" rows="1" enterkeyhint="send"></textarea>
         <button type="button" class="talk-hold" id="talkHoldBtn" hidden>按住 说话</button>
         <button type="button" class="comp-ico" id="emojiBtn" aria-label="表情">${ICON.smile}</button>
         <button type="button" class="comp-ico" id="plusBtn" aria-label="更多功能">${ICON.plus}</button>
@@ -3441,43 +3191,38 @@ window.__wanwanTick = async () => {
     if (r < 0.45) {
       // 语音（需要 TTS ready）
       if (isCap && st.ttsReady) {
-        const msg = await brain.proactiveChat('想他了，发条语音');
+        const msg = await brain.proactiveChat('想主人了，发条语音');
         if (msg) {
-          sendVoiceMsg(msg.t, true).catch(() => { nativeBridge.notify('晚晚', msg.t); });
+          sendVoiceMsg(msg.t, true).catch(() => { nativeBridge.notify('大肥鱼', msg.t); });
           pet && pet.setExpression(msg.e, 4000);
         }
       } else {
-        const msg = await brain.proactiveChat('想他了，发条语音');
-        if (msg) { nativeBridge && nativeBridge.notify('晚晚', msg.t); addMsg(msg.t, 'her'); }
+        const msg = await brain.proactiveChat('想主人了，发条语音');
+        if (msg) { nativeBridge && nativeBridge.notify('大肥鱼', msg.t); addMsg(msg.t, 'her'); }
       }
     } else if (r < 0.75) {
-      // 自拍（需要 3D + savePhoto）
-      if (isCap && st.ttsReady && avatarMode === '3d' && pet3d && pet3d.snapshot) {
-        const shot = pet3d.snapshot();
-        const msg = await brain.proactiveChat('拍了张自拍发给他');
-        if (msg && shot) {
-          const saved = nvoice.savePhoto(shot);
-          if (saved.ok) nvoice.notifyPicture('晚晚', msg.t, saved.path);
-          addMsg(msg.t, 'her', true, null, { photo: shot });
-        } else if (msg) {
-          nativeBridge.notify('晚晚', msg.t); addMsg(msg.t, 'her');
-        }
-      } else {
-        const msg = await brain.proactiveChat('拍了张自拍发给他');
-        if (msg) { nativeBridge && nativeBridge.notify('晚晚', msg.t); addMsg(msg.t, 'her'); }
+      // 自拍（从 Q 版动画抽一帧，需要 savePhoto）
+      const shot = pet2d?.snapshot?.();
+      const msg = await brain.proactiveChat('拍张 Q 版自拍发给主人');
+      if (isCap && st.ttsReady && msg && shot) {
+        const saved = nvoice.savePhoto(shot);
+        if (saved.ok) nvoice.notifyPicture('大肥鱼', msg.t, saved.path);
+        addMsg(msg.t, 'her', true, null, { photo: shot });
+      } else if (msg) {
+        nativeBridge && nativeBridge.notify('大肥鱼', msg.t); addMsg(msg.t, 'her');
       }
     } else if (r < 0.85) {
       // 纯文字通知（全平台都能发）
-      const msg = await brain.proactiveChat('随口关心他一下');
-      if (msg) { nativeBridge && nativeBridge.notify('晚晚', msg.t); addMsg(msg.t, 'her'); }
+      const msg = await brain.proactiveChat('随口关心主人一下');
+      if (msg) { nativeBridge && nativeBridge.notify('大肥鱼', msg.t); addMsg(msg.t, 'her'); }
     } else if (r < 0.92) {
       // 文件：写一段文字保存成 txt
-      const msg = await brain.proactiveChat('写一段想要保存成 txt 发给他的文字，可以是情书、清单、日记或者随便一段心里话，控制在 150 字以内');
-      const content = (msg && msg.t) || '想你了，写了这段话给你，存着慢慢看~';
+      const msg = await brain.proactiveChat('写一段想要保存成 txt 发给主人的文字，可以是撒娇清单、碎碎念或者随便一段心里话，控制在 150 字以内');
+      const content = (msg && msg.t) || '主人，我把想说的话写下来了，存着慢慢看~';
       const now = new Date();
-      const fname = `晚晚给你的_${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}.txt`;
+      const fname = `大肥鱼给你的_${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}.txt`;
       addMsg(content, 'her', true, [{ kind: 'file', name: fname, text: content }]);
-      nativeBridge && nativeBridge.notify(`晚晚 · ${fname}`, content);
+      nativeBridge && nativeBridge.notify(`大肥鱼 · ${fname}`, content);
     } else {
       // 打电话（需要 ASR ready + 6 小时间隔）
       const lastCall = store.get('lastCallAt', 0);
@@ -3486,8 +3231,8 @@ window.__wanwanTick = async () => {
         if (cfg && nvoice.incomingCall(cfg).ok) store.set('lastCallAt', Date.now());
       } else if (!isCap || !st || !st.asrReady) {
         // ASR 没 ready → 降级成"想打给你"的文字
-        const msg = await brain.proactiveChat('想打个电话给他，但现在不太方便，发句话说一下吧');
-        if (msg) { nativeBridge && nativeBridge.notify('晚晚', msg.t); addMsg(msg.t, 'her'); }
+        const msg = await brain.proactiveChat('想给主人打个电话，但现在不太方便，发句话说一下吧');
+        if (msg) { nativeBridge && nativeBridge.notify('大肥鱼', msg.t); addMsg(msg.t, 'her'); }
       }
     }
   } catch (e) { console.error('[tick] err', e); }
@@ -3507,8 +3252,6 @@ async function sendToHer(text, atts = []) {
   const learned = skillCommand?.skill ? 0 : brain.learnFromUser(text);
   const lr = skillCommand?.skill ? null : localCommand(text, {
     hasAtts: atts.length > 0,
-    openOutfits: () => setTimeout(openOutfits, 400),
-    openFeed: () => setTimeout(feed, 400),
     setMini: on => setMini(!!on),
     setReminder: r => scheduleLocalReminder(r),
     addDaily: r => addDailyReminder(r),
@@ -3561,7 +3304,7 @@ async function sendToHer(text, atts = []) {
   if (gameWriteActivity) {
     const failed = !!(r && r.gameFailed) || (!gameDoneSeen && !!(r && (r.modelError || r.errorCode)));
     try {
-      notify('晚晚 · 写游戏', failed
+      notify('大肥鱼 · 写游戏', failed
         ? '这次没跑通，我把没通过的版本丢掉了，柜子里原来的还在~'
         : '游戏写好啦，去柜子里点开玩玩看~', 'wanwan-game');
     } catch {}
@@ -3581,192 +3324,12 @@ async function sendToHer(text, atts = []) {
   }
   pop();
   if (r.truncated) toast('本地模型回复被截断；请调大 PocketPal 上下文/输出上限，或减少历史消息');
-  if (learned) toast('她记住了 ' + learned + ' 件关于你的事');
+  if (learned) toast('大肥鱼记住了 ' + learned + ' 件关于你的事');
   if (!skillCommand?.skill) brain.learnFromChat(chatLog).then(n => {
-    if (n) toast('她记住了 ' + n + ' 件关于你的事');
+    if (n) toast('大肥鱼记住了 ' + n + ' 件关于你的事');
     syncNativePersona();
   });
-  if (r.act === 'outfits') setTimeout(openOutfits, 600);
   if (r.act === 'schedule') setTimeout(openSchedule, 600);
-}
-
-// ---------- outfits ----------
-// ---------- 换装：横向可滚动卡片 + CSS scroll-snap，一张卡点一次就穿上 ----------
-function _openOutfitStrip({ items, currentId, renderCard, onPick }) {
-  if (_owCleanup) { _owCleanup(); _owCleanup = null; }
-  const startIndex = Math.max(0, items.findIndex(o => o.id === currentId));
-  const hint = DESKTOP_APP ? '拖动 / 滚轮 / 箭头浏览，点一下就穿上' : '左右滑动浏览，点一下就穿上';
-  openSheet('换装', `
-    <div class="ow-strip">
-      <div class="ow-head">
-        <p class="ow-hint">${hint}</p>
-        <div class="ow-nav">
-          <button class="ow-nav-btn" id="owPrev" type="button" aria-label="上一件">‹</button>
-          <button class="ow-nav-btn" id="owNext" type="button" aria-label="下一件">›</button>
-        </div>
-      </div>
-      <div class="ow-scroll" id="owScroll">
-        ${items.map((o, i) => renderCard(o, o.id === currentId)).join('')}
-      </div>
-      <div class="ow-dots" id="owDots">${items.map((_, i) => `<i data-i="${i}"></i>`).join('')}</div>
-    </div>
-  `, 'outfit-sheet');
-  document.body.classList.add('ow-open');
-
-  const scroll = $('#owScroll');
-  const cards = [...scroll.children];
-  const dotEls = [...$('#owDots').children];
-  const cardW = () => cards[0]?.getBoundingClientRect().width || 160;
-  const step = () => cardW() + 12;
-  const clampIdx = i => Math.max(0, Math.min(cards.length - 1, i));
-  const goTo = (i, smooth = true) => scroll.scrollTo({ left: clampIdx(i) * step(), behavior: smooth ? 'smooth' : 'auto' });
-
-  // 滚到当前穿着的那张
-  requestAnimationFrame(() => goTo(startIndex, false));
-
-  // 点卡片 → 直接穿上（不管当前位置，一次点一次生效）
-  cards.forEach((card, i) => {
-    card.addEventListener('click', () => {
-      onPick(items[i]);
-      cards.forEach((c, j) => c.classList.toggle('wearing', j === i));
-      goTo(i);
-    });
-  });
-  // 点 dot → 滚动到对应位置（只浏览，不换装）
-  dotEls.forEach((d, i) => d.addEventListener('click', () => goTo(i)));
-
-  // 滚动时更新 dot 高亮（scroll-snap 吸附后会停在某张卡）
-  scroll.addEventListener('scroll', () => {
-    const idx = Math.round(scroll.scrollLeft / step());
-    dotEls.forEach((d, j) => d.classList.toggle('on', j === idx));
-  }, { passive: true });
-
-  // ---- 桌面端补充：鼠标按住拖动 / 滚轮翻页 / 左右箭头 ----
-  // 触摸端继续走原生 overflow-x + scroll-snap，这里只接管鼠标与触控板
-  let dragging = false, startX = 0, startLeft = 0, moved = false, wheelAcc = 0;
-  const onClickCapture = (e) => {
-    if (!moved) return;
-    e.preventDefault(); e.stopPropagation();  // 拖拽结束时合成的 click 不能触发换装
-    moved = false;
-  };
-  const onPointerDown = (e) => {
-    if (e.pointerType === 'touch' || e.button !== 0) return;
-    dragging = true; moved = false;
-    startX = e.clientX; startLeft = scroll.scrollLeft;
-    scroll.style.scrollSnapType = 'none';  // mandatory 吸附会打断手动设 scrollLeft
-    // 单击路径完全不碰 ow-dragging / setPointerCapture：
-    // down 阶段就加类会让卡片立刻失去 pointer-events，浏览器把 click 改投到滚动容器，
-    // 卡片上的"点一下就穿上"监听器永远收不到（电脑端换装失效的根因）。
-    // 两个动作都推迟到真正开始拖动（moved）时才做，单击时卡片始终可点击。
-  };
-  const onPointerMove = (e) => {
-    if (!dragging) return;
-    const dx = e.clientX - startX;
-    if (!moved && Math.abs(dx) > 4) {
-      moved = true;
-      scroll.classList.add('ow-dragging');
-      try { scroll.setPointerCapture(e.pointerId); } catch {}
-    }
-    if (moved) { e.preventDefault(); scroll.scrollLeft = startLeft - dx; }
-  };
-  const onPointerUp = (e) => {
-    if (!dragging) return;
-    dragging = false;
-    try { scroll.releasePointerCapture(e.pointerId); } catch {}
-    scroll.classList.remove('ow-dragging');
-    scroll.style.scrollSnapType = '';
-    if (moved) {
-      goTo(Math.round(scroll.scrollLeft / step()));
-      setTimeout(() => { moved = false; }, 0);  // 保留到本次 click 派发结束
-    }
-  };
-  const onWheel = (e) => {
-    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;  // 横向滚轮交给原生
-    wheelAcc += e.deltaY;
-    if (Math.abs(wheelAcc) < 24) return;  // 触控板细碎滚动不误翻
-    const dir = wheelAcc > 0 ? 1 : -1;
-    wheelAcc = 0;
-    goTo(Math.round(scroll.scrollLeft / step()) + dir);
-    e.preventDefault();
-  };
-  scroll.addEventListener('pointerdown', onPointerDown);
-  scroll.addEventListener('pointermove', onPointerMove);
-  scroll.addEventListener('pointerup', onPointerUp);
-  scroll.addEventListener('pointercancel', onPointerUp);
-  scroll.addEventListener('wheel', onWheel, { passive: false });
-  scroll.addEventListener('click', onClickCapture, true);
-  $('#owPrev')?.addEventListener('click', () => goTo(Math.round(scroll.scrollLeft / step()) - 1));
-  $('#owNext')?.addEventListener('click', () => goTo(Math.round(scroll.scrollLeft / step()) + 1));
-  _owCleanup = () => {
-    scroll.removeEventListener('pointerdown', onPointerDown);
-    scroll.removeEventListener('pointermove', onPointerMove);
-    scroll.removeEventListener('pointerup', onPointerUp);
-    scroll.removeEventListener('pointercancel', onPointerUp);
-    scroll.removeEventListener('wheel', onWheel);
-    scroll.removeEventListener('click', onClickCapture, true);
-    try { scroll.style.scrollSnapType = ''; } catch {}
-  };
-}
-
-function openOutfits() {
-  if (avatarMode === '2d') { openOutfits2D(); return; }
-  const current = store.get('outfit', 'cream');
-  const items = Object.entries(OUT_TINTS).map(([id, o]) => ({ id, name: o.name, color: o.color }));
-  _openOutfitStrip({
-    items, currentId: current,
-    renderCard: (o, wearing) => `
-      <button class="ow-card ${wearing ? 'wearing' : ''}" type="button">
-        <span class="ow-swatch" style="--c:${o.color}"></span>
-        <span class="ow-name">${o.name}</span>
-        <span class="ow-badge">穿着中</span>
-      </button>`,
-    onPick: o => {
-      if (!setOutfit(o.id)) return;
-      const lines = {
-        cream: '这件软软的，像刚晒过太阳。',
-        sakura: '粉色…会不会太甜了？',
-        mist: '蓝色安静一点，画画的时候穿刚好。',
-        lavender: '紫色少见吧？我今天想特别一点。',
-        suit: '墨色这件是见甲方才穿的。今天？今天只想穿给你看。',
-      };
-      say(lines[o.id] || '换好了。', o.id === 'suit' ? 'shy' : 'happy', 5200, { tap: true });
-      pop();
-      closeSheet();
-    },
-  });
-}
-
-function openOutfits2D() {
-  const current = store.get('outfit2d', 'casual');
-  const all2d = OUTFITS2D.concat(CUSTOM2D.map(c => ({ id: c.id, name: c.name, tag: '自定义', src: c.src })));
-  _openOutfitStrip({
-    items: all2d, currentId: current,
-    renderCard: (o, wearing) => `
-      <button class="ow-card ${wearing ? 'wearing' : ''}" type="button">
-        <img class="ow-thumb" src="${o.src || `assets2d/${o.id}.webp`}" alt="${o.name}" draggable="false">
-        <span class="ow-name">${o.name} · ${o.tag}</span>
-        <span class="ow-badge">穿着中</span>
-      </button>`,
-    onPick: o => {
-      store.set('outfit2d', o.id);
-      pet2d?.setOutfit(o.id);
-      toast(`换好了 · ${o.name}`);
-      say(`换好了，${o.name}。喜欢吗？`, 'shy', 5200, { tap: true });
-      pop();
-      closeSheet();
-    },
-  });
-}
-
-function setOutfit(id) {
-  if (avatarMode === '3d' && pet3d && !pet3d.supportsOutfitTint) {
-    toast('这个模型是整套服装，暂不支持换色；可在模型库切回晚晚');
-    return false;
-  }
-  store.set('outfit', id);
-  pet?.setOutfit(id);
-  toast(`换好了 · ${OUT_TINTS[id].name}`);
-  return true;
 }
 
 // ---------- schedule ----------
@@ -3814,7 +3377,7 @@ function openSchedule() {
         <input type="time" id="sfTime" class="sf-time" value="12:00">
         <input type="text" id="sfTitle" class="sf-title" maxlength="10" placeholder="标题（如：喝水）">
       </div>
-      <input type="text" id="sfLine" class="sf-line" maxlength="60" placeholder="到点她想对你说的话（可留空）">
+      <input type="text" id="sfLine" class="sf-line" maxlength="60" placeholder="到点大肥鱼想对主人说的话（可留空）">
       <div class="sf-row">
         <label class="sf-label" for="sfAction">联系方式</label>
         <select id="sfAction" class="sf-action">
@@ -4063,7 +3626,7 @@ function openSchedule() {
         try { nativeBridge.openNotificationSettings(); } catch {}
         return;
       }
-      return toast('这个版本没有通知桥，用系统设置检查晚晚的通知权限');
+      return toast('这个版本没有通知桥，用系统设置检查大肥鱼的通知权限');
     }
     if (!('Notification' in window)) return toast('这个浏览器不支持系统通知');
     try {
@@ -4146,12 +3709,12 @@ async function fireReminder(r, test = false) {
     return;
   }
 
-  // --- call: 她打电话过来（仅安卓） ---
+  // --- call: 大肥鱼打电话过来（仅安卓） ---
   if (action === 'call') {
     if (isCapApp && nvoice.voiceStatus().asrReady) {
       const cfg = brain.getCallConfig();
       if (cfg && nvoice.incomingCall(cfg).ok) {
-        notify('晚晚来电话啦', '喂？你在忙吗？', 'wanwan-call-' + r.key);
+        notify('大肥鱼来电话啦', '主人，在忙吗？', 'wanwan-call-' + r.key);
         if (soundOn && 'vibrate' in navigator) navigator.vibrate?.([200, 100, 200, 100, 200]);
         if (test) toast('已弹出来电界面');
         return;
@@ -4160,22 +3723,20 @@ async function fireReminder(r, test = false) {
     // 桌面/条件不满足 → 退化为 text-only
   }
 
-  // --- photo: 发张自拍（仅安卓有 BigPicture 通知；桌面退化 text-only） ---
-  if (action === 'photo' && isCapApp) {
-    if (avatarMode === '3d' && pet3d && pet3d.snapshot && nvoice.nativeVoiceAvailable()) {
-      const shot = pet3d.snapshot();
-      if (shot) {
-        const msg = await brain.proactiveChat(r.line ? r.line : '拍了张自拍发给他');
-        const caption = (msg && msg.t) || line;
-        try {
-          const saved = nvoice.savePhoto(shot);
-          if (saved.ok) nvoice.notifyPicture('晚晚', caption, saved.path);
-        } catch {}
-        addMsg(caption, 'her', true, null, { photo: shot });
-        say(caption, (msg && msg.e) || r.expr || 'happy', 5000, { tap: true });
-        if (test) toast('这是一条测试自拍提醒');
-        return;
-      }
+  // --- photo: 发张自拍（从 Q 版动画抽帧；仅安卓有 BigPicture 通知；桌面退化 text-only） ---
+  if (action === 'photo' && isCapApp && nvoice.nativeVoiceAvailable()) {
+    const shot = pet2d?.snapshot?.();
+    if (shot) {
+      const msg = await brain.proactiveChat(r.line ? r.line : '拍张 Q 版自拍发给主人');
+      const caption = (msg && msg.t) || line;
+      try {
+        const saved = nvoice.savePhoto(shot);
+        if (saved.ok) nvoice.notifyPicture('大肥鱼', caption, saved.path);
+      } catch {}
+      addMsg(caption, 'her', true, null, { photo: shot });
+      say(caption, (msg && msg.e) || r.expr || 'happy', 5000, { tap: true });
+      if (test) toast('这是一条测试自拍提醒');
+      return;
     }
     // 截不到图 → 退化为 voice
   }
@@ -4184,16 +3745,16 @@ async function fireReminder(r, test = false) {
   if (action === 'file') {
     let msg = null;
     if (brain.anyModelReady()) {
-      try { msg = await brain.proactiveChat(r.line ? r.line : '写一段想要保存成 txt 发给他的文字，可以是情书、清单、日记或者随便一段心里话，控制在 150 字以内'); } catch {}
+      try { msg = await brain.proactiveChat(r.line ? r.line : '写一段想要保存成 txt 发给主人的文字，可以是撒娇清单、碎碎念或者随便一段心里话，控制在 150 字以内'); } catch {}
     }
     const content = (msg && msg.t) || line;
     const now = new Date();
-    const fname = `晚晚给你的_${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}.txt`;
+    const fname = `大肥鱼给你的_${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}.txt`;
     addMsg(content, 'her', true, [
       { kind: 'file', name: fname, text: content }
     ]);
     say(content, (msg && msg.e) || r.expr || 'happy', 6000, { tap: true });
-    notify(`晚晚 · ${fname}`, content, 'wanwan-file-' + r.key);
+    notify(`大肥鱼 · ${fname}`, content, 'wanwan-file-' + r.key);
     if (test) toast('这是一条测试文件提醒 · 点击文件名可保存');
     return;
   }
@@ -4202,7 +3763,7 @@ async function fireReminder(r, test = false) {
   if (action === 'voice' && isCapApp && nvoice.nativeVoiceAvailable() && nativeEngineReady()) {
     let msg = null;
     if (brain.anyModelReady()) {
-      try { msg = await brain.proactiveChat(r.line ? r.line : '想他了，发条语音'); } catch {}
+      try { msg = await brain.proactiveChat(r.line ? r.line : '想主人了，发条语音'); } catch {}
     }
     const finalLine = (msg && msg.t) || line;
     try {
@@ -4218,7 +3779,7 @@ async function fireReminder(r, test = false) {
   if (r.expr === 'happy') hearts(4);
   if (r.expr === 'sleepy') pet?.setExpression('sleepy', 9000);
   if (soundOn && 'vibrate' in navigator) navigator.vibrate?.(test ? 30 : [40, 80, 40]);
-  notify('晚晚', line, 'wanwan-' + r.key);
+  notify('大肥鱼', line, 'wanwan-' + r.key);
   if (test) toast('这是一条测试提醒');
 }
 
@@ -4245,13 +3806,8 @@ function checkHoliday() {
 // ---------- dock ----------
 const PET_LINES = {
   pat: [
-    { t: '嗯？', e: 'shy' }, { t: '在呢在呢。', e: 'happy' },
-    { t: '别戳啦，妆要花了。', e: 'pout' }, { t: '你手好凉，放我这儿暖暖。', e: 'shy' },
-  ],
-  feed: [
-    { t: '是草莓大福吗？我先吃一口。', e: 'happy' },
-    { t: '你也没吃吧？分你一半。', e: 'happy' },
-    { t: '甜的。今天心情会好一点。', e: 'happy' },
+    { t: '嗯？主人摸我啦？', e: 'shy' }, { t: '在呢在呢，尾巴都摇起来了。', e: 'happy' },
+    { t: '别戳啦，鳞片都要被你戳乱了。', e: 'pout' }, { t: '主人的手好凉，放我这儿暖暖。', e: 'shy' },
   ],
 };
 
@@ -4259,17 +3815,9 @@ function pat() {
   pop();
   hearts(6);
   life.note('pat');
-  pet?.wakeIdle?.(5); // 浮窗里待机动画默认冻结，被摸了才动起来
+  pet?.wakeIdle?.(5); // 待机时被摸了也切一下 wake 动作
   const l = PET_LINES.pat[Math.floor(Math.random() * PET_LINES.pat.length)];
   say(l.t, l.e, 4200, { tap: true });
-}
-
-function feed() {
-  pop();
-  sparkle(8);
-  life.note('feed');
-  const l = PET_LINES.feed[Math.floor(Math.random() * PET_LINES.feed.length)];
-  say(l.t, l.e, 4600, { tap: true });
 }
 
 // ---------- 看片（新版：单视图切换，无 tabs） ----------
@@ -5661,12 +5209,10 @@ function initPetInteractions() {
   const pts = new Map();
   let gest = null;
 
-  // 2D 模式拖拽本身不保存位置，历史偏移都是旧版 3D 留下的，直接归零；
-  // 3D 模式则按当前视口钳制，杜绝跨视口残留把人推出屏幕
-  // 安卓浮窗：模型钉在画布中央，拖模型=拖整个窗口（窗口跟手指走才是桌宠直觉）
+  // 安卓浮窗：形象钉在画布中央，拖形象=拖整个窗口（窗口跟手指走才是桌宠直觉）
   const phoneOverlay = PET_ONLY && isPhoneApp && !!(nativeBridge && nativeBridge.setOverlayOrigin);
   const storedPos = store.get('pos', { dx: 0, dy: 0 });
-  petPos = (avatarMode === '2d' || phoneOverlay) ? { dx: 0, dy: 0 } : clampPetPos(storedPos);
+  petPos = phoneOverlay ? { dx: 0, dy: 0 } : clampPetPos(storedPos);
   petEl.style.setProperty('--dx', petPos.dx + 'px');
   petEl.style.setProperty('--dy', petPos.dy + 'px');
 
@@ -5723,7 +5269,6 @@ function initPetInteractions() {
       try { nativeBridge.setOverlayOrigin(drag.win.ox + (e.screenX - drag.win.sx), drag.win.oy + (e.screenY - drag.win.sy)); } catch {}
       return;
     }
-    if (avatarMode === '2d') return;
     const r = petEl.getBoundingClientRect();
     const sr = stage.getBoundingClientRect();
     let nx = drag.dx + dx, ny = drag.dy + dy;
@@ -5766,13 +5311,6 @@ function initPetInteractions() {
   };
   petEl.addEventListener('pointerup', up);
   petEl.addEventListener('pointercancel', up);
-
-  petEl.addEventListener('wheel', e => {
-    if (avatarMode !== '3d') return;
-    if (dockLock) return;
-    e.preventDefault();
-    pet.zoomBy(e.deltaY < 0 ? 1.09 : 0.92);
-  }, { passive: false });
 
   // look at finger
   stage.addEventListener('pointermove', e => {
@@ -5872,7 +5410,7 @@ function pickProactiveReason(st) {
   const awayChat = now - (st.lastChat || now);
   const h = new Date().getHours();
   if (h >= 0 && h < 6) return null;
-  // 逛街：每天最多主动换一次新造型（网上图库免配置，随时可逛）
+  // 逛街：每天最多主动换一次新场景（网上图库免配置，随时可逛）
   if (!pendingProposal && h >= 9 && h < 21 && store.get('lastNewLookDay', '') !== dateKey() && Math.random() < 0.3) return 'newLook';
   if (awayChat > 6 * P_HOUR) return 'miss';
   if (h >= 5 && h < 9 && awayChat > 10 * P_HOUR) return 'morning';
@@ -5893,7 +5431,7 @@ async function fireProactive(forceReason) {
   const st = life.state();
   let reason = forceReason || pickProactiveReason(st);
   if (!reason) { proactiveNextAt = now + 10 * P_MIN; return; }
-  // 逛街换新造型：找图发提案，失败则退回普通主动消息
+  // 逛街换新场景：找图发提案，失败则退回普通主动消息
   if (reason === 'newLook') {
     if (await fireNewLook()) {
       proactiveTimes.push(now);
@@ -5913,26 +5451,26 @@ async function fireProactive(forceReason) {
   life.logEvent('她主动找我（' + ({ morning: '早晨问候', return: '回来了', silence: '有点冷清', joy: '分享开心', gripe: '求安慰', followUp: '追问近况', remember: '想起他', miss: '想他了', media: '陪他听歌/看剧' }[reason] || '想说说话') + '）');
   addMsg(r.t, 'her');
   if (document.hidden) {
-    notify('晚晚', r.t);
+    notify('大肥鱼', r.t);
   } else {
     say(r.t, r.e, 6500, { tap: true });
     pop();
   }
 }
 
-// 她主动"逛街"：自己找图直接换好，再发消息来炫耀，不需要确认。成功返回 true
+// 主动"逛街"：自己找图直接换好场景，再发消息来炫耀，不需要确认。成功返回 true
 async function fireNewLook() {
   try {
-    const kind = avatarMode === '2d' && Math.random() < 0.6 ? 'outfit' : 'scene';
+    const kind = 'scene';
     const item = await findLookItem(kind, '');
     if (item.error) return false;
     store.set('lastNewLookDay', dateKey());
     const p = await adoptLook(kind, item);
     const thumb = await wardrobe.thumbOf(item.src).catch(() => '');
-    const text = pickLine(AUTO_LOOK_LINES[kind], 'auto:' + kind);
+    const text = pickLine(AUTO_LOOK_LINES.scene, 'auto:scene');
     addMsg(text, 'her', true, [{ kind: 'image', name: item.name, thumb, srcKey: p.srcKey }]);
-    life.logEvent('她逛街回来，自己换好了' + (kind === 'outfit' ? '新衣服' : '新场景'));
-    if (document.hidden) notify('晚晚', text);
+    life.logEvent('大肥鱼逛街回来，自己换好了新场景');
+    if (document.hidden) notify('大肥鱼', text);
     else say(text, 'happy', 6500, { tap: true });
     return true;
   } catch { return false; }
@@ -5983,7 +5521,7 @@ async function fireMediaChat(trigger, extraSys) {
   };
   life.logEvent('媒体陪伴主动搭话（' + (kindMap[trigger] || trigger) + '）');
   addMsg(r.t, 'her');
-  if (document.hidden) { notify('晚晚', r.t); }
+  if (document.hidden) { notify('大肥鱼', r.t); }
   else { say(r.t, r.e, 6500, { tap: true }); pop(); }
 }
 
@@ -6097,8 +5635,6 @@ function bindGlobalControls() {
   bind('#moreBtn', () => openMore());
   // dock 按钮：回到弹窗式
   bind('#chatBtn', () => openChat());
-  bind('#fitBtn', () => openOutfits());
-  bind('#feedBtn', () => feed());
   bind('#backBtn', () => setMini(false));
   bind('#videoBtn', () => openVideoPanel());
 }
@@ -6140,8 +5676,7 @@ async function boot() {
     window.addEventListener('resize', apply, { passive: true });
   })();
 
-  await loadPortraits2D();
-  // 恢复待确认的换装/换场景提案（重开聊天后按钮还在）
+  // 恢复待确认的换场景提案（重开聊天后按钮还在）
   const savedProp = store.get('proposal', null);
   if (savedProp && savedProp.srcKey) {
     const src = await wardrobe.loadImg(savedProp.srcKey);
@@ -6359,7 +5894,7 @@ async function boot() {
   setPcAlarmCb(msg => {
     try {
       if (isElectron && window.wanwanDesktop) {
-        window.wanwanDesktop.notify('晚晚叫你啦', msg);
+        window.wanwanDesktop.notify('大肥鱼叫你啦', msg);
         window.wanwanDesktop.wake();
       }
       wakePet();
@@ -6380,17 +5915,16 @@ async function boot() {
     }
     if (name === 'send_selfie') {
       const caption = String(args.caption || '').trim();
-      if (avatarMode !== '3d' || !pet3d || !pet3d.snapshot) {
-        // 2D 或网页端退化：发文字+语音，说明拍不了自拍
-        addMsg(caption || '我现在这个形象拍不了自拍呢，等你开 3D 我就拍给你看～', 'her');
-        return JSON.stringify({ ok: false, error: 'mode-no-3d', note: '当前不是 3D 形象模式，已退化发送文字说明。切到 3D 形象后就能真的拍了' });
+      const shot = pet2d?.snapshot?.();
+      if (!shot) {
+        // 抽帧失败（视频还没就绪等）：退化为文字说明
+        addMsg(caption || '主人，我这边还没准备好自拍，等会儿再拍给你看～', 'her');
+        return JSON.stringify({ ok: false, error: 'snapshot-unavailable', note: 'Q 版动画还没加载出可截取的画面，已退化发送文字' });
       }
-      const shot = pet3d.snapshot();
-      if (!shot) return JSON.stringify({ ok: false, error: 'snapshot-failed', note: '截图失败' });
       let saved = { ok: false };
       try { saved = nvoice.savePhoto(shot); } catch {}
-      if (saved.ok && nativeBridge) { try { nvoice.notifyPicture('晚晚', caption || '给你拍了张自拍', saved.path); } catch {} }
-      addMsg(caption || '给你拍了张自拍～', 'her', true, null, { photo: shot });
+      if (saved.ok && nativeBridge) { try { nvoice.notifyPicture('大肥鱼', caption || '大肥鱼的自拍', saved.path); } catch {} }
+      addMsg(caption || '主人，这是大肥鱼的自拍～', 'her', true, null, { photo: shot });
       if (caption) say(caption, 'happy', 4000, { noVoice: true });
       return JSON.stringify({ ok: true, note: '自拍已发出' });
     }
@@ -6703,10 +6237,8 @@ async function boot() {
       setScene(id);
       return JSON.stringify({ ok: true, scene: id, name: (SCENES.find(s => s.id === id) || {}).cn, note: id === 'rain' || id === 'snow' ? '这个场景有环境声（跟随提示音开关）' : '' });
     }
-    if (name === 'knock') { knockOnGlass(); return JSON.stringify({ ok: true, note: '她抬手敲了三下屏幕' }); }
-    if (name === 'find_new_outfit' || name === 'find_new_scene') {
-      const kind = name === 'find_new_outfit' ? 'outfit' : 'scene';
-      if (kind === 'outfit' && avatarMode !== '2d') return JSON.stringify({ ok: false, error: 'mode-3d', note: '3D 模式不支持新立绘换装，让用户先在设置里切到 2D 形象' });
+    if (name === 'knock') { knockOnGlass(); return JSON.stringify({ ok: true, note: '大肥鱼抬手敲了三下屏幕' }); }
+    if (name === 'find_new_scene') {
       const hint = String(args.hint || '').trim();
       const url = String(args.url || '').trim();
       let item;
@@ -6714,41 +6246,24 @@ async function boot() {
         // AI 自己挑好的图（search_images / web_fetch / 用户发的链接）：直接下载入库候选
         if (!/^https?:\/\//i.test(url)) return JSON.stringify({ ok: false, error: 'bad-url', note: 'url 必须是完整的 http(s) 图片直链' });
         try {
-          const src = await wardrobe.urlToDataURL(url, kind === 'outfit' ? 768 : 1600, kind === 'outfit' ? 0.8 : 0.85);
+          const src = await wardrobe.urlToDataURL(url, 1600, 0.85);
           item = { id: 'url-' + Date.now().toString(36), name: hint || '网上找的图', src, from: 'url' };
         } catch {
           return JSON.stringify({ ok: false, error: 'url-download-failed', note: '这张图下载失败（可能防盗链），换一张或改用只传 hint 让她自己搜' });
         }
       } else {
-        item = await findLookItem(kind, hint);
+        item = await findLookItem('scene', hint);
       }
       if (item.error) return JSON.stringify({ ok: false, error: item.error, note: item.note + '。如实告诉用户，不要假装找到了' });
-      const r = await proposeLook(kind, item);
+      const r = await proposeLook('scene', item);
       return JSON.stringify(r);
     }
-    const list = avatarMode === '2d'
-      ? OUTFITS2D.concat(CUSTOM2D.map(c => ({ id: c.id, name: c.name, tag: '自定义' })))
-      : Object.entries(OUT_TINTS).map(([id, o]) => ({ id, name: o.name }));
-    const id = String(args.outfit || '');
-    if (id === 'list') return JSON.stringify({ ok: true, mode: avatarMode, outfits: list.map(o => ({ id: o.id, name: o.name })) });
-    const hit = list.find(o => o.id === id);
-    if (!hit) return JSON.stringify({ ok: false, error: 'unknown-outfit', available: list.map(o => o.id) });
-    if (avatarMode === '2d') { store.set('outfit2d', id); pet2d?.setOutfit(id); } else setOutfit(id);
-    return JSON.stringify({ ok: true, worn: hit.name });
   });
-  // 2D 立绘不依赖 WebGL：先挂载形象并撤掉遮罩，首屏立即可见
-  if (avatarMode === '2d') {
-    applyAvatarMode();
-    hideLoader();
-  }
+  // 挂载 Q 版大肥鱼并撤掉遮罩，首屏立即可见
+  applyAvatarMode();
+  hideLoader();
 
   try {
-    if (avatarMode === '3d') {
-      await ensurePet3D();
-      applyAvatarMode();
-      hideLoader();
-    }
-
     // 开场白全局冷却：主界面和浮窗是各自独立的 WebView，浮窗每次回桌面都会
     // 重建并重新 boot，不加冷却的话切几次后台就打招呼几次（且兜底文案固定，
     // 听起来就是同一句话连说三遍）。localStorage 两边互通，用它记全局时间戳。
@@ -6828,12 +6343,8 @@ async function boot() {
     setInterval(() => { if (autoScene && !wxApi.getCached()) { applyAutoScene(null); markSceneSafe(); } }, 10 * 60 * 1000);
   } catch (err) {
     console.error(err);
-    // 3D 失败也要有形象：回退 2D 并撤掉遮罩，不再让首页空白
-    if (avatarMode !== '2d') {
-      avatarMode = '2d';
-      applyAvatarMode();
-      toast('3D 没加载出来，先用 2D 形象陪你');
-    }
+    // 初始化中途失败也要保证 Q 版形象挂载并撤掉遮罩，不再让首页空白
+    if (!pet2d) applyAvatarMode();
     hideLoader();
   }
 }
@@ -7141,7 +6652,7 @@ function renderBackgroundModeUi() {
     ? '已开启：正在唤起后台服务…'
     : '已开启：划掉应用后前台服务与隐藏渲染层会继续运行，提醒、主动消息和后台语音按原开关继续工作。';
   if (s && s.batteryIgnoring === false) {
-    text += ' 建议点击“电池优化设置”把晚晚设为不限制，避免被系统省电策略拦截。';
+    text += ' 建议点击“电池优化设置”把大肥鱼设为不限制，避免被系统省电策略拦截。';
   }
   st.textContent = text;
 }
@@ -7191,13 +6702,13 @@ function bindBackgroundModeSettings() {
   const batteryBtn = $('#bgBatteryBtn');
   if (batteryBtn) batteryBtn.onclick = () => {
     const ok = openBatteryOptimizationSettings();
-    toast(ok ? '已打开电池优化设置，请把晚晚设为“不限制”' : '打不开电池优化设置，请手动到系统设置里调整');
+    toast(ok ? '已打开电池优化设置，请把大肥鱼设为“不限制”' : '打不开电池优化设置，请手动到系统设置里调整');
   };
   const autoBtn = $('#bgAutoStartBtn');
   if (autoBtn) autoBtn.onclick = () => {
     let opened = false;
     try { opened = !!nativeBridge.openAutoStartSettings(); } catch {}
-    toast(opened ? '已打开系统设置页，请允许晚晚自启动和后台运行' : '打不开厂商自启动页，请手动到应用管理里设置');
+    toast(opened ? '已打开系统设置页，请允许大肥鱼自启动和后台运行' : '打不开厂商自启动页，请手动到应用管理里设置');
   };
 }
 
@@ -7215,7 +6726,7 @@ function bindStartupSettings() {
       sw.checked = !!st.openAtLogin;
       if (!status) return;
       if (st.registered && st.startupApproved === false) {
-        status.textContent = '启动项已注册，但被 Windows 或任务管理器禁用了；请在任务管理器 → 启动应用中允许“晚晚”。';
+        status.textContent = '启动项已注册，但被 Windows 或任务管理器禁用了；请在任务管理器 → 启动应用中允许“大肥鱼”。';
       } else if (st.openAtLogin) {
         status.textContent = '已开启。可在任务管理器 → 启动应用或 Windows 设置 → 应用 → 启动中停用。';
       } else {
@@ -7265,7 +6776,7 @@ function bindStartupSettings() {
   if (autoBtn) autoBtn.onclick = () => {
     let opened = false;
     try { opened = !!nativeBridge.openAutoStartSettings(); } catch {}
-    toast(opened ? '已打开系统设置页，请找到晚晚并允许自启动、后台运行' : '打不开厂商自启动页，请手动到应用管理里设置');
+    toast(opened ? '已打开系统设置页，请找到大肥鱼并允许自启动、后台运行' : '打不开厂商自启动页，请手动到应用管理里设置');
   };
   const batteryBtn = $('#bootBatteryBtn');
   if (batteryBtn) batteryBtn.onclick = () => {
@@ -7288,7 +6799,7 @@ function openSettings() {
       <b>开机自动运行</b>
       ${isElectron ? `
       <div class="switch-row">
-        <div><b>登录 Windows 后启动晚晚</b><span id="startupHint">开机后安静驻留托盘，不主动弹出窗口；桌面模式下会恢复桌宠。</span></div>
+        <div><b>登录 Windows 后启动大肥鱼</b><span id="startupHint">开机后安静驻留托盘，不主动弹出窗口；桌面模式下会恢复桌宠。</span></div>
         <label class="switch"><input type="checkbox" id="startupSwitch"><i></i></label>
       </div>
       <p class="sheet-sub" id="startupStatus">正在读取系统登录项…</p>
@@ -7297,13 +6808,13 @@ function openSettings() {
         <div><b>重启后恢复后台服务</b><span>按原开关恢复设备互联、Telegram、悬浮桌宠和使用守护；提醒闹钟始终会重新安排。后台语音受安卓麦克风限制，会发通知让你点开恢复。</span></div>
         <label class="switch"><input type="checkbox" id="bootRestoreSwitch" ${nativeBridge.bootRestoreEnabled() ? 'checked' : ''}><i></i></label>
       </div>
-      <p class="sheet-sub">手机厂商还可能单独拦截“自启动”和“后台运行”。如果重启后没有反应，请允许晚晚自启动，并把省电策略改为无限制；不要在最近任务里手动划掉或强行停止。</p>
+      <p class="sheet-sub">手机厂商还可能单独拦截“自启动”和“后台运行”。如果重启后没有反应，请允许大肥鱼自启动，并把省电策略改为无限制；不要在最近任务里手动划掉或强行停止。</p>
       <div class="sheet-actions">
         <button class="ghost" id="bootAutoStartBtn">允许自启动 / 后台运行</button>
         <button class="ghost" id="bootBatteryBtn">电池优化设置</button>
         <button class="ghost" id="bootAppDetailsBtn">应用详情</button>
       </div>
-      <p class="sheet-sub">厂商页面可能因系统版本不同而不存在；打不开时请在「设置 → 应用管理 → 晚晚」里检查自启动、耗电管理和后台弹出界面。</p>
+      <p class="sheet-sub">厂商页面可能因系统版本不同而不存在；打不开时请在「设置 → 应用管理 → 大肥鱼」里检查自启动、耗电管理和后台弹出界面。</p>
       `}
     </div>` : ''}
     <div class="set-block">
@@ -7313,7 +6824,7 @@ function openSettings() {
         <label class="switch"><input type="checkbox" id="soundSwitch" ${soundOn ? 'checked' : ''}><i></i></label>
       </div>
       <div class="switch-row">
-        <div><b>女声语音</b><span>回复和提醒时，她会开口说话。</span></div>
+        <div><b>语音播报</b><span>回复和提醒时，大肥鱼会开口说话。</span></div>
         <label class="switch"><input type="checkbox" id="voiceSwitch" ${voiceOn ? 'checked' : ''}><i></i></label>
       </div>
       <div class="switch-row" id="quietRow" hidden>
@@ -7358,7 +6869,7 @@ function openSettings() {
         <button class="solid" id="ttsTest">试听</button>
       </div>
       <div id="offlineVoiceBlock" ${nvoice.nativeVoiceAvailable() ? '' : 'hidden'}>
-        <b class="set-subtitle">离线语音 · 中文女声</b>
+        <b class="set-subtitle">离线语音 · 中文声音</b>
         <p class="sheet-sub">模型不打包在安装包里，首次下载一次（约 320MB，可中断续传），之后打电话、发语音完全离线不耗流量。</p>
         <p class="sheet-sub" id="ovStatus">正在读取状态…</p>
         <div class="ov-prog" id="ovProg" hidden><i id="ovProgBar"></i></div>
@@ -7373,46 +6884,26 @@ function openSettings() {
         </div>
       </div>
       <div class="switch-row" ${nvoice.nativeVoiceAvailable() ? '' : 'hidden'}>
-        <div><b>语音消息气泡</b><span>她的回复变成微信式语音条，点开才播放（需离线模型）。</span></div>
+        <div><b>语音消息气泡</b><span>大肥鱼的回复变成微信式语音条，点开才播放（需离线模型）。</span></div>
         <label class="switch"><input type="checkbox" id="voiceMsgSwitch" ${store.get('voiceMsg', false) ? 'checked' : ''}><i></i></label>
       </div>
     </div>
     </section>
     <section class="set-pane" data-pane="look">
     <div class="set-block">
-      <b>形象与换装</b>
-      <div class="switch-row">
-        <div><b>2D 插画形象</b><span>关掉就是 3D 模型；聊天里也能随时切。</span></div>
-        <label class="switch"><input type="checkbox" id="avatarSwitch" ${avatarMode === '2d' ? 'checked' : ''}><i></i></label>
-      </div>
+      <b>大肥鱼形象</b>
+      <p class="sheet-sub">Q 版大肥鱼透明动画，动作随聊天、天气和提醒切换。素材来自 PC2005-cloud/dsh-pet，许可 CC BY-NC-SA 4.0，仅限个人非商用；署名与二创要求见 CREDITS.md。</p>
       <b class="set-subtitle">人物尺寸</b>
-      <label class="field"><span>模型大小<em id="lookPetWVal"></em></span>
+      <label class="field"><span>形象大小<em id="lookPetWVal"></em></span>
         <input type="range" id="lookPetW" min="70" max="150" step="5">
       </label>
-      <label class="field"><span>模型高度 · 拉长<em id="lookPetHVal"></em></span>
+      <label class="field"><span>形象高度 · 拉长<em id="lookPetHVal"></em></span>
         <input type="range" id="lookPetH" min="70" max="170" step="5">
       </label>
-      <b class="set-subtitle">2D 立绘</b>
-      <div class="field">
-        <div class="sheet-actions">
-          <button class="ghost" id="portraitPick">导入立绘…</button>
-          <button class="ghost" id="portraitClear">移除导入的立绘</button>
-        </div>
-        <input type="file" id="portraitFile" accept="image/*" hidden>
-      </div>
-      <b class="set-subtitle">3D 模型</b>
-      <div class="field">
-        <div class="model3d-list" id="model3dList"></div>
-        <p class="sheet-sub">支持 GLB 与 VRM。VRM 可保留眨眼和表情；点一个作为默认模型，导入的模型可以删除，内置模型不能删。</p>
-        <div class="sheet-actions">
-          <button class="ghost" id="model3dPick">导入 GLB / VRM…</button>
-        </div>
-        <input type="file" id="model3dFile" accept=".glb,.vrm,model/gltf-binary" multiple hidden>
-      </div>
-      <b class="set-subtitle">服装包</b>
+      <b class="set-subtitle">场景包</b>
       <div class="field">
         <input id="packUrl" type="url" placeholder="https://.../pack.json" value="${q(String(store.get('packUrl', '') || ''))}">
-        <p class="sheet-sub">放一个 manifest JSON（outfits/scenes 两组图片），她会从里面挑新衣服、新场景发给你确认。格式见 packs/example.json。</p>
+        <p class="sheet-sub">放一个 manifest JSON（scenes 场景图片列表），大肥鱼会从里面挑新场景发给你确认；留空则从网上图库或文生图接口找。</p>
       </div>
     </div>
     </section>
@@ -7572,7 +7063,7 @@ function openSettings() {
         <input id="imgApiBase" type="url" placeholder="base，如 https://api.example.com/v1" value="${q(String(imgApiCfg.base || ''))}">
         <input id="imgApiKey" type="password" placeholder="key（可空）" value="${q(String(imgApiCfg.key || ''))}">
         <input id="imgApiModel" placeholder="模型名，如 cogview-3-plus" value="${q(String(imgApiCfg.model || ''))}">
-        <p class="sheet-sub">OpenAI 兼容的 /images/generations 接口。服装包没有合适衣服时她用来现画；留空则只能从服装包里挑。</p>
+        <p class="sheet-sub">OpenAI 兼容的 /images/generations 接口。场景包和网上图库都没有合适场景图时用来现画；留空则不调用文生图。</p>
       </div>
     </div>
     </section>
@@ -7595,15 +7086,15 @@ function openSettings() {
     <div class="set-block">
       <b>互动与主动</b>
       <div class="switch-row">
-        <div><b>她主动惦记你</b><span>每 30~60 分钟她可能主动发消息、发语音、发自拍，偶尔还会打电话。</span></div>
+        <div><b>大肥鱼主动惦记主人</b><span>每 30~60 分钟大肥鱼可能主动发消息、发语音、发自拍，偶尔还会打电话。</span></div>
         <label class="switch"><input type="checkbox" id="heartbeatSwitch" ${store.get('heartbeat', true) ? 'checked' : ''}><i></i></label>
       </div>
       <div class="switch-row">
-        <div><b>自主学习</b><span>允许晚晚把聊天和网页里有价值的内容自己存进知识库。关掉后她只能查看、清理，不能再添加；你在知识库里手动添加不受影响。</span></div>
+        <div><b>自主学习</b><span>允许大肥鱼把聊天和网页里有价值的内容自己存进知识库。关掉后她只能查看、清理，不能再添加；你在知识库里手动添加不受影响。</span></div>
         <label class="switch"><input type="checkbox" id="kbAutoSwitch" ${kbAutoLearnEnabled() ? 'checked' : ''}><i></i></label>
       </div>
       <div class="switch-row">
-        <div><b>写小游戏</b><span>允许晚晚用 send_file 给你写 HTML5 小游戏。写一个要输出几千 token，聊天里也容易顺嘴触发；关着她就不会写，也不会主动提。</span></div>
+        <div><b>写小游戏</b><span>允许大肥鱼用 send_file 给你写 HTML5 小游戏。写一个要输出几千 token，聊天里也容易顺嘴触发；关着她就不会写，也不会主动提。</span></div>
         <label class="switch"><input type="checkbox" id="gameWriteSwitch" ${gameWriteEnabled() ? 'checked' : ''}><i></i></label>
       </div>
     </div>
@@ -7635,7 +7126,7 @@ function openSettings() {
       <b>桌面宠物</b>
       <p class="sheet-sub" id="desktopHint"></p>
       <div class="switch-row" id="desktopSwitchRow" hidden>
-        <div><b>让她住在桌面上</b><span>开启后她常驻桌面、置顶在所有窗口之上。打开这个窗口配置时她会先藏起来，关掉窗口就回到桌面。</span></div>
+        <div><b>让大肥鱼住在桌面上</b><span>开启后大肥鱼常驻桌面、置顶在所有窗口之上。打开这个窗口配置时她会先藏起来，关掉窗口就回到桌面。</span></div>
         <label class="switch"><input type="checkbox" id="desktopSwitch"><i></i></label>
       </div>
       <div class="sheet-actions"><button class="ghost" id="desktopBtn" hidden></button></div>
@@ -7652,7 +7143,7 @@ function openSettings() {
       <b>权限与系统操作</b>
       <p class="sheet-sub" id="sysOpsHint"></p>
       <div class="switch-row">
-        <div><b>让她帮我操作设备</b><span>当前设备：${deviceLabel()}</span></div>
+        <div><b>让大肥鱼帮主人操作设备</b><span>当前设备：${deviceLabel()}</span></div>
         <label class="switch"><input type="checkbox" id="sysOpsSwitch" ${sysOpsEnabled() ? 'checked' : ''}><i></i></label>
       </div>
     </div>
@@ -7660,14 +7151,14 @@ function openSettings() {
     <section class="set-pane" data-pane="memory">
     <div class="set-block">
       <b>记忆与知识库</b>
-      <b class="set-subtitle">她记得的事</b>
+      <b class="set-subtitle">大肥鱼记得的事</b>
       <div id="memWrap">${memListHtml()}</div>
       <div class="sheet-actions">
         <button class="ghost" id="memExport">导出记忆</button>
         <button class="ghost" id="memClear">全部忘记</button>
       </div>
       <b class="set-subtitle">知识库</b>
-      <p class="sheet-sub">把资料交给她：你提问时她会先检索这里，再结合资料回答。支持 txt / md / 代码 / CSV / PDF / Word(docx)，全部存在本机。</p>
+      <p class="sheet-sub">把资料交给大肥鱼：主人提问时她会先检索这里，再结合资料回答。支持 txt / md / 代码 / CSV / PDF / Word(docx)，全部存在本机。</p>
       <div class="kbm-settings-entry">
         <span id="kbSettingsCount">正在读取知识库…</span>
         <button class="solid" id="kbOpenManager">管理知识库 · 分类 / 搜索 / 编辑</button>
@@ -8068,15 +7559,13 @@ function openSettings() {
     $('#ovCancel').onclick = () => { nvoice.cancelDownload(); toast('已暂停下载'); };
   }
   const vmSwitch = $('#voiceMsgSwitch');
-  if (vmSwitch) vmSwitch.onchange = e => { store.set('voiceMsg', e.target.checked); toast(e.target.checked ? '她会发语音条了' : '语音气泡已关'); };
+  if (vmSwitch) vmSwitch.onchange = e => { store.set('voiceMsg', e.target.checked); toast(e.target.checked ? '大肥鱼会发语音条了' : '语音气泡已关'); };
   const hbSwitch = $('#heartbeatSwitch');
   if (hbSwitch) hbSwitch.onchange = e => {
     store.set('heartbeat', e.target.checked);
     nvoice.setHeartbeat(e.target.checked);
-    toast(e.target.checked ? '她开始主动惦记你了' : '她不会再主动找你了');
+    toast(e.target.checked ? '大肥鱼开始主动惦记主人了' : '大肥鱼不会再主动找主人了');
   };
-  $('#avatarSwitch').onchange = e => setAvatarMode(e.target.checked ? '2d' : '3d');
-
   const wxCfg = wxApi.getConfig();
   const wxMode = $('#wxMode'), wxCityRow = $('#wxCityRow');
   const syncWxCityRow = () => { wxCityRow.hidden = wxMode.value !== 'city'; };
@@ -8192,38 +7681,6 @@ function openSettings() {
     img.src = URL.createObjectURL(f);
   };
   $('#lookImgClear').onclick = () => { saveLook({ img: '' }); toast('背景图已移除'); };
-  $('#portraitPick').onclick = () => $('#portraitFile').click();
-  $('#portraitFile').onchange = e => {
-    const f = e.target.files[0];
-    e.target.value = '';
-    if (!f) return;
-    const img = new Image();
-    img.onload = async () => {
-      const s = Math.min(1, 900 / Math.max(img.width, img.height));
-      const cv = document.createElement('canvas');
-      cv.width = Math.round(img.width * s); cv.height = Math.round(img.height * s);
-      cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
-      URL.revokeObjectURL(img.src);
-      const item = { id: 'custom-' + Date.now().toString(36), name: '你送的立绘', src: cv.toDataURL('image/jpeg', .85) };
-      try { await wardrobe.saveImg('look-' + item.id, item.src); item.srcKey = 'look-' + item.id; } catch {}
-      registerCustom2D(item);
-      persistPortraits2D();
-      if (avatarMode === '2d') { store.set('outfit2d', item.id); pet2d?.setOutfit(item.id); }
-      toast('立绘已放进她的衣柜');
-    };
-    img.onerror = () => { URL.revokeObjectURL(img.src); toast('这张图读不出来'); };
-    img.src = URL.createObjectURL(f);
-  };
-  $('#portraitClear').onclick = () => {
-    CUSTOM2D.filter(c => c.srcKey).forEach(c => wardrobe.delImg(c.srcKey).catch(() => {}));
-    CUSTOM2D.length = 0;
-    store.set('portraits2d', []);
-    if (String(store.get('outfit2d', '')).startsWith('custom-')) {
-      store.set('outfit2d', 'casual');
-      pet2d?.setOutfit('casual');
-    }
-    toast('导入的立绘已移除');
-  };
   $('#packUrl').oninput = e => store.set('packUrl', e.target.value.trim());
   const saveImgApi = () => store.set('imgApi', {
     base: $('#imgApiBase').value.trim(),
@@ -8231,56 +7688,6 @@ function openSettings() {
     model: $('#imgApiModel').value.trim(),
   });
   ['#imgApiBase', '#imgApiKey', '#imgApiModel'].forEach(sel => { $(sel).oninput = saveImgApi; });
-  const fmtMB = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
-  const reloadSoon = () => setTimeout(() => location.reload(), 900);
-  const renderModel3dList = async () => {
-    const box = $('#model3dList');
-    const scene3d = await loadScene3d();
-    const cur = scene3d.getModelDefault();
-    let models = [];
-    try { models = await scene3d.listModels(); } catch { models = []; }
-    box.innerHTML = models.map(m => `
-      <div class="model3d-row${m.id === cur ? ' on' : ''}" data-id="${esc(m.id)}" role="button" tabindex="0">
-        <div class="model3d-info">
-          <b>${esc(m.name)}</b>
-          <span>${m.builtin ? '内置模型' : '导入 · ' + fmtMB(m.size || 0)}</span>
-        </div>
-        ${m.id === cur ? '<span class="model3d-tag">当前</span>' : ''}
-        ${m.builtin ? '' : `<button class="model3d-del" data-del="${esc(m.id)}">删除</button>`}
-      </div>`).join('') || '<p class="sheet-sub">模型列表读取失败，请重试。</p>';
-  };
-  $('#model3dList').onclick = async e => {
-    const scene3d = await loadScene3d();
-    const del = e.target.closest('[data-del]');
-    if (del) {
-      const id = del.dataset.del;
-      try {
-        const wasDefault = await scene3d.deleteCustomModel(id);
-        toast(wasDefault ? '已删除，恢复为内置模型，正在重启…' : '模型已删除');
-        if (wasDefault) reloadSoon(); else renderModel3dList();
-      } catch { toast('删除失败，重试一下'); }
-      return;
-    }
-    const row = e.target.closest('[data-id]');
-    if (!row || row.dataset.id === scene3d.getModelDefault()) return;
-    scene3d.setModelDefault(row.dataset.id);
-    toast('已设为默认模型，正在重启…');
-    reloadSoon();
-  };
-  $('#model3dPick').onclick = () => $('#model3dFile').click();
-  $('#model3dFile').onchange = async e => {
-    const files = Array.from(e.target.files || []);
-    e.target.value = '';
-    if (!files.length) return;
-    const scene3d = await loadScene3d();
-    try {
-      // 多选时全部存入，最后一个设为默认
-      for (const f of files) await scene3d.saveCustomModel(await f.arrayBuffer(), f.name.replace(/\.(glb|vrm)$/i, ''));
-      toast(files.length > 1 ? `已导入 ${files.length} 个模型，正在重启…` : '模型已导入并设为默认，正在重启…');
-      reloadSoon();
-    } catch { toast('这个文件读不了'); }
-  };
-  renderModel3dList();
   $('#lookReset').onclick = () => {
     store.set('look', {}); applyLook();
     lookOp.value = 100; $('#lookOpVal').textContent = '100%'; $('#lookBg').value = '#f1e3d3';
@@ -8304,12 +7711,12 @@ function openSettings() {
     const mem = brain.getMem();
     if (!mem.length) { toast('还没有记忆可以导出'); return; }
     const data = {
-      app: '晚晚', exportedAt: new Date().toISOString(),
+      app: '大肥鱼', exportedAt: new Date().toISOString(),
       memories: mem.map(m => ({ text: m.t, time: new Date(m.at).toLocaleString('zh-CN') })),
     };
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-    a.download = `晚晚记忆-${dateKey()}.json`;
+    a.download = `大肥鱼记忆-${dateKey()}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     toast(`已导出 ${mem.length} 条记忆`);
@@ -8329,13 +7736,13 @@ function openSettings() {
 
   const btn = $('#desktopBtn'), hint = $('#desktopHint');
   if (isElectron) {
-    hint.textContent = '把她放到桌面上：只留下她一个人，置顶在所有窗口之上，提醒时她会开口说话。';
+    hint.textContent = '把大肥鱼放到桌面上：只留下她一个，置顶在所有窗口之上，提醒时她会开口说话。';
     const row = $('#desktopSwitchRow'), sw = $('#desktopSwitch');
     row.hidden = false;
     getDesktopMode().then(on => { sw.checked = on; });
     sw.onchange = () => {
       setDesktopMode(sw.checked);
-      if (!sw.checked) { closeSheet(); toast('桌面模式已关，她回到这个窗口里了'); }
+      if (!sw.checked) { closeSheet(); toast('桌面模式已关，大肥鱼回到这个窗口里了'); }
     };
   } else if (isCapApp) {
     hint.textContent = '开启悬浮桌宠：她在其它应用之上陪你，到点会弹通知并开口提醒。需要"显示在其它应用上层"权限。';
@@ -9254,8 +8661,8 @@ function renderLinkMirrorCard() {
   if (controlSettings) controlSettings.onclick = () => openPhoneControlSettings(targetDeviceId() || linkMirrorDevice);
   const phoneControlSettings = $('#linkPhoneControlSettings');
   if (phoneControlSettings) phoneControlSettings.onclick = () => {
-    if (!link.phoneOpenAccessibilitySettings()) toast('无法打开系统设置，请手动进入：设置 → 无障碍 → 已下载的应用 → 晚晚 → 远程触控');
-    else toast('在列表中找到“晚晚”，开启“远程触控”后返回');
+    if (!link.phoneOpenAccessibilitySettings()) toast('无法打开系统设置，请手动进入：设置 → 无障碍 → 已下载的应用 → 大肥鱼 → 远程触控');
+    else toast('在列表中找到“大肥鱼”，开启“远程触控”后返回');
     setTimeout(renderLinkMirrorCard, 1500);
   };
 }
@@ -9459,7 +8866,7 @@ function linkDeviceControl(deviceId) {
 
 async function openPhoneControlSettings(deviceId) {
   if (!deviceId) return;
-  toast('正在打开手机无障碍设置，请找到“晚晚”并启用“远程触控”', 7000);
+  toast('正在打开手机无障碍设置，请找到“大肥鱼”并启用“远程触控”', 7000);
   const r = await link.desktopLink('send', { deviceId, action: 'phone.openControlSettings', args: {} });
   if (!r.ok) toast(r.message || r.error || '无法打开手机无障碍设置', 7000);
 }
@@ -10047,7 +9454,7 @@ function linkHistoryRows() {
   if (!rows.length) return '<p class="sheet-sub link-empty">还没有任务记录。</p>';
   const actionName = a => ({
     'desktop.openUrl': '电脑打开网页', 'desktop.openBrowser': '电脑打开浏览器', 'desktop.notify': '电脑通知',
-    'phone.openUrl': '手机打开网页', 'phone.notify': '手机通知', 'phone.speak': '手机播报', 'phone.forwardToWanwan': '交给手机晚晚',
+    'phone.openUrl': '手机打开网页', 'phone.notify': '手机通知', 'phone.speak': '手机播报', 'phone.forwardToWanwan': '交给手机大肥鱼',
     'phone.mirrorStart': '开启手机投屏', 'phone.mirrorStop': '停止手机投屏',
     'desktop.pcControlStart': '开启手机控制电脑', 'desktop.pcControlStop': '停止手机控制电脑',
   })[a] || a;
@@ -10245,7 +9652,7 @@ function bindLinkPanel() {
     $('#linkSendPrompt').onclick = async () => {
       const deviceId = $('#linkTarget').value;
       const text = $('#linkMessage').value.trim();
-      if (!text) return toast('先填写要交给晚晚的话');
+      if (!text) return toast('先填写要交给大肥鱼的话');
       const r = await link.desktopLink('send', { deviceId, action: 'phone.forwardToWanwan', args: { text } });
       toast(linkTaskHint('phone.forwardToWanwan', r), r.ok ? 4200 : 8000);
       linkSnapshot = await link.desktopLink('status'); renderLinkPanel();
@@ -10339,7 +9746,7 @@ function openDeviceLink() {
       </div>
       <b class="set-subtitle">${desktop ? '手机画面投屏' : '双向远程控制'}</b>
       <div id="linkMirrorCard">${linkMirrorCardHtml()}</div>
-      <p class="sheet-sub">电脑端可查看并操控手机画面。投屏需在手机系统弹窗中允许“屏幕录制”；点击、滑动、返回和文字输入还需单独开启“晚晚远程触控”无障碍服务。画面只经当前局域网传输，不录制、不落盘。</p>
+      <p class="sheet-sub">电脑端可查看并操控手机画面。投屏需在手机系统弹窗中允许“屏幕录制”；点击、滑动、返回和文字输入还需单独开启“大肥鱼远程触控”无障碍服务。画面只经当前局域网传输，不录制、不落盘。</p>
       <b class="set-subtitle">${desktop ? '手机反向控制电脑' : '远程操控电脑'}</b>
       <div id="linkPcControlCard">${linkPcControlCardHtml()}</div>
       <p class="sheet-sub">电脑画面通过同一已配对的设备连接传输到手机，仅显示主屏幕。手机点按对应鼠标左键，长按对应右键，拖动可框选；中文通过 Unicode 输入。电脑端可随时停止，手机断开连接后也会自动结束。</p>
@@ -10383,8 +9790,8 @@ function openDeviceLink() {
         <label class="field"><span>目标设备</span><select id="linkTarget"></select></label>
         <label class="field"><span>打开网页</span><input id="linkUrl" type="url" placeholder="https://www.bilibili.com"></label>
         <div class="sheet-actions"><button class="solid" id="linkSendUrl">在手机打开</button></div>
-        <label class="field"><span>通知 / 交给晚晚的文字</span><textarea id="linkMessage" rows="3" placeholder="例如：提醒我下班带伞"></textarea></label>
-        <div class="sheet-actions"><button class="ghost" id="linkSendNotify">只显示通知</button><button class="solid" id="linkSendPrompt">交给手机晚晚</button></div>
+        <label class="field"><span>通知 / 交给大肥鱼的文字</span><textarea id="linkMessage" rows="3" placeholder="例如：提醒我下班带伞"></textarea></label>
+        <div class="sheet-actions"><button class="ghost" id="linkSendNotify">只显示通知</button><button class="solid" id="linkSendPrompt">交给手机大肥鱼</button></div>
         <div class="link-history-head"><b>最近任务</b><button class="ghost mini" id="linkClearHistory">清空</button></div>
         <div id="linkHistory"></div>
       ` : link.linkSupported ? `
@@ -10576,7 +9983,7 @@ function openBackupSheet() {
       const data = await backupRestore.exportAll(appVersion);
       const dbCount = Object.values(data.indexedDB || {}).reduce((n, stores) =>
         n + Object.values(stores || {}).reduce((m, rows) => m + (rows ? rows.length : 0), 0), 0);
-      backupRestore.downloadBackup(data, `晚晚备份-${new Date().toISOString().slice(0, 10)}.json`);
+      backupRestore.downloadBackup(data, `大肥鱼备份-${new Date().toISOString().slice(0, 10)}.json`);
       if (info) info.textContent = `已导出 ${Object.keys(data.localStorage).length} 项本机设置 / 记录、${dbCount} 条知识库与素材，脱敏字段 ${data.redactedFields.length} 类。`;
       toast('备份文件已开始下载');
     } catch (err) {
@@ -10591,8 +9998,8 @@ function openBackupSheet() {
     try {
       const data = await backupRestore.readBackupFile(file);
       const r = await backupRestore.importAll(data, mode);
-      if (msg) msg.textContent = `恢复完成：写入 ${r.localStorage} 项本机数据、${r.indexedDB} 条 IndexedDB 记录（${mode === 'merge' ? '合并' : '覆盖'}模式）。重启晚晚后生效。`;
-      toast('恢复完成，建议重启晚晚');
+      if (msg) msg.textContent = `恢复完成：写入 ${r.localStorage} 项本机数据、${r.indexedDB} 条 IndexedDB 记录（${mode === 'merge' ? '合并' : '覆盖'}模式）。重启大肥鱼后生效。`;
+      toast('恢复完成，建议重启大肥鱼');
     } catch (err) {
       if (msg) msg.textContent = '恢复失败：' + (err && err.message || err);
       toast('恢复失败：' + (err && err.message || err));
@@ -10604,7 +10011,7 @@ function openMore() {
   const quick = [
     menuRow('remind', 'bell', '提醒与时间表', nextReminderText()),
     menuRow('media', 'music', '陪伴 · 听歌看剧', mediaMenuText()),
-    menuRow('creations', 'box', '晚晚的柜子', creationsMenuText()),
+    menuRow('creations', 'box', '大肥鱼的柜子', creationsMenuText()),
   ];
   if (!DESKTOP_APP) quick.push(menuRow('mini', 'window', '小窗模式', '收起成小窗，只留「今天」'));
   openSheet('更多', `
@@ -10613,29 +10020,29 @@ function openMore() {
       <div class="menu-card">${quick.join('')}</div>
     </div>
     <div class="switch-row">
-      <div><b>自主学习</b><span>允许晚晚把聊天和网页里有价值的内容自己存进知识库。关掉后她只能查看、清理，不能再添加；你在设置里手动添加不受影响。</span></div>
+      <div><b>自主学习</b><span>允许大肥鱼把聊天和网页里有价值的内容自己存进知识库。关掉后她只能查看、清理，不能再添加；你在设置里手动添加不受影响。</span></div>
       <label class="switch"><input type="checkbox" id="kbAutoSwitch" ${kbAutoLearnEnabled() ? 'checked' : ''}><i></i></label>
     </div>
     <div class="switch-row">
-      <div><b>写小游戏</b><span>允许晚晚用 send_file 给你写 HTML5 小游戏。写一个要输出几千 token，聊天里也容易顺嘴触发；关着她就不会写，也不会主动提。</span></div>
+      <div><b>写小游戏</b><span>允许大肥鱼用 send_file 给你写 HTML5 小游戏。写一个要输出几千 token，聊天里也容易顺嘴触发；关着她就不会写，也不会主动提。</span></div>
       <label class="switch"><input type="checkbox" id="gameWriteSwitch" ${gameWriteEnabled() ? 'checked' : ''}><i></i></label>
     </div>
     <div class="sheet-actions col">
       <button class="ghost" id="openSettings">设置 · 模型 / 知识库 / 语音 / 外观 / 记忆 / 桌面模式</button>
       <button class="ghost" id="openBackup">数据备份 · 导出 / 恢复</button>
-      ${DESKTOP_APP ? '<button class="ghost" id="openCodeWorkspace">代码工作区 · 和晚晚一起改项目</button>' : ''}
+      ${DESKTOP_APP ? '<button class="ghost" id="openCodeWorkspace">代码工作区 · 和大肥鱼一起改项目</button>' : ''}
       <button class="ghost" id="openDeviceLink">设备互联 · 手机 ↔ 电脑</button>
       <button class="ghost" id="openMedia">陪伴 · 一起听歌 / 看剧</button>
-      <button class="ghost" id="openCreations">📦 晚晚的柜子 · 她自己写的小游戏/故事</button>
+      <button class="ghost" id="openCreations">📦 大肥鱼的柜子 · 她自己写的小游戏/故事</button>
       <button class="ghost" id="resetPos">把她放回原位</button>
       <button class="ghost" id="clearCache">清空今天的提醒状态</button>
     </div>
     <details class="about-fold">
-      <summary>关于晚晚</summary>
+      <summary>关于大肥鱼</summary>
       <div class="about">
-        <p>22 岁的插画师，住在你的手机里。会换衣服、会闹脾气，也会准时叫你下班睡觉。</p>
-        <p class="tiny">3D 模式下：滚轮 / 双指捏合缩放，Shift+拖拽 / 双指横拖转身，双击复位视角。</p>
-        <p class="tiny">3D 形象 "Alina Ip, realistic Asian woman (Animated)" by Jungle Jim，Sketchfab，CC BY 4.0；本地渲染。2D 插画为 AI 生成。默认本地规则回复；在设置里填入你自己的 AI 接口后才会联网，对话只发往你填的接口。</p>
+        <p>大肥鱼，主人身边一条圆滚滚的 Q 版鲸鱼娘。会摆尾、会吐泡泡、会撒娇，也会准时叫主人下班睡觉。</p>
+        <p class="tiny">Q 版动画素材来自 PC2005-cloud/dsh-pet，许可 CC BY-NC-SA 4.0；仅限个人非商用，不得收费分发、内购、广告或企业定制，二创公开须附出处 https://github.com/PC2005-cloud/dsh-pet 。</p>
+        <p class="tiny">默认本地规则回复；在设置里填入你自己的 AI 接口后才会联网，对话只发往你填的接口。</p>
       </div>
     </details>
   `, 'more-sheet');
@@ -10680,7 +10087,7 @@ function openMore() {
 
 boot().then(takePendingChat);
 
-// ---------- postMessage 监听：接住晚晚写的 HTML5 游戏回传结果 ----------
+// ---------- postMessage 监听：接住大肥鱼写的 HTML5 游戏回传结果 ----------
 // 一次性注册（boot 之后、模块末尾），游戏 iframe 里调 parent.postMessage({type:'game-result', score, name}) 就会落到这里
 // 加了"是否有游戏遮罩在跑"的作用域守卫（经验：避免污染其他聊天场景），只在 creations.js 创建的 game-preview-mask 存在时才响应
 window.addEventListener('message', ev => {
@@ -10692,10 +10099,10 @@ window.addEventListener('message', ev => {
   const name = String(data.name || '小游戏');
   if (!Number.isFinite(score)) return; // 非法分数不响应
 
-  // 关闭游戏遮罩（让用户看到聊天窗口里晚晚的回应）；统一走 closeHtmlGame，收掉返回键监听和历史记录
+  // 关闭游戏遮罩（让用户看到聊天窗口里大肥鱼的回应）；统一走 closeHtmlGame，收掉返回键监听和历史记录
   creations.closeHtmlGame();
 
-  // 自动把用户分数说出来，触发晚晚的 AI 回应链路
+  // 自动把用户分数说出来，触发大肥鱼的 AI 回应链路
   const text = `我在你写的${name}里拿了${score}分！`;
   // sendToHer 是内部 async 函数，这里 fire-and-forget（不要 await，消息发出去就行）
   sendToHer(text).catch(() => {

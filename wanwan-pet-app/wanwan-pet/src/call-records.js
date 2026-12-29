@@ -208,7 +208,7 @@ function renderDetail() {
       <div class="cr-transcript">
         ${lines.length ? lines.map(line => `
           <div class="cr-line cr-${line.who}">
-            <span class="cr-who">${line.who === 'me' ? '我' : '晚晚'}</span>
+            <span class="cr-who">${line.who === 'me' ? '我' : '大肥鱼'}</span>
             <p>${esc(line.text)}</p>
             ${formatLineTime(line.at) ? `<time>${esc(formatLineTime(line.at))}</time>` : ''}
           </div>`).join('') : `

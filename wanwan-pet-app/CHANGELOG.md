@@ -1,4 +1,40 @@
-# 晚晚更新记录
+# 大肥鱼更新记录
+
+> 说明：1.2.2 及以前的条目是历史记录，保留当时的名称、安装包文件名与功能描述
+> （如「3D/2D 形象」「冷启动减负」）以便追溯；当前状态以最上方的分支条目为准。
+
+## feature/whale-q-version（Q 版大肥鱼分支，进行中）
+- 去 3D：删除 `alina.glb`、`src/scene.js`、`src/scene3d.js`、`assets3d/scene3d.js`，
+  移除 `three` / `@pixiv/three-vrm` 依赖与 3D 按需加载器；`build.ps1` 不再产出 3D 场景包。
+  `assets3d/` 目录名保留，仍承载 pet.js、hls.min.js、code-workspace.js、doc-readers.js 等非 3D 打包产物。
+- 去 2D 立绘 / 换装 / 投喂：删除 `assets2d/` 25 个文件、`packs/example.json`、
+  `tests/outfit-click.test.js`；`avatar2d.js` 重建为 Q 版动画驱动，交互入口移除换装与投喂。
+- 接入 dsh-pet 的 Q 版大肥鱼动画：新增 `wanwan-pet/assetsq/`（24 段 VP9-alpha WebM +
+  `actions.json`），按状态切换 idle / happy / wave / shy / sleep / wake / angry 等动作。
+- 全量改名「大肥鱼」：`productName`、`appId`（`com.dafeiyu.desktop` / `com.dafeiyu.pet`）、Android
+  包目录与测试包名、NSIS 快捷方式、产物名（`dafeiyu-desktop` / `dafeiyu-setup`、发布目录
+  `大肥鱼-Android/Setup-*`）、发现与互联协议（`DAFEIYU_DISCOVER_v1` / `dafeiyu-link-discovery` /
+  `dafeiyu-link`）、Android 通知渠道 `dafeiyu_*`、包描述、启动说明与人设统一为主仆 / 宠物向，
+  去掉电子女友与 3D 表述；内部 `wwp-*` / `wanwan-*` 键名与临时文件名保留兼容。
+- 构建与测试基线同步：`build.files` 纳入 `wanwan-pet/assetsq/**/*` 与 `wanwan-pet/CREDITS.md`；
+  `npm test` 移除 outfit-click、新增 `tests/q-avatar.test.js`；`tests/lazy-bundles.test.js`
+  改为「不含 3D 痕迹 + 动作清单可解析 + 打包清单」的反向基线；`package-lock.json` 已
+  `npm install --package-lock-only` 清除 three / three-vrm 残留。
+- 素材许可与边界：新增 `wanwan-pet/CREDITS.md`，形象与动画按 **CC BY-NC-SA 4.0**
+  （署名 · 非商业性使用 · 相同方式共享）使用，署名链为 @上善无形 → @ZipZipPipe →
+  PC2005-cloud/dsh-pet；仅限个人自用 / **非商用**，不得收费分发、内购、广告或企业定制，
+  衍生作品须同许可共享；商用须更换已授权素材或取得书面许可。该形象为社区共创，
+  非 DeepSeek 官方形象，未获深度求索背书或授权。
+- 主 bundle 与两个按需包已通过 `build.ps1 bundle` 重打（`assets3d/pet.js` 改为 Q 版驱动，
+  无 3D/旧 2D 痕迹）；`node scripts/test-gate.js` 61 项全部通过。
+- 双端打包并安装：`build.ps1 android-apk` 产出 `大肥鱼-Android-1.2.2.apk`（54.1 MB）并 adb
+  安装到小米 `25019PNF3C`，`com.dafeiyu.pet` 启动正常；`build.ps1 dist-win-installer` 产出
+  `大肥鱼-Setup-1.2.2.exe`（119.5 MB），静默安装到
+  `C:\Users\Administrator\AppData\Local\Programs\wanwan-pet-app\大肥鱼.exe` 并启动，
+  `/v1/health` 返回 `app: dafeiyu-link`，设备互联 TCP/UDP 正常监听 `47820`。
+- `build/installer.nsh` 防火墙规则名由旧「晚晚」改为「大肥鱼 设备互联 TCP/UDP」并兼容清理旧规则；
+  安装过程中旧版开机启动项已迁移为 `electron.app.大肥鱼`；随后运行旧版卸载程序，旧「晚晚」程序目录、
+  卸载注册项与开始菜单快捷方式已移除，新版与共用用户数据不受影响。
 
 ## 1.2.2（已构建并安装）
 

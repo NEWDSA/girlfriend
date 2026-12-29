@@ -1,4 +1,4 @@
-// 晚晚视频陪伴模块
+// 大肥鱼视频陪伴模块
 // 功能：URL播放器 + 自建片库 + AI陪伴上下文注入
 // 架构：纯 DOM + 原生 <video>，零外部依赖，复用现有 openSheet 模式
 import { openWebPage } from './platform.js';

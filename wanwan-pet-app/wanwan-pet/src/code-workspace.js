@@ -90,12 +90,12 @@ function ensureRoot() {
   const root = document.createElement('section');
   root.className = 'cw-root';
   root.hidden = true;
-  root.setAttribute('aria-label', '晚晚的代码工作区');
+  root.setAttribute('aria-label', '大肥鱼的代码工作区');
   root.innerHTML = `
     <header class="cw-topbar">
       <div class="cw-top-left">
-        <button class="cw-icon-btn" id="cwBack" title="返回晚晚" aria-label="返回">←</button>
-        <div class="cw-brand"><b>代码工作区</b><span>晚晚和你一起改项目</span></div>
+        <button class="cw-icon-btn" id="cwBack" title="返回大肥鱼" aria-label="返回">←</button>
+        <div class="cw-brand"><b>代码工作区</b><span>大肥鱼和你一起改项目</span></div>
         <select id="cwProject" class="cw-project-select" title="当前授权项目"></select>
         <button class="cw-btn" id="cwAddProject" title="添加授权项目">添加项目</button>
         <button class="cw-icon-btn" id="cwRemoveProject" title="取消授权当前项目（不删除文件）">移除</button>
@@ -133,8 +133,8 @@ function ensureRoot() {
         <div class="cw-diff-view" id="cwDiffView" hidden></div>
         <div class="cw-welcome" id="cwWelcome">
           <div class="cw-welcome-mark">&lt;/&gt;</div>
-          <h2>晚晚的代码桌</h2>
-          <p>从左侧打开文件，或让晚晚先读代码、找问题。</p>
+          <h2>大肥鱼的代码桌</h2>
+          <p>从左侧打开文件，或让大肥鱼先读代码、找问题。</p>
           <p class="cw-welcome-tip">Ctrl+S 保存 · Ctrl+F 查找 · AI 修改先看差异，接受后才写入</p>
         </div>
         <footer class="cw-statusbar">
@@ -144,7 +144,7 @@ function ensureRoot() {
         </footer>
       </main>
       <aside class="cw-assistant">
-        <div class="cw-assistant-head"><b>晚晚的改动</b><span id="cwProposalCount">0 待确认</span></div>
+        <div class="cw-assistant-head"><b>大肥鱼的改动</b><span id="cwProposalCount">0 待确认</span></div>
         <div class="cw-assistant-scroll" id="cwAssistant"></div>
       </aside>
     </div>
@@ -275,7 +275,7 @@ function renderIdeOptions() {
 }
 
 function renderEmptyProject() {
-  $('#cwTree', S.root).innerHTML = '<div class="cw-empty">还没有授权项目。<br>点上方“添加项目”，选择晚晚可以读写的文件夹。</div>';
+  $('#cwTree', S.root).innerHTML = '<div class="cw-empty">还没有授权项目。<br>点上方“添加项目”，选择大肥鱼可以读写的文件夹。</div>';
   setStatus('等待选择项目');
 }
 
@@ -299,7 +299,7 @@ async function removeProject() {
   if (!p) return;
   const answer = await askModal({
     title: '取消这个项目的授权？',
-    message: `只是不再允许晚晚通过代码工作区访问“${p.name}”，不会删除磁盘上的任何文件。`,
+    message: `只是不再允许大肥鱼通过代码工作区访问“${p.name}”，不会删除磁盘上的任何文件。`,
     buttons: [
       { label: '取消', value: 'cancel' },
       { label: '取消授权', value: 'remove', danger: true },
@@ -732,7 +732,7 @@ function renderDiffMain() {
   const status = proposalStatusText(p);
   box.innerHTML = `
     <div class="cw-diff-toolbar">
-      <div><b>${escapeHtml(p.summary || '晚晚的代码修改')}</b><span class="cw-status-pill ${escapeHtml(p.status)}">${status}</span></div>
+      <div><b>${escapeHtml(p.summary || '大肥鱼的代码修改')}</b><span class="cw-status-pill ${escapeHtml(p.status)}">${status}</span></div>
       <div class="cw-diff-actions">
         ${p.status === 'pending' ? `<button class="cw-btn" data-diff-action="reject">拒绝</button><button class="cw-btn primary" data-diff-action="accept">接受并写入</button>` : ''}
       </div>
@@ -781,11 +781,11 @@ function renderAssistant() {
       <div class="cw-command-head"><span>${c.pending ? '等待/执行中' : (r && r.ok ? '执行成功' : `退出码 ${r && r.code}`)}</span>${r && r.timedOut ? '<em>超时</em>' : ''}</div>
       <code>${escapeHtml(c.command)}</code>
       ${r ? `<pre>${escapeHtml([r.stdout, r.stderr].filter(Boolean).join('\n').slice(0, 5000) || '(没有输出)')}</pre>
-        <button class="cw-link-btn" data-action="command-followup" data-index="${i}">把结果带回聊天，让晚晚继续处理</button>` : ''}
+        <button class="cw-link-btn" data-action="command-followup" data-index="${i}">把结果带回聊天，让大肥鱼继续处理</button>` : ''}
     </div>`;
   }).join('');
   const batches = (S.state && S.state.batches || []).filter(b => b.status === 'applied').slice(0, 5).map(b => `
-    <div class="cw-batch"><span title="${escapeHtml(b.summary || b.id)}">${escapeHtml(b.summary || '晚晚的一次修改')}</span><button class="cw-link-btn" data-action="undo-batch" data-id="${escapeHtml(b.id)}">撤销</button></div>
+    <div class="cw-batch"><span title="${escapeHtml(b.summary || b.id)}">${escapeHtml(b.summary || '大肥鱼的一次修改')}</span><button class="cw-link-btn" data-action="undo-batch" data-id="${escapeHtml(b.id)}">撤销</button></div>
   `).join('');
   const p = currentProject();
   const active = S.activePath && S.tabs.get(S.activePath);
@@ -871,7 +871,7 @@ async function rejectProposal(id) {
 
 async function undoBatch(id) {
   const answer = await askModal({
-    title: '撤销晚晚这次修改？',
+    title: '撤销大肥鱼这次修改？',
     message: '会恢复这批改动前的内容；如果文件之后又被你或 IDE 改过，系统会拒绝撤销，不会强行覆盖。',
     buttons: [
       { label: '取消', value: 'cancel' },

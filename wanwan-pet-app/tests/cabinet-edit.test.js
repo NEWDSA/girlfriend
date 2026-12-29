@@ -109,7 +109,7 @@ async function main() {
   assert.ok(/edit\.onclick[\s\S]{0,120}openCreationEditor/.test(mainjs) || /openCreationEditor/.test(src('creations.js')), '柜子卡片应有编辑入口');
   // 进度回调注入 + 通知
   assert.ok(/onProgress:\s*\(stage, meta\)/.test(mainjs), 'sendToHer 应向 brain.chat 注入 onProgress');
-  assert.ok(/notify\('晚晚 · 写游戏'/.test(mainjs), '写游戏结束应弹通知');
+  assert.ok(/notify\('大肥鱼 · 写游戏'/.test(mainjs), '写游戏结束应弹通知');
 
   // brain.js：onProgress 各阶段回调 + 改游戏失败不再误用 send_file
   assert.ok(/typeof opts\.onProgress/.test(brain), 'brain.chat 应支持 opts.onProgress');

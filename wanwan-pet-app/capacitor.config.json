@@ -1,6 +1,6 @@
 {
-  "appId": "com.wanwan.pet",
-  "appName": "晚晚",
+  "appId": "com.dafeiyu.pet",
+  "appName": "大肥鱼",
   "webDir": "wanwan-pet",
   "android": {
     "allowMixedContent": true

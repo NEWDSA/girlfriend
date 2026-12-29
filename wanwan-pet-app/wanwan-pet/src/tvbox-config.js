@@ -1,6 +1,6 @@
 // TVBox / 猫饭 配置格式解析
 //
-// 背景：晚晚支持 5 种片源格式（苹果CMS JSON / XML / 聚合 JSON / M3U / 解析桥），
+// 背景：大肥鱼支持 5 种片源格式（苹果CMS JSON / XML / 聚合 JSON / M3U / 解析桥），
 // 但 TVBox 这类配置是「一个 JSON 里塞了所有东西」，除 sites 段外还有几块内容
 // 以前被整段丢掉：
 //
@@ -146,7 +146,7 @@ export function parseTvboxConfig(input) {
 }
 
 /**
- * 从配置里挑出「晚晚能直接当片源用」的那些 sites（http 型采集接口）。
+ * 从配置里挑出「大肥鱼能直接当片源用」的那些 sites（http 型采集接口）。
  * @returns [{name, api, type:'cms'}]
  */
 export function usableSites(tvbox) {

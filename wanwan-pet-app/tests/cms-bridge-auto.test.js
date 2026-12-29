@@ -81,7 +81,7 @@ async function main() {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 
   // ============ ② 手机端 Java 三处透传 ============
-  const svc = read('android/app/src/main/java/com/wanwan/pet/DeviceLinkService.java');
+  const svc = read('android/app/src/main/java/com/dafeiyu/pet/DeviceLinkService.java');
   const relayCount = (svc.match(/row\.put\("bridgeUrl"/g) || []).length;
   assert.ok(relayCount >= 3, `广播发现/扫描/announce 监听三处都应透传 bridgeUrl（实测 ${relayCount}）`);
   assert.ok(/data\.optString\("bridgeUrl", ""\)/.test(svc), '应用 optString 安全读取中继地址');

@@ -3,7 +3,7 @@
 // 用途：TVBox / 猫饭一类的配置里常有 headers 段，给某些域名指定专用 UA 或 Referer：
 //   "headers": [{ "host": "hlsztemgsplive.miguvideo.com",
 //                 "header": { "User-Agent": "bingcha/1.1 (mianfeifenxiang) " } }]
-// 晚晚默认用固定 Chrome UA，遇到这类站点会被拒或拿到错误页面。
+// 大肥鱼默认用固定 Chrome UA，遇到这类站点会被拒或拿到错误页面。
 //
 // 设计约束：
 //   - 规则由使用者从自己的配置里导入，程序不内置任何域名；

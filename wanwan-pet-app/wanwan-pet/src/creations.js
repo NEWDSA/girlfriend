@@ -1,4 +1,4 @@
-// creations.js —— 晚晚的"创作柜"：她自己写的小游戏/故事/小诗的持久化容器
+// creations.js —— 大肥鱼的"创作柜"：她自己写的小游戏/故事/小诗的持久化容器
 // 完全自包含，不 import main.js 的任何东西，保持解耦。
 // main.js 在 import 后会注册全局 postMessage 监听来接住游戏结果回传。
 
@@ -53,7 +53,7 @@ export function getCreation(id) {
 }
 
 // 覆盖更新某条创作的内容（不新增、不改 id/createdAt）。用于"改柜子里已有的游戏"：
-// 无论是晚晚用工具改，还是用户手动编辑，都走这里，保证不产生重复条目。
+// 无论是大肥鱼用工具改，还是用户手动编辑，都走这里，保证不产生重复条目。
 export function updateCreation(id, content, meta = {}) {
   const trimmed = String(content || '');
   if (!trimmed) return null;
@@ -106,7 +106,7 @@ function timeAgo(ts) {
 
 // 打开柜子列表；弹层组件由 main.js 显式传入，避免依赖调试全局对象。
 export function openCreationsSheet(showSheet) {
-  const sheetTitle = '晚晚的柜子';
+  const sheetTitle = '大肥鱼的柜子';
   const sheetBodyId = '__creations_body';
 
   // 用 DOM 创建，避免 innerHTML 拼出来的模板字符串太丑

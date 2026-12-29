@@ -136,7 +136,7 @@ function codeResult(fn) {
 function assertMainCodeSender(event) {
   const w = BrowserWindow.fromWebContents(event.sender);
   if (!w || w === petWin || (mainWin && w !== mainWin)) {
-    throw new CodeError('forbidden', '只有晚晚主窗口可以使用代码工作区');
+    throw new CodeError('forbidden', '只有大肥鱼主窗口可以使用代码工作区');
   }
   const current = w.webContents.getURL();
   if (!current.startsWith('file:') || !current.includes('wanwan-pet')) {
@@ -156,8 +156,8 @@ async function runConfirmedCodeCommand(project, args) {
   const parent = mainWin && !mainWin.isDestroyed() ? mainWin : null;
   const choice = await dialog.showMessageBox(parent || undefined, {
     type: 'warning',
-    title: '晚晚想运行项目命令',
-    message: '允许晚晚在已授权项目中执行这条命令吗？',
+    title: '大肥鱼想运行项目命令',
+    message: '允许大肥鱼在已授权项目中执行这条命令吗？',
     detail: `项目：${project.name}\n目录：${project.path}\n\n${command}\n\n超时：${Math.round(timeoutMs / 1000)} 秒。\n命令不是安全沙箱，批准后它可能访问项目目录之外的文件。`,
     buttons: ['拒绝', '允许执行'],
     defaultId: 0,
@@ -193,7 +193,7 @@ function saveState() {
   } catch {}
 }
 function trayTooltip() {
-  const parts = ['晚晚 · 住在桌面上的女朋友'];
+  const parts = ['大肥鱼 · 主人桌上的宠物'];
   if (backgroundMode) parts.push('后台运行中');
   try { if (bgVoice.status().running) parts.push('后台语音陪伴中'); } catch {}
   return parts.join(' · ');
@@ -233,7 +233,7 @@ function createMain(opts = {}) {
   const hidden = !!opts.hidden;
   mainWin = new BrowserWindow({
     width: 1120, height: 740, minWidth: 760, minHeight: 560,
-    title: '晚晚', icon: ICON, autoHideMenuBar: true,
+    title: '大肥鱼', icon: ICON, autoHideMenuBar: true,
     show: !hidden,
     backgroundColor: '#f1e3d3',
     titleBarStyle: 'hidden',
@@ -319,7 +319,7 @@ function notifyTelegramReply(text) {
   const mainUsable = mainWin && !mainWin.isDestroyed();
   const inVisibleChat = mainUsable && mainWin.isVisible() && mainWin.isFocused() && telegram.chatOpen;
   if (inVisibleChat || !Notification.isSupported()) return;
-  const notification = new Notification({ title: '晚晚', body: telegram.redact(text).slice(0, 500) });
+  const notification = new Notification({ title: '大肥鱼', body: telegram.redact(text).slice(0, 500) });
   notification.on('click', () => showMain());
   notification.show();
 }
@@ -446,7 +446,7 @@ deviceLink.on('file-uploaded', file => {
 });
 deviceLink.on('file-offer', offer => {
   if (Notification.isSupported()) {
-    const n = new Notification({ title: '手机发来文件', body: `${offer.name} · 请在晚晚的设备互联页确认接收` });
+    const n = new Notification({ title: '手机发来文件', body: `${offer.name} · 请在大肥鱼的设备互联页确认接收` });
     n.on('click', () => showMain());
     n.show();
   }
@@ -658,7 +658,7 @@ function openWebPageWindow(url, title = '') {
   }
   webWin = new BrowserWindow({
     width: 1040, height: 760, minWidth: 520, minHeight: 420,
-    title: title || '晚晚 · 网页', icon: ICON, autoHideMenuBar: true,
+    title: title || '大肥鱼 · 网页', icon: ICON, autoHideMenuBar: true,
     backgroundColor: '#fdf8f1', titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#fdf8f1', symbolColor: '#7a5a48', height: 44 },
     webPreferences: { preload: PRELOAD, contextIsolation: true, nodeIntegration: false, sandbox: true },
@@ -725,7 +725,7 @@ function openWebPageWindow(url, title = '') {
 
 ipcMain.handle('ww-open-webpage', (event, url, title) => {
   const w = BrowserWindow.fromWebContents(event.sender);
-  // 只有晚晚主界面/桌宠的预加载脚本可以打开网页，外部网页没有这个 IPC 通道。
+  // 只有大肥鱼主界面/桌宠的预加载脚本可以打开网页，外部网页没有这个 IPC 通道。
   if (w !== mainWin && w !== petWin) return { ok: false, error: 'denied' };
   try { return openWebPageWindow(String(url || ''), String(title || '')); }
   catch (e) { return { ok: false, error: String(e && e.message || e) }; }
@@ -800,7 +800,7 @@ function wake() {
 function showReminderNotification(rem) {
   if (!Notification.isSupported()) return;
   const isOne = rem && String(rem.key || '').startsWith('one-');
-  const title = isOne ? '晚晚的提醒' : '晚晚 · ' + ((rem && rem.title) || '提醒');
+  const title = isOne ? '大肥鱼的提醒' : '大肥鱼 · ' + ((rem && rem.title) || '提醒');
   const body = (rem && (rem.line || rem.body || rem.title)) || '时间到啦';
   try {
     const n = new Notification({ title, body, icon: ICON });
@@ -857,7 +857,7 @@ function scheduler() {
     firedAt[k] = true;
     dispatchReminder(r);
   }
-  // 一次性提醒：到点回推给窗口让晚晚开口，触发即销账
+  // 一次性提醒：到点回推给窗口让大肥鱼开口，触发即销账
   if (Array.isArray(remState.ones) && remState.ones.length) {
     const nowMs = Date.now();
     const due = remState.ones.filter(o => o && Number.isFinite(o.at) && o.at <= nowMs);
@@ -894,7 +894,7 @@ function broadcastBgVoiceState() {
 }
 function bgVoiceErrorText(code) {
   const c = String(code || '');
-  if (c === 'script-missing') return '语音识别组件缺失，请重新安装晚晚';
+  if (c === 'script-missing') return '语音识别组件缺失，请重新安装大肥鱼';
   if (c.startsWith('no-zh-recognizer')) return '系统没有中文语音识别引擎，请在 Windows 设置 → 时间和语言 → 语言 里安装中文语音包';
   if (c === 'no-microphone') return '没有检测到麦克风，请检查设备后重试';
   if (c === 'start-timeout') return '语音识别启动超时，请检查麦克风后重试';
@@ -1402,7 +1402,7 @@ ipcMain.handle('ww-code', async (event, op, args = {}) => {
       case 'pick-directory': {
         const parent = mainWin && !mainWin.isDestroyed() ? mainWin : BrowserWindow.fromWebContents(event.sender);
         const result = await dialog.showOpenDialog(parent || undefined, {
-          title: '选择晚晚可以访问的代码项目',
+          title: '选择大肥鱼可以访问的代码项目',
           buttonLabel: '授权这个项目',
           properties: ['openDirectory'],
           defaultPath: args.defaultPath || path.join(__dirname, '..'),
@@ -1507,7 +1507,7 @@ ipcMain.handle('ww-code', async (event, op, args = {}) => {
   }
 });
 
-// ---------- MCP Client（晚晚里调外部工具） ----------
+// ---------- MCP Client（大肥鱼里调外部工具） ----------
 function initMcp() {
   if (mcp) return;
   try { mcp = new McpManager(app); } catch (e) { console.error('[MCP] init fail:', e.message); }
@@ -1538,7 +1538,7 @@ ipcMain.handle('ww-mcp', async (event, op, args = {}) => {
 
 function buildTrayMenu() {
   return Menu.buildFromTemplate([
-    { label: '打开晚晚', click: () => showMain() },
+    { label: '打开大肥鱼', click: () => showMain() },
     { label: '桌面模式', type: 'checkbox', checked: desktopMode, click: item => setDesktopMode(item.checked) },
     {
       label: '后台运行模式', type: 'checkbox', checked: backgroundMode,
@@ -1546,7 +1546,7 @@ function buildTrayMenu() {
         setBackgroundMode(item.checked);
         if (Notification.isSupported()) {
           new Notification({
-            title: '晚晚',
+            title: '大肥鱼',
             body: backgroundMode ? '后台运行模式已开启：隐藏窗口也会继续提醒和陪伴' : '后台运行模式已关闭',
             icon: ICON,
           }).show();

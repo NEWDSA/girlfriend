@@ -254,14 +254,14 @@ function call(method, body) {
   const reply = await new Promise(resolve => {
     const timer = setTimeout(() => resolve(null), 2500);
     client.on('message', msg => { clearTimeout(timer); resolve(JSON.parse(msg.toString('utf8'))); });
-    client.send(Buffer.from('WANWAN_DISCOVER_v1'), discoveryPort, '127.0.0.1');
+    client.send(Buffer.from('DAFEIYU_DISCOVER_v1'), discoveryPort, '127.0.0.1');
   });
   client.close();
   disc.stopDiscovery();
 
   assert.ok(reply, '发现请求应收到回应');
   assert.equal(reply.ok, true, '发现回应应标记成功');
-  assert.equal(reply.protocol, 'wanwan-link-discovery', '发现回应协议名不正确');
+  assert.equal(reply.protocol, 'dafeiyu-link-discovery', '发现回应协议名不正确');
   assert.equal(typeof reply.tcpPort, 'number', '发现回应应带上 TCP 端口');
   assert.ok(Array.isArray(reply.devices), '发现回应应带设备列表');
   assert.ok(!JSON.stringify(reply).includes(publicKeyB64), '发现回应不得包含公钥原文');

@@ -1,7 +1,7 @@
 {
   "name": "wanwan-pet-app",
   "version": "1.2.2",
-  "description": "晚晚 · 陪伴型电子女友（Web / Windows 桌面 / Android）",
+  "description": "大肥鱼 · Q 版鲸鱼娘陪伴应用（Web / Windows 桌面 / Android）",
   "main": "desktop/main.js",
   "scripts": {
     "bundle": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" bundle",
@@ -10,7 +10,7 @@
     "dist:win-installer": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" dist-win-installer",
     "android:sync": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" android-sync",
     "android:apk": "powershell -ExecutionPolicy Bypass -File \"E:\\girlfriend\\wanwan-pet-app\\build.ps1\" android-apk",
-    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/prompt-center.test.js && node tests/skill-center.test.js && node tests/prompt-brain.test.js && node tests/ai-failure.test.js && node tests/device-link.test.js && node tests/link-auth.test.js && node tests/trusted-connect.test.js && node tests/link-announce.test.js && node tests/phone-scan.test.js && node tests/async-link.test.js && node tests/cms-bridge-auto.test.js && node tests/cms-bridge-tray.test.js && node tests/backup-restore.test.js && node tests/cms-source-health.test.js && node tests/cms-plugin-detect.test.js && node tests/cms-bridge.test.js && node tests/tvbox-config.test.js && node tests/lazy-bundles.test.js && node tests/outfit-click.test.js && node tests/video-source-ux.test.js && node tests/video-list-lag.test.js && node tests/hall-cache-source-key.test.js && node tests/overlay-controls.test.js && node tests/background-mode.test.js && node --test tests/rtc-signaling.test.js && node tests/pc-input.test.js && node tests/remote-viewport.test.js && node tests/phone-control-panel.test.js && node tests/remote-input.test.js && node tests/cabinet-edit.test.js && node tests/code-projects.test.js && node tests/code-runtime.test.js && node tests/code-tools.test.js",
+    "test": "node tests/telegram-desktop.test.js && node tests/chat-trim.test.js && node tests/prompt-center.test.js && node tests/skill-center.test.js && node tests/prompt-brain.test.js && node tests/ai-failure.test.js && node tests/device-link.test.js && node tests/link-auth.test.js && node tests/trusted-connect.test.js && node tests/link-announce.test.js && node tests/phone-scan.test.js && node tests/async-link.test.js && node tests/cms-bridge-auto.test.js && node tests/cms-bridge-tray.test.js && node tests/backup-restore.test.js && node tests/cms-source-health.test.js && node tests/cms-plugin-detect.test.js && node tests/cms-bridge.test.js && node tests/tvbox-config.test.js && node tests/lazy-bundles.test.js && node tests/q-avatar.test.js && node tests/video-source-ux.test.js && node tests/video-list-lag.test.js && node tests/hall-cache-source-key.test.js && node tests/overlay-controls.test.js && node tests/background-mode.test.js && node --test tests/rtc-signaling.test.js && node tests/pc-input.test.js && node tests/remote-viewport.test.js && node tests/phone-control-panel.test.js && node tests/remote-input.test.js && node tests/cabinet-edit.test.js && node tests/code-projects.test.js && node tests/code-runtime.test.js && node tests/code-tools.test.js",
     "test:ci": "node scripts/test-gate.js",
     "release:manifest": "node scripts/release-manifest.js"
   },
@@ -19,8 +19,8 @@
   "license": "ISC",
   "type": "commonjs",
   "build": {
-    "appId": "com.wanwan.desktop",
-    "productName": "晚晚",
+    "appId": "com.dafeiyu.desktop",
+    "productName": "大肥鱼",
     "directories": {
       "output": "release"
     },
@@ -31,13 +31,12 @@
       "wanwan-pet/styles.css",
       "wanwan-pet/manifest.webmanifest",
       "wanwan-pet/assets/**/*",
-      "wanwan-pet/assets2d/**/*",
-      "wanwan-pet/assets3d/alina.glb",
+      "wanwan-pet/assetsq/**/*",
+      "wanwan-pet/CREDITS.md",
       "wanwan-pet/assets3d/pet.js",
       "wanwan-pet/assets3d/hls.min.js",
       "wanwan-pet/assets3d/code-workspace.js",
       "wanwan-pet/assets3d/doc-readers.js",
-      "wanwan-pet/assets3d/scene3d.js",
       "package.json"
     ],
     "asar": true,
@@ -49,7 +48,7 @@
       "icon": "wanwan-pet/assets/icon-512.png"
     },
     "portable": {
-      "artifactName": "wanwan-desktop-${version}.exe"
+      "artifactName": "dafeiyu-desktop-${version}.exe"
     },
     "nsis": {
       "oneClick": false,
@@ -57,8 +56,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "晚晚",
-      "artifactName": "wanwan-setup-${version}.exe",
+      "shortcutName": "大肥鱼",
+      "artifactName": "dafeiyu-setup-${version}.exe",
       "include": "build/installer.nsh"
     }
   },
@@ -82,12 +81,10 @@
     "@codemirror/view": "6.38.8",
     "@lezer/highlight": "1.2.3",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@pixiv/three-vrm": "^3.6.1",
     "codemirror": "6.0.2",
     "esbuild": "^0.28.2",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^6.5.438",
-    "three": "^0.180.0",
     "ws": "^8.18.3"
   },
   "devDependencies": {

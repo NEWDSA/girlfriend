@@ -327,7 +327,7 @@ export async function speakText(raw) {
   }
 }
 
-export async function testTts(cfg, text = '你好呀，我是晚晚。今天也要开开心心的。') {
+export async function testTts(cfg, text = '你好呀，我是大肥鱼。今天也要开开心心的。') {
   const t = clean(text);
   stopTts();
   const NO_ZH = '系统语音引擎没有中文语音数据。请在系统设置 → 文本转语音(TTS) 里安装中文语音，或改用 Edge 免费接口';

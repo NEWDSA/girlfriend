@@ -1,4 +1,4 @@
-// 晚晚本地数据全量备份 / 恢复。
+// 大肥鱼本地数据全量备份 / 恢复。
 // 只处理本机 localStorage 与几个已知 IndexedDB，不联网；密钥类字段导出时脱敏。
 
 export const BACKUP_FORMAT = 'wanwan-backup';
@@ -108,7 +108,7 @@ export async function exportAll(appVersion = '') {
 
 export function validateBackup(data) {
   if (!data || typeof data !== 'object') throw new Error('备份文件不是有效 JSON 对象');
-  if (data.format !== BACKUP_FORMAT) throw new Error('不是晚晚备份文件');
+  if (data.format !== BACKUP_FORMAT) throw new Error('不是大肥鱼备份文件');
   if (Number(data.version) !== BACKUP_VERSION) throw new Error(`备份版本不兼容：${data.version}`);
   if (!data.localStorage || typeof data.localStorage !== 'object' || Array.isArray(data.localStorage)) {
     throw new Error('备份缺少 localStorage 数据');

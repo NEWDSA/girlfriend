@@ -1,8 +1,8 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">晚晚</string>
-    <string name="title_activity_main">晚晚</string>
-    <string name="package_name">com.wanwan.pet</string>
-    <string name="custom_url_scheme">com.wanwan.pet</string>
+    <string name="app_name">大肥鱼</string>
+    <string name="title_activity_main">大肥鱼</string>
+    <string name="package_name">com.dafeiyu.pet</string>
+    <string name="custom_url_scheme">com.dafeiyu.pet</string>
     <string name="remote_control_desc">允许电脑在已配对的投屏画面中点击、滑动、返回和输入文字。仅在收到电脑指令时执行，不记录屏幕内容。</string>
 </resources>

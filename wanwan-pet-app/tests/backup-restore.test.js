@@ -48,7 +48,7 @@ async function main() {
   assert.ok(data.redactedFields.includes('apiKey'), '应记录脱敏字段');
   assert.deepEqual(backup.validateBackup(data), true);
 
-  assert.throws(() => backup.validateBackup({ format: 'other' }), /不是晚晚备份文件/);
+  assert.throws(() => backup.validateBackup({ format: 'other' }), /不是大肥鱼备份文件/);
   assert.throws(() => backup.validateBackup({ ...data, version: 99 }), /版本不兼容/);
 
   globalThis.localStorage = makeStorage({ 'wwp-chatLog': 'local-new' });

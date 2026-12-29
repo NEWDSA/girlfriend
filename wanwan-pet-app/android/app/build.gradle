@@ -5,10 +5,10 @@ def wwAbis = (project.findProperty("wwAbis") ?: "arm64-v8a,armeabi-v7a")
         .toString().split(",").collect { it.trim() }.findAll { it }
 
 android {
-    namespace "com.wanwan.pet"
+    namespace "com.dafeiyu.pet"
     compileSdk rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.wanwan.pet"
+        applicationId "com.dafeiyu.pet"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 4

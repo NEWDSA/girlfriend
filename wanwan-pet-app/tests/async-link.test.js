@@ -158,7 +158,7 @@ async function main() {
   assert.equal(rt.error, 'link-timeout');
 
   // ---- 8) 静态结构：Java 真有异步桥、前端真的 await、台上没有遗留同步调用 ----
-  const nativeBridgeSrc = read('android/app/src/main/java/com/wanwan/pet/WanwanNative.java');
+  const nativeBridgeSrc = read('android/app/src/main/java/com/dafeiyu/pet/WanwanNative.java');
   for (const m of ['linkDiscoverAsync', 'linkTrustChallengeAsync', 'linkTrustedConnectAsync']) {
     assert.ok(new RegExp('public void ' + m + '\\(').test(nativeBridgeSrc), `WanwanNative 应有异步方法 ${m}`);
   }

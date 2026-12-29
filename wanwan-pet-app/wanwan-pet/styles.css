@@ -148,7 +148,7 @@ svg { display: block; }
   filter: blur(4px); pointer-events: none;
 }
 .nameplate {
-  position: absolute; left: 50%; bottom: 2px; transform: translateX(-50%);
+  position: absolute; left: 50%; bottom: 2px; transform: translateX(-50%); z-index: 3;
   display: inline-flex; align-items: center; gap: 6px;
   padding: 4px 11px 4px 9px; border-radius: 999px;
   background: rgba(255, 250, 243, .68);
@@ -246,7 +246,7 @@ body:not(.pet-only):not(.sheet-open) .pet:not(.mini):not(.peek) .bubble::after {
 }
 .pet.mini .nameplate { font-size: 10px; padding: 4px 8px; }
 
-.fx { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+.fx { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: visible; }
 .fx .heart {
   position: absolute; left: 50%; top: 36%; width: 12px; height: 12px;
   background: linear-gradient(140deg, #e2a08c, #cd7f68);
@@ -361,12 +361,8 @@ body.mini-mode .home-panel {
 }
 
 /* dock 激活态（当前 tab） */
-body.tab-chat #chatBtn,
-body.tab-fit #fitBtn,
-body.tab-feed #feedBtn { color: var(--accent-deep); }
-body.tab-chat #chatBtn span,
-body.tab-fit #fitBtn span,
-body.tab-feed #feedBtn span { color: var(--accent-deep); }
+body.tab-chat #chatBtn { color: var(--accent-deep); }
+body.tab-chat #chatBtn span { color: var(--accent-deep); }
 
 /* tab 打开时 pet 保持原尺寸（不缩小） */
 
@@ -395,56 +391,8 @@ body.tab-mini .home-panel {
   padding: calc(var(--safe-t) + 92px) 22px calc(var(--safe-b) + 96px);
 }
 
-/* 投喂页：无 head，食物轮播在底部 */
-.page-feed {
-  justify-content: flex-end;
-  padding-bottom: calc(var(--safe-b) + 72px);
-}
-.feed-carousel {
-  flex-shrink: 0;
-  overflow: hidden;
-  padding: 0 8px;
-}
-.feed-track {
-  display: flex;
-  transition: transform .35s cubic-bezier(.2, 1.2, .3, 1);
-  will-change: transform;
-}
-.feed-card {
-  flex: 0 0 calc((100% - 16px) / 3);
-  margin: 0 6px;
-  background: rgba(255,255,255,.72); backdrop-filter: blur(14px);
-  border: 1px solid rgba(255,255,255,.85);
-  border-radius: 20px;
-  padding: 20px 6px 16px;
-  text-align: center;
-  box-shadow: 0 4px 22px rgba(107, 79, 62, .1);
-  transition: transform .2s ease, background .2s ease, box-shadow .2s ease;
-  cursor: pointer;
-}
-.feed-card:active { transform: scale(.95); background: rgba(201, 138, 114, .2); }
-.feed-card .emoji { font-size: 36px; display: block; line-height: 1; margin-bottom: 10px; }
-.feed-card .fname { font-size: 12px; color: #6b4f3e; font-weight: 500; }
-.feed-card .feff { font-size: 10px; color: #a88f7e; margin-top: 3px; }
-.feed-dots {
-  display: flex; justify-content: center; gap: 6px;
-  padding: 12px 0 0;
-}
-.feed-dots span {
-  width: 6px; height: 6px; border-radius: 50%;
-  background: rgba(168, 143, 126, .4);
-  transition: background .2s, transform .2s;
-}
-.feed-dots span.on {
-  background: var(--accent-deep);
-  transform: scale(1.3);
-}
-.feed-history { display: none; }
-
 /* tab 打开时隐藏 home-panel（mini 例外：要显示） */
-body.tab-chat .home-panel,
-body.tab-fit .home-panel,
-body.tab-feed .home-panel { display: none; }
+body.tab-chat .home-panel { display: none; }
 .primary {
   align-self: flex-start; margin-left: 4px;
   padding: 12px 22px; border-radius: 999px;
@@ -728,98 +676,6 @@ body:not(.desktop-app).chat-open .dock button#chatBtn { color: var(--accent); }
 }
 .outfit-card.active .osel { display: inline-flex; }
 
-/* ---------- outfits：底部轮播（居中聚焦式，悬浮在 dock 上方；仅换装 sheet 作用域） ---------- */
-/* 仅移动端、仅换装面板打开时让 dock 浮到遮罩与面板之上，不影响其它 sheet */
-body:not(.desktop-app).ow-open .dock { z-index: 45; }
-/* 悬浮定位只在 sheet 打开瞬间生效；关闭瞬间 .on 移除 → sheet 立刻恢复全屏宽度再下潜 102%，不留白边 */
-body:not(.desktop-app) .sheet.outfit-sheet.on {
-  left: 12px; right: 12px;
-  bottom: calc(var(--safe-b) + 64px); /* dock(48+6+safe-b+2) 上方再留 8px */
-  max-height: none;
-  border-radius: 24px;
-  padding-bottom: 0;
-  box-shadow: 0 18px 44px -20px rgba(70, 44, 31, .5), 0 6px 18px -12px rgba(70, 44, 31, .3);
-}
-body:not(.desktop-app) .sheet.outfit-sheet.on .sheet-head { padding: 14px 16px 6px; }
-body:not(.desktop-app) .sheet.outfit-sheet.on #sheetBody { overflow: hidden; padding: 0 14px 14px; }
-
-.ow-hint { margin: 0 2px 8px; font-size: 12px; color: #8b7162; letter-spacing: .3px; }
-/* 横向可滚动 + CSS scroll-snap：左右滑动浏览，点卡片即换装 */
-.ow-scroll {
-  display: flex; gap: 12px;
-  overflow-x: auto; overflow-y: hidden;
-  scroll-snap-type: x mandatory;
-  padding: 4px 2px 8px;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-}
-.ow-scroll::-webkit-scrollbar { display: none; }
-.ow-card {
-  position: relative; flex: none; width: 160px; scroll-snap-align: start;
-  padding: 6px 6px 9px; border-radius: 18px;
-  background: linear-gradient(180deg, rgba(255, 253, 248, .96), rgba(249, 241, 232, .94));
-  border: 1px solid rgba(126, 94, 75, .1);
-  box-shadow: 0 8px 18px -14px rgba(90, 60, 42, .4);
-  text-align: left;
-  transition: box-shadow .25s ease, transform .2s ease;
-}
-.ow-card:active { transform: scale(.96); }
-.ow-card.wearing { box-shadow: 0 0 0 2px var(--accent), 0 14px 28px -16px rgba(176, 111, 88, .85); }
-.ow-thumb, .ow-swatch {
-  display: block; width: 100%; aspect-ratio: 3 / 4; max-height: 250px;
-  border-radius: 13px; object-fit: cover; object-position: 50% 22%;
-  background: #f3e7d7;
-}
-.ow-swatch {
-  background:
-    radial-gradient(120% 90% at 28% 18%, rgba(255, 255, 255, .6), transparent 58%),
-    linear-gradient(135deg, var(--c), color-mix(in srgb, var(--c) 76%, #7a5546));
-  box-shadow: inset 0 -14px 22px -14px rgba(80, 50, 35, .4), inset 0 1px 0 rgba(255, 255, 255, .35);
-}
-.ow-name {
-  display: block; margin-top: 7px; padding: 0 3px;
-  font-size: 12px; font-weight: 560; color: #4a3830;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.ow-badge {
-  display: none; position: absolute; top: 11px; right: 11px; z-index: 2;
-  align-items: center; gap: 3px; padding: 2px 8px 2px 6px; border-radius: 999px;
-  background: linear-gradient(135deg, #d49a83, #b9745e); color: #fff8f2;
-  font-size: 9.5px; letter-spacing: .6px;
-  box-shadow: 0 4px 10px -4px rgba(150, 84, 60, .9);
-}
-.ow-badge::before {
-  content: ""; width: 9px; height: 9px; background: #fff;
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
-}
-.ow-card.wearing .ow-badge { display: inline-flex; }
-.ow-dots { display: flex; justify-content: center; align-items: center; gap: 6px; margin-top: 12px; height: 8px; }
-.ow-dots i {
-  width: 6px; height: 6px; padding: 0; border: 0; border-radius: 99px;
-  background: rgba(168, 143, 126, .45);
-  transition: transform .25s ease, background-color .25s ease;
-}
-.ow-dots i.on { background: var(--accent-deep); transform: scaleX(1.9); }
-
-/* 桌面端换装：鼠标按住拖动 + 滚轮 + 左右箭头，补齐触摸端「左右滑动浏览」的等价体验 */
-.ow-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.ow-nav { display: none; gap: 6px; flex: none; margin-bottom: 8px; }
-.ow-nav-btn {
-  width: 28px; height: 26px; border: 1px solid rgba(164, 111, 88, .22);
-  border-radius: 12px; background: rgba(255, 255, 255, .78); color: #8b7162;
-  font-size: 18px; line-height: 1; font-family: inherit; cursor: pointer;
-  display: grid; place-items: center; transition: all .12s;
-}
-.ow-nav-btn:hover { border-color: rgba(201, 138, 114, .5); color: #c98a72; }
-.ow-nav-btn:active { transform: scale(.94); }
-body.desktop-app .ow-nav { display: flex; }
-body.desktop-app .ow-scroll { cursor: grab; }
-body.desktop-app .ow-scroll.ow-dragging { cursor: grabbing; user-select: none; }
-/* 不要再给 .ow-card 加 pointer-events: none —— 鼠标按下时卡片失去命中，
-   browser 会把 click 改投到滚动容器，卡片的"点一下就穿上"监听器收不到，
-   电脑端换装点击失效。拖拽误触改由 JS 的 onClickCapture（moved 时拦截）负责。 */
-
 /* schedule */
 .switch-row {
   display: flex; align-items: center; justify-content: space-between; gap: 14px;
@@ -981,19 +837,14 @@ body.desktop-app .ow-scroll.ow-dragging { cursor: grabbing; user-select: none; }
   .clock strong { font-size: 26px; }
 }
 
-/* ---------- 2D avatar: portrait system from wanwan-phone.html ---------- */
-.a2d {
-  position: absolute; inset: 0; border-radius: 22px; overflow: hidden;
-  background: #f3e7d7; box-shadow: var(--shadow);
-  user-select: none; -webkit-user-select: none;
-}
-/* 2D 立绘：容器始终跟随当前图片比例，不再用窄高框 cover 裁掉肩膀和手臂。
-   --a2d-ratio 由 avatar2d.js 在图片加载后写入（高 / 宽）。
-   pet-ws / pet-sh 在 2D 下共同控制等比缩放，不单独拉伸人物。 */
+/* ---------- Q 版大肥鱼：VP9-alpha WebM 透明底动画 ---------- */
+/* 容器沿用 .a2d 类名，复用 main.js 的 --a2d-ratio 舞台测量。
+   --a2d-ratio 由 avatar2d.js 在 video loadedmetadata 后写入（高 / 宽，640×360 → 0.5625）。
+   pet-ws / pet-sh 共同控制等比缩放，不拉伸形象。 */
 body.avatar-2d:not(.pet-only) .pet:not(.mini):not(.peek) {
   width: min(calc(min(80vw, 400px) * var(--pet-ws, 1) * var(--pet-sh, 1)), var(--home-2d-max-w, 9999px));
   height: auto;
-  aspect-ratio: 1 / var(--a2d-ratio, 1.42889);
+  aspect-ratio: 1 / var(--a2d-ratio, 0.5625);
   max-height: var(--home-height);
   top: auto;
   bottom: var(--home-bottom);
@@ -1001,52 +852,24 @@ body.avatar-2d:not(.pet-only) .pet:not(.mini):not(.peek) {
 body.avatar-2d:not(.pet-only).tab-mini .pet.mini {
   width: calc(min(88vw, 430px) * var(--pet-ws, 1) * var(--pet-sh, 1));
   height: auto;
-  aspect-ratio: 1 / var(--a2d-ratio, 1.42889);
+  aspect-ratio: 1 / var(--a2d-ratio, 0.5625);
   max-height: var(--home-height);
   top: auto;
   bottom: var(--home-bottom);
 }
-body.avatar-2d .a2d { border-radius: 0; background: transparent; box-shadow: none; }
-body.avatar-2d .a2d-breathe {
-  -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 8%, #000 91%, transparent 100%), linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
-  -webkit-mask-composite: source-in;
-  mask-image: linear-gradient(180deg, transparent 0, #000 8%, #000 91%, transparent 100%), linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
-  mask-composite: intersect;
-}
-body.avatar-2d .a2d-breathe::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
-  background: radial-gradient(120% 92% at 50% 32%, transparent 52%, var(--room-tint, rgba(112, 78, 56, .22)) 100%);
-  mix-blend-mode: multiply;
-}
-/* 内置立绘已离线抠成真透明图：只留底部渐隐让脚融进地面，不再需要四边羽化和环境色叠乘 */
-body.avatar-2d .a2d.cut .a2d-breathe {
-  -webkit-mask-image: linear-gradient(180deg, #000 0, #000 90%, transparent 100%);
-  mask-image: linear-gradient(180deg, #000 0, #000 90%, transparent 100%);
-}
-body.avatar-2d .a2d.cut .a2d-breathe::after { display: none; }
-body.avatar-2d .a2d-portrait { filter: sepia(.06) saturate(1.04) brightness(1.01); }
-/* 主舞台完整展示：图片按原比例缩入安全框，底部对齐；顶部/左右留出呼吸与轻摇余量。
-   只覆盖普通主舞台，mini / peek / pet-only 继续使用原来的取景方式。 */
-body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d,
-body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d { overflow: visible; }
-body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d-breathe,
-body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d-breathe { inset: 14px 10px 2px; }
-body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d-portrait,
-body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d-portrait {
-  object-fit: contain;
-  object-position: 50% 100%;
-  transform: scale(1.025);
-  transform-origin: 50% 100%;
-}
-body.avatar-2d:not(.pet-only) .pet:not(.peek):not(.mini) .a2d.swapping .a2d-portrait,
-body.avatar-2d:not(.pet-only).tab-mini .pet.mini .a2d.swapping .a2d-portrait { transform: scale(1.025); }
-body.avatar-2d .pet.peek .a2d-portrait { object-position: 50% 10%; }
 body.avatar-2d .pet.peek .bubble { left: calc(100% + 10px); bottom: 32%; max-width: min(62vw, 232px); }
 body.avatar-2d .pet.peek .bubble::after { display: none; }
 body.avatar-2d .pet-shadow { width: 46%; bottom: -4px; }
 body.avatar-2d .nameplate { bottom: 6px; }
+
+/* 视频自带 alpha 通道：容器与视频都必须全透明、无边框、无圆角裁切，否则会出现黑边 */
+.a2d {
+  position: absolute; inset: 0; z-index: 1;
+  background: transparent; border: 0; border-radius: 0; box-shadow: none;
+  user-select: none; -webkit-user-select: none;
+}
 .a2d-breathe {
-  position: absolute; inset: -1.6%;
+  position: absolute; inset: 0;
   transform-origin: 50% 72%;
   animation: a2d-breathe 9s ease-in-out infinite;
   will-change: transform;
@@ -1057,33 +880,15 @@ body.avatar-2d .nameplate { bottom: 6px; }
   animation: a2d-sway 13s ease-in-out infinite;
   will-change: transform;
 }
-.a2d-portrait {
-  position: absolute; inset: 0;
+.a2d-video {
+  display: block;
   width: 100%; height: 100%;
-  object-fit: cover; object-position: 50% 26%;
-  transform: scale(1.015);
-  transition: opacity .3s ease, transform 1.4s cubic-bezier(.2, .7, .2, 1);
+  object-fit: contain; object-position: 50% 100%;
+  background: transparent; border: 0; outline: 0;
+  padding: 0; margin: 0;
+  pointer-events: none;
   -webkit-user-drag: none; -webkit-touch-callout: none;
-  will-change: opacity, transform;
 }
-.a2d-blink { opacity: 0; pointer-events: none; transition: opacity 55ms linear; will-change: opacity; }
-.a2d-blink.blinking { opacity: 1; }
-.a2d.swapping .a2d-portrait { opacity: .15; transform: scale(1.05); }
-.a2d.swapping .a2d-blink { opacity: 0 !important; }
-.a2d::before {
-  content: ""; position: absolute; inset: -15%; z-index: 4;
-  pointer-events: none; opacity: 0;
-  background: linear-gradient(115deg, transparent 38%, rgba(255, 250, 240, .52) 50%, transparent 62%);
-  mix-blend-mode: screen;
-}
-.a2d.changing::before { animation: a2d-sweep .55s ease; }
-.a2d::after {
-  content: ""; position: absolute; inset: 0; z-index: 3;
-  pointer-events: none; opacity: 0; transition: opacity .45s ease;
-  background: radial-gradient(58% 44% at 50% 32%, rgba(238, 152, 152, .42), transparent 72%);
-  mix-blend-mode: soft-light;
-}
-.a2d.blushing::after { opacity: 1; }
 @keyframes a2d-breathe {
   0%, 100% { transform: scale(1) translateY(0); }
   50% { transform: scale(1.017) translateY(-4px); }
@@ -1091,11 +896,6 @@ body.avatar-2d .nameplate { bottom: 6px; }
 @keyframes a2d-sway {
   0%, 100% { transform: rotate(-.35deg) translate3d(-2px, 0, 0); }
   50% { transform: rotate(.35deg) translate3d(2px, -1px, 0); }
-}
-@keyframes a2d-sweep {
-  0% { opacity: 0; transform: translateX(-32%) rotate(.001deg); }
-  32% { opacity: .9; }
-  100% { opacity: 0; transform: translateX(32%) rotate(.001deg); }
 }
 
 /* ---------- chat bar ---------- */
@@ -1567,7 +1367,7 @@ body.desktop-app:not(.pet-only).avatar-2d .pet:not(.mini):not(.peek) {
   top: auto; bottom: var(--home-bottom);
   width: min(calc(min(34vw, 540px) * var(--pet-ws, 1) * var(--pet-sh, 1)), var(--home-2d-max-w, 9999px));
   height: auto;
-  aspect-ratio: 1 / var(--a2d-ratio, 1.42889);
+  aspect-ratio: 1 / var(--a2d-ratio, 0.5625);
   max-height: var(--home-height);
   transition: width .35s ease, height .35s ease, transform .45s cubic-bezier(.22, .9, .3, 1);
 }
@@ -2004,7 +1804,7 @@ body.desktop-app:not(.pet-only) .lightbox .lb-close {
 }
 .quote-bar button:active { background: rgba(0,0,0,.14); }
 
-/* ---------- 晚晚的柜子（creations） ---------- */
+/* ---------- 大肥鱼的柜子（creations） ---------- */
 .creations-list .creation-card {
   display: flex; align-items: center; gap: 10px;
   padding: 12px 14px; border-radius: 12px;
@@ -2078,18 +1878,6 @@ body.desktop-app:not(.pet-only) .lightbox .lb-close {
 .game-preview-bar .gp-fullscreen:active,
 .game-preview-bar .gp-title:active { filter: brightness(.9); }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-
-/* ---- 设置页 · 3D 模型列表 ---- */
-.model3d-list { display: flex; flex-direction: column; gap: 8px; }
-.model3d-row { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 10px 6px 14px; border-radius: 14px; border: 1px solid var(--line); background: rgba(255, 253, 248, .8); cursor: pointer; touch-action: manipulation; }
-.model3d-row.on { border-color: var(--accent); background: rgba(201, 138, 114, .12); }
-.model3d-row:active { background: rgba(201, 138, 114, .2); }
-.model3d-info { flex: 1; min-width: 0; }
-.model3d-info b { display: block; font-size: 13.5px; font-weight: 600; color: var(--ink); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.model3d-info span { display: block; font-size: 11.5px; color: var(--ink-2); }
-.model3d-tag { flex: none; font-size: 11.5px; font-weight: 600; color: var(--accent-deep); }
-.model3d-del { flex: none; min-height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(201, 106, 106, .35); background: rgba(201, 106, 106, .08); color: #c66; font-size: 13px; cursor: pointer; touch-action: manipulation; }
-.model3d-del:active { background: rgba(201, 106, 106, .22); }
 
 /* ---- Telegram Bot 同步（仅作用于设置页该区块） ---- */
 #telegramSettings [hidden] { display: none !important; }
@@ -2530,7 +2318,7 @@ body.code-workspace-open { overflow: hidden; }
   .cw-brand { display: none; }
 }
 
-/* ---------- 晚晚 App 内通话记录（新增区域，全部使用 cr-* 类名） ---------- */
+/* ---------- 大肥鱼 App 内通话记录（新增区域，全部使用 cr-* 类名） ---------- */
 #callRecordSettings { margin: 0 0 4px; }
 #callRecordSettings .switch-row { margin-bottom: 10px; }
 .cr-settings-entry {
@@ -2624,7 +2412,7 @@ body.desktop-app .sheet.full-sheet.cr-sheet { width: min(600px, 52vw); }
 }
 
 
-/* ============ 晚晚看片（新版 · 单视图切换） ============ */
+/* ============ 大肥鱼看片（新版 · 单视图切换） ============ */
 .video-sheet.full-sheet { padding: 0; }
 .video-sheet.full-sheet .sheet-head {
   /* 手机上 WebView 延伸到状态栏底下，12px 会把「看片」标题和 × 顶进状态栏（被电池/信号图标盖住点不到）；

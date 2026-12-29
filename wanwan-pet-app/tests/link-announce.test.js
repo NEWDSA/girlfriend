@@ -101,7 +101,7 @@ default            192.168.43.1        UGScg             en0
   let fakeSocket = null;
   const discovery = new LinkDiscovery({
     port: 47820,
-    buildPayload: () => ({ ok: true, protocol: 'wanwan-link-discovery', kind: 'announce', desktopName: 'PC', tcpPort: 47820, devices: [] }),
+    buildPayload: () => ({ ok: true, protocol: 'dafeiyu-link-discovery', kind: 'announce', desktopName: 'PC', tcpPort: 47820, devices: [] }),
     // 真实 execFile 是异步的，这里必须同样异步，否则测不到「路由未就绪」这个状态。
     runCommand: (cmd, args, done) => setTimeout(() => done(null, winRoute), 5),
     createSocket: () => { fakeSocket = new FakeSocket(); return fakeSocket; },
@@ -123,7 +123,7 @@ default            192.168.43.1        UGScg             en0
   assert.ok(sent.every(s => s.port === 47820), '所有包都用发现端口');
   const payload = JSON.parse(sent[0].text);
   assert.equal(payload.kind, 'announce', 'announce 报文应带 kind=announce');
-  assert.equal(payload.protocol, 'wanwan-link-discovery', '协议标识保持不变');
+  assert.equal(payload.protocol, 'dafeiyu-link-discovery', '协议标识保持不变');
   assert.equal(payload.tcpPort, 47820, '报文应带 TCP 端口供手机连接');
   assert.ok(fakeSocket.broadcast, 'socket 必须开启广播');
 

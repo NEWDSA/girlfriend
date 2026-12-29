@@ -3,18 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
-<meta name="theme-color" content="#f1e3d3">
+<meta name="theme-color" content="#e8f1fb">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="晚晚">
+<meta name="apple-mobile-web-app-title" content="大肥鱼">
 <meta name="app-version" content="1.2.2">
 <meta name="mobile-web-app-capable" content="yes">
-<title>晚晚 · 住在手机里的女朋友</title>
-<meta name="description" content="林晚，22 岁插画师。可拖动的 3D 桌面宠物，会聊天、换装，也会提醒你下班和睡觉。">
+<title>大肥鱼 · 住在手机里的鲸鱼娘</title>
+<meta name="description" content="大肥鱼，主人身边一条圆滚滚的 Q 版鲸鱼娘。会摆尾、会撒娇、会陪主人聊天，也会提醒主人下班和睡觉。">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="assets/icon.png">
 <link rel="apple-touch-icon" href="assets/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=143">
+<link rel="stylesheet" href="styles.css?v=144">
 <script>window.__WW_PHONE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) && !window.wanwanDesktop;</script>
 </head>
 <body>
@@ -47,34 +47,25 @@
 
   <main id="stage">
     <section class="home-panel" id="homePanel" aria-label="今天">
-      <p class="hp-kicker">小窗模式 · 她在你旁边</p>
+      <p class="hp-kicker">小窗模式 · 大肥鱼陪着主人</p>
       <h2>今天</h2>
       <ul id="todayList"></ul>
       <button class="primary" id="backBtn">回到大窗</button>
-      <p class="hp-hint">点右下角的晚晚，也能把她叫回来</p>
+      <p class="hp-hint">点右下角的大肥鱼，也能把它叫回来</p>
     </section>
 
-    <div class="pet" id="pet">
+    <!-- <div class="pet" id="pet">
       <div class="bubble" id="bubble" hidden><span id="bubbleText"></span></div>
-      <canvas id="c" aria-label="晚晚的 3D 形象"></canvas>
       <div class="pet-shadow" aria-hidden="true"></div>
-      <div class="nameplate"><i></i>晚晚<span>在家</span></div>
+      <div class="nameplate"><i></i>大肥鱼<span>在家</span></div>
       <div class="fx" id="fx" aria-hidden="true"></div>
-    </div>
+    </div> -->
   </main>
 
   <nav class="dock" id="dock" aria-label="互动">
     <button id="chatBtn">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a7.5 7.5 0 0 1-10.9 6.7L4 20l1.8-5.1A7.5 7.5 0 1 1 21 11.5z"/></svg>
       <span>聊天</span>
-    </button>
-    <button id="fitBtn">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7a1.9 1.9 0 1 1 1.9 1.9c-.9 0-1.9.5-1.9 1.4v.9"/><path d="M12 11.2 4.6 15.6c-.8.5-.4 1.7.5 1.7h13.8c.9 0 1.3-1.2.5-1.7L12 11.2z"/></svg>
-      <span>换装</span>
-    </button>
-    <button id="feedBtn">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11h14l-1.2 6.2a2 2 0 0 1-2 1.8H8.2a2 2 0 0 1-2-1.8L5 11z"/><path d="M9 11c0-2 .8-3.6 3-3.6s3 1.6 3 3.6"/><path d="M12 4.6v1"/></svg>
-      <span>投喂</span>
     </button>
     <button id="moreBtn" aria-label="更多功能">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.6" y="3.6" width="7" height="7" rx="2"/><rect x="13.4" y="3.6" width="7" height="7" rx="2"/><rect x="3.6" y="13.4" width="7" height="7" rx="2"/><rect x="13.4" y="13.4" width="7" height="7" rx="2"/></svg>
@@ -123,9 +114,9 @@
 
   <div class="loader" id="loader">
     <div class="ring"></div>
-    <span>晚晚正在换衣服…</span>
+    <span>大肥鱼正在游过来…</span>
   </div>
 </div>
-<script src="assets3d/pet.js?v=143"></script>
+<script src="assets3d/pet.js?v=144"></script>
 </body>
 </html>

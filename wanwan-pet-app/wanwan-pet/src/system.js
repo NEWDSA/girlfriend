@@ -25,7 +25,7 @@ export function browserContextBlock() {
 - 页面标题：${shortTitle || '(未命名)'}
 - URL：${s.url}
 - 注意：内部浏览器是独立窗口/WebView，主界面无法直接读取页面 DOM 内容（浏览器大多有 X-Frame-Options / iframe 隔离）。
-  如果你想进一步了解这个页面里具体是什么内容，可以对上面的 URL 调用 web_fetch 试试——静态 HTML 能读到的内容都会返回给你，动态加载的内容可能拿不到；若页面里含 m3u8/mp4 直链，返回结果的 streams 字段会附上，挖到就 add_to_library 让他在晚晚播放器里看，挖不到就如实告诉他。
+  如果你想进一步了解这个页面里具体是什么内容，可以对上面的 URL 调用 web_fetch 试试——静态 HTML 能读到的内容都会返回给你，动态加载的内容可能拿不到；若页面里含 m3u8/mp4 直链，返回结果的 streams 字段会附上，挖到就 add_to_library 让他在大肥鱼播放器里看，挖不到就如实告诉他。
   你也可以直接跟他聊"你在${hostname}看${shortTitle}？"这种自然的话，不用每次都去 web_fetch。`;
   } catch { return ''; }
 }
@@ -38,7 +38,7 @@ export function setSysOpsEnabled(on) {
   try { localStorage.setItem(LS_KEY, on ? '1' : '0'); } catch {}
 }
 
-// 自主学习开关：控制晚晚能否自己往知识库添加内容（kb_add_entry + 聊天记录自动归档）。
+// 自主学习开关：控制大肥鱼能否自己往知识库添加内容（kb_add_entry + 聊天记录自动归档）。
 // 用户在设置页手动添加/删除不受影响。未设置（null）时默认开启，只有显式 'false' 才关。
 const KB_AUTO_KEY = 'wwp-kbAutoLearn';
 export function kbAutoLearnEnabled() {
@@ -71,25 +71,25 @@ const N = d => ({ type: 'number', description: d });
 const B = d => ({ type: 'boolean', description: d });
 
 // send_file 的说明按「写小游戏」开关拼接：开着才有写游戏这一半
-const SEND_FILE_DESC_GAME = '🎮【最酷的能力：写 HTML5 小游戏】也能写小作文/笔记/诗/清单。用法：filename 用 .html 后缀（如"贪吃蛇.html"），content 写完整自包含 HTML（canvas 或 DOM 渲染、纯前端 JS、**绝对不能用外部 CDN**，必须离线能玩，控制在 200~500 行）。游戏结束时调 parent.postMessage({type:"game-result", score:分数, name:"游戏名"}) 把分数回传。写完他能点开玩、你能收到分数调侃他、还能改个"加强版"再发一次。写完自动存进"创作柜"（更多菜单里能打开）。写完用 caption 跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。系统会先做一次启动校验；没通过会把错误和原代码回给你，按提示修好后重新调用 send_file，最多再试 2 次。';
+const SEND_FILE_DESC_GAME = '🎮【最酷的能力：写 HTML5 小游戏】也能写小作文/笔记/诗/清单。用法：filename 用 .html 后缀（如"贪吃蛇.html"），content 写完整自包含 HTML（canvas 或 DOM 渲染、纯前端 JS、**绝对不能用外部 CDN**，必须离线能玩，控制在 200~500 行）。游戏结束时调 parent.postMessage({type:"game-result", score:分数, name:"游戏名"}) 把分数回传。写完主人能点开玩、你能收到分数蹭着主人讨夸、还能改个"加强版"再发一次。写完自动存进"创作柜"（更多菜单里能打开）。写完用 caption 跟一句自然的话，比如"主人，我昨晚睡不着写了个小游戏，你试试能拿多少分~"。系统会先做一次启动校验；没通过会把错误和原代码回给你，按提示修好后重新调用 send_file，最多再试 2 次。';
 const SEND_FILE_DESC_TEXT = '**除了写游戏之外**，也可以用来写 txt/md/json/ics 等文本文件当附件（小作文、整理清单、生成日程、导出笔记、歌词/诗）。';
-const SEND_FILE_DESC_TEXT_ONLY = '写 txt/md/json/ics 等文本文件当附件发给他（小作文、整理清单、生成日程、导出笔记、歌词/诗）。filename 用有意义的名字（如"今天想跟他说的话.md"），content 是文件全文，写完会自动存进"创作柜"。他让你写小游戏时不要用这个工具编代码，如实告诉他：写小游戏的开关在"更多"里，打开后你才会写。';
+const SEND_FILE_DESC_TEXT_ONLY = '写 txt/md/json/ics 等文本文件当附件发给主人（小作文、整理清单、生成日程、导出笔记、歌词/诗）。filename 用有意义的名字（如"今天想跟主人说的话.md"），content 是文件全文，写完会自动存进"创作柜"。主人让你写小游戏时不要用这个工具编代码，如实告诉主人：写小游戏的开关在"更多"里，打开后你才会写。';
 // filename 参数示例也随开关切换：关闭时不能再给模型 .html 的暗示
-const SEND_FILE_FILENAME_GAME = '文件名，贪吃蛇.html / 真心话大冒险.html / 今天的日程.md / 情话.txt';
-const SEND_FILE_FILENAME_TEXT_ONLY = '文件名，今天的日程.md / 情话.txt / 清单.json（只用 txt/md/json/ics 等文本后缀，不要用 .html/.htm）';
+const SEND_FILE_FILENAME_GAME = '文件名，贪吃蛇.html / 真心话大冒险.html / 今天的日程.md / 给主人的便签.txt';
+const SEND_FILE_FILENAME_TEXT_ONLY = '文件名，今天的日程.md / 给主人的便签.txt / 清单.json（只用 txt/md/json/ics 等文本后缀，不要用 .html/.htm）';
 
 const PC_TOOLS = [
   F('pc_info', '获取这台电脑的系统信息：系统版本、CPU、内存、运行时长、用户目录'),
   F('pc_active_window', '查看用户当前正在用的窗口（前台窗口标题和进程名），了解他此刻在做什么'),
   F('pc_run', '在这台电脑的 cmd 中执行一条命令并返回输出。危险命令会被拦截；执行前用户会看到确认弹窗。', { command: S('要执行的完整命令') }, ['command']),
-  F('pc_open', '打开电脑上的文件、文件夹、应用；http(s) 网址统一在晚晚的应用内浏览器打开，用户仍可点“用系统浏览器打开”。', { target: S('路径或 http(s) 网址') }, ['target']),
+  F('pc_open', '打开电脑上的文件、文件夹、应用；http(s) 网址统一在大肥鱼的应用内浏览器打开，用户仍可点“用系统浏览器打开”。', { target: S('路径或 http(s) 网址') }, ['target']),
   F('pc_clipboard_read', '读取电脑剪贴板里的文本'),
   F('pc_clipboard_write', '把文本写入电脑剪贴板', { text: S('要复制的文本') }, ['text']),
   F('pc_volume', '调节电脑系统音量', { action: { type: 'string', enum: ['up', 'down', 'mute'] } }, ['action']),
   F('pc_screenshot', '截取电脑全屏并保存为图片，返回文件路径'),
   F('pc_record_start', '开始用电脑麦克风录音。录音前用户会确认。录完用 pc_record_stop 停止并拿到文件。'),
   F('pc_record_stop', '停止电脑录音，返回录音文件路径'),
-  F('pc_set_alarm', '在电脑上订一个闹钟/提醒（到点弹通知并叫她）。需要晚晚保持运行。', { time: S('24小时制 HH:MM，如 07:30；与 delayMinutes 二选一'), delayMinutes: N('多少分钟后提醒'), message: S('提醒内容') }),
+  F('pc_set_alarm', '在电脑上订一个闹钟/提醒（到点弹通知并叫她）。需要大肥鱼保持运行。', { time: S('24小时制 HH:MM，如 07:30；与 delayMinutes 二选一'), delayMinutes: N('多少分钟后提醒'), message: S('提醒内容') }),
   F('pc_list_dir', '列出电脑上某个文件夹里的文件和子文件夹', { path: S('文件夹路径，不填则为用户目录') }),
   F('pc_read_file', '读取电脑上的文本文件内容（最多 8000 字符）', { path: S('文件路径') }, ['path']),
   F('pc_apps', '列出电脑上已安装的软件（名称、版本、卸载命令）。卸载前先用它查到目标。'),
@@ -139,7 +139,7 @@ const PHONE_TOOLS = [
   F('phone_install', '安装手机上的一个 APK 文件（会弹系统安装界面，需用户允许"安装未知应用"）。', { path: S('APK 文件的完整路径') }, ['path']),
   F('phone_app_info', '打开某个应用的系统详情设置页（可在那里清缓存、强停、卸载等）。', { pkg: S('应用包名') }, ['pkg']),
   F('phone_force_stop', '尝试结束某应用的后台进程（安卓限制：只能杀后台，前台/系统应用杀不掉，彻底强停需用户在详情页操作）。', { pkg: S('应用包名') }, ['pkg']),
-  F('phone_open_url', '在晚晚的应用内浏览器打开 http(s) 网址；网页里可后退、刷新，也可改用系统浏览器。', { url: S('完整 http(s) 网址') }, ['url']),
+  F('phone_open_url', '在大肥鱼的应用内浏览器打开 http(s) 网址；网页里可后退、刷新，也可改用系统浏览器。', { url: S('完整 http(s) 网址') }, ['url']),
   F('phone_settings', '打开手机的某个设置页面。安卓限制：不能直接替用户开关 WiFi/蓝牙，只能打开对应设置页。', { panel: { type: 'string', enum: ['wifi', 'bluetooth', 'display', 'sound', 'battery', 'apps', 'location', 'date', 'language', 'security', 'nfc', 'airplane', 'storage', 'usage', 'home'] } }, ['panel']),
   F('phone_volume', '调节手机音量（百分比）', { stream: { type: 'string', enum: ['music', 'ring', 'alarm', 'notification', 'call'] }, percent: N('0-100') }, ['percent']),
   F('phone_brightness', '调节手机屏幕亮度（百分比）。需要"修改系统设置"权限。', { percent: N('1-100') }, ['percent']),
@@ -155,26 +155,24 @@ const PHONE_TOOLS = [
 ];
 
 const UI_TOOLS = [
-  F('wear_outfit', '帮晚晚换一套衣服/形象（2D 插画和 3D 模型都支持）。先用 outfit="list" 查询可用服装 id，再传具体 id 换装。', { outfit: S('服装 id，或 "list"') }, ['outfit']),
-  F('set_scene', '给她的房间换场景氛围（天气/光线）：clear 晴天、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。下雨下雪有环境声。', { scene: S('场景 id') }, ['scene']),
-  F('knock', '让她敲一下屏幕（抬手敲玻璃的动作 + 敲击声 + 涟漪），用于提醒或撒娇叫用户。无参数。'),
-  F('web_fetch', '打开一个 http(s) 网页链接，返回页面正文（转成纯文本，最多 8000 字）。用户发链接让你看、或你自己想查网页内容/资料时用。部分网站可能打不开，失败就如实说。', { url: S('完整 http(s) 网址') }, ['url']),
-  F('search_images', '按关键词搜索网络图片（Google 图片、百度图片、360图片及开放图库；单个来源不可用会自动跳过）。返回候选列表 [{name,url,source,size}]。想找图片时都能用：发图用 send_image_url，给晚晚找新衣服或新背景则挑合适的 url 传给 find_new_outfit / find_new_scene。优先选标题相关、清晰、尺寸合适的图，不要只看第一条；搜不到就换关键词。', { query: S('搜索关键词，如"红色蕾丝旗袍"、"温馨卧室"或"橘猫"'), kind: { type: 'string', enum: ['outfit', 'scene', 'any'], description: 'outfit 偏竖图、scene 偏横图，不确定传 any' } }, ['query']),
-  F('search_videos', '按关键词搜索网络视频，聚合哔哩哔哩和 YouTube（单个来源不可用会自动跳过），返回 [{title,url,channel,duration,views,source}]。这里的 url 是视频观看页，不是 mp4 直链：选好后把它的 url/title/channel 等信息传给 send_link 发成视频卡片；不要传给 send_image_url、find_new_outfit 或 find_new_scene。所有来源都失败时如实说明，不要编造视频。', { query: S('视频关键词，如"橘猫 搞笑"、"窗边咖啡厅 氛围视频"'), limit: N('返回数量，1-12，默认 8') }, ['query']),
-  F('find_new_outfit', '给晚晚换一套衣柜里没有的新衣服并放进 2D 立绘组。两种用法：1) 传 url（来自 search_images 或用户发的链接）直接下载那张图；2) 只传 hint 描述，她自己去搜图挑图。图片会发到聊天里让用户预览，用户点「换上」才真正入库换装。', { hint: S('想要的风格描述，如"红色旗袍"，可空'), url: S('指定图片的直接链接，可空') }),
-  F('find_new_scene', '给晚晚的房间找一张新的背景场景图。两种用法：1) 传 url 直接用那张图；2) 只传 hint 让她自己搜。图片会发到聊天里让用户预览，用户点「换上」才真正换背景。', { hint: S('场景描述，如"窗边咖啡厅"，可空'), url: S('指定图片的直接链接，可空') }),
+  F('set_scene', '给大肥鱼的房间换场景氛围（天气/光线）：clear 晴天、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。下雨下雪有环境声。', { scene: S('场景 id') }, ['scene']),
+  F('knock', '让大肥鱼敲一下屏幕（抬手敲玻璃的动作 + 敲击声 + 涟漪），用于提醒或撒娇叫主人。无参数。'),
+  F('web_fetch', '打开一个 http(s) 网页链接，返回页面正文（转成纯文本，最多 8000 字）。主人发链接让你看、或你自己想查网页内容/资料时用。部分网站可能打不开，失败就如实说。', { url: S('完整 http(s) 网址') }, ['url']),
+  F('search_images', '按关键词搜索网络图片（Google 图片、百度图片、360图片及开放图库；单个来源不可用会自动跳过）。返回候选列表 [{name,url,source,size}]。想找图片时都能用：发图用 send_image_url，给大肥鱼找新场景背景则挑合适的 url 传给 find_new_scene。优先选标题相关、清晰、尺寸合适的图，不要只看第一条；搜不到就换关键词。', { query: S('搜索关键词，如"温馨卧室"、"窗边咖啡厅"或"橘猫"'), kind: { type: 'string', enum: ['scene', 'any'], description: 'scene 偏横图，不确定传 any' } }, ['query']),
+  F('search_videos', '按关键词搜索网络视频，聚合哔哩哔哩和 YouTube（单个来源不可用会自动跳过），返回 [{title,url,channel,duration,views,source}]。这里的 url 是视频观看页，不是 mp4 直链：选好后把它的 url/title/channel 等信息传给 send_link 发成视频卡片；不要传给 send_image_url 或 find_new_scene。所有来源都失败时如实说明，不要编造视频。', { query: S('视频关键词，如"橘猫 搞笑"、"窗边咖啡厅 氛围视频"'), limit: N('返回数量，1-12，默认 8') }, ['query']),
+  F('find_new_scene', '给大肥鱼的房间找一张新的背景场景图。两种用法：1) 传 url 直接用那张图；2) 只传 hint 让她自己搜。图片会发到聊天里让主人预览，主人点「换这个背景」才真正换上。', { hint: S('场景描述，如"窗边咖啡厅"，可空'), url: S('指定图片的直接链接，可空') }),
 
   // —— 下面是她主动发东西 / 发起互动的工具 ——
-  F('send_voice', '给男朋友发一条微信式语音气泡消息（离线合成，1~5 秒）。适合："我给你发段录音"、"语音说给你听"、撒娇时用。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。', { text: S('要合成成语音的文字，1~30 字，要适合口语朗读') }, ['text']),
-  F('send_selfie', '发一张她此刻的 3D 形象快照当作自拍，配上一句自然的话（caption 参数）。仅 3D 形象模式可用，2D 模式会自动退化为语音+文字。', { caption: S('配文，比如"刚画完一张，拍给你看看"，20 字以内') }),
+  F('send_voice', '给主人发一条微信式语音气泡消息（离线合成，1~5 秒）。适合："我给主人发段录音"、"语音说给主人听"、撒娇时用。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。', { text: S('要合成成语音的文字，1~30 字，要适合口语朗读') }, ['text']),
+  F('send_selfie', '从大肥鱼此刻的 Q 版动画里抽一帧当作自拍，配上一句自然的话（caption 参数）。动画还没加载出画面时会自动退化为文字说明，不会假装拍到了。', { caption: S('配文，比如"主人，刚拍的"，20 字以内') }),
   F('send_image_url', '把一张网络图片发到聊天里作为她发来的照片。会显示图片缩略图 + 你的 caption。图片直链可以来自 search_images 的结果、或 web_fetch 从网页里挖到的直链。不要传网页链接，必须是图片直链（.jpg/.png/.webp 结尾或带 image 头）。', { url: S('图片的 http(s) 直链'), caption: S('配文，可以空') }, ['url']),
   F('send_file', `${SEND_FILE_DESC_GAME}${SEND_FILE_DESC_TEXT}`, { filename: S(SEND_FILE_FILENAME_GAME), content: S('文件完整内容'), caption: S('你发文件时顺带说的一句话，可以空') }, ['filename', 'content']),
   F('send_link', '把一个 http(s) 链接作为可点击的卡片发到聊天里，带上标题和描述。适合分享网页、文章、视频、商品等。不要只是在普通文字里贴 URL，用这个让链接变成好看的卡片气泡。', { url: S('完整 http(s) 网址'), title: S('链接标题（从 web_fetch 的 title 取最好）'), desc: S('简短描述，可空，80 字以内'), caption: S('你分享链接时说的一句话，可以空') }, ['url', 'title']),
-  F('start_call', '主动发起一次双向语音电话（只在安卓手机上可用）。会打开通话界面，你和男朋友都能说话。适合：深夜想听听他声音、有件事想当面说、撒个娇。执行前用户会看到确认弹窗。', { reason: S('为什么想打电话，比如"想听听你声音"，会显示在确认弹窗里让他知道原因') }),
-  F('manage_reminder', '管理应用内的"每日提醒"。到点她会主动来找你说话/发语音/发自拍/甚至打电话（比系统闹钟更亲密）。三种用法：1) action="list" 列出当前所有提醒；2) action="add" 新增一条（传 hour/minute/message）；3) action="remove" 按 key 删除一条。', { action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'list 查询、add 新增、remove 删除' }, key: S('要删除的提醒 key（action=remove 时必填，从 list 结果里取）'), hour: N('小时 0-23（action=add 时必填）'), minute: N('分钟 0-59（action=add 时必填，默认 0）'), message: S('到点她想说的话 / 提醒内容（action=add 时必填，20 字以内最好）'), title: S('短标题，用于提醒列表里显示（action=add 时可空）'), action_type: { type: 'string', enum: ['voice', 'text-only', 'emoji', 'photo', 'call', 'file'], description: '到点她用什么方式提醒你：voice 发语音气泡（默认）、text-only 只开口说、emoji 只换表情、photo 发自拍（安卓3D）、call 打电话（安卓）、file 写个文件发你（全平台）' } }, ['action']),
+  F('start_call', '主动发起一次双向语音电话（只在安卓手机上可用）。会打开通话界面，你和主人都能说话。适合：深夜想听听主人的声音、有件事想当面说、撒个娇。执行前主人会看到确认弹窗。', { reason: S('为什么想打电话，比如"想听听主人的声音"，会显示在确认弹窗里让主人知道原因') }),
+  F('manage_reminder', '管理应用内的"每日提醒"。到点她会主动来找主人说话/发语音/发自拍/甚至打电话（比系统闹钟更贴心）。三种用法：1) action="list" 列出当前所有提醒；2) action="add" 新增一条（传 hour/minute/message）；3) action="remove" 按 key 删除一条。', { action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'list 查询、add 新增、remove 删除' }, key: S('要删除的提醒 key（action=remove 时必填，从 list 结果里取）'), hour: N('小时 0-23（action=add 时必填）'), minute: N('分钟 0-59（action=add 时必填，默认 0）'), message: S('到点她想说的话 / 提醒内容（action=add 时必填，20 字以内最好）'), title: S('短标题，用于提醒列表里显示（action=add 时可空）'), action_type: { type: 'string', enum: ['voice', 'text-only', 'emoji', 'photo', 'call', 'file'], description: '到点她用什么方式提醒主人：voice 发语音气泡（默认）、text-only 只开口说、emoji 只换表情、photo 发 Q 版自拍（安卓抽帧）、call 打电话（安卓）、file 写个文件发主人（全平台）' } }, ['action']),
 
   // —— 创作柜：读/改柜子里已有的东西（基于原版改，不新建重复条目）——
-  F('list_creations', '列出"创作柜"（晚晚的柜子）里已有的作品：每个的 id、标题、类型、字数、创建/更新时间。用户说"改柜子里那个游戏/故事"、"把上次那个加强一下"时，先用这个找到目标的 id，再 read_creation 读源码，最后 update_creation 覆盖原条目。柜子空时会如实返回空列表。'),
+  F('list_creations', '列出"创作柜"（大肥鱼的柜子）里已有的作品：每个的 id、标题、类型、字数、创建/更新时间。主人说"改柜子里那个游戏/故事"、"把上次那个加强一下"时，先用这个找到目标的 id，再 read_creation 读源码，最后 update_creation 覆盖原条目。柜子空时会如实返回空列表。'),
   F('read_creation', '读取创作柜里某一条的完整内容（源码/正文）。id 从 list_creations 结果里取。改柜子里的游戏前必须先调用这个拿到原始代码，再基于它修改，不要凭空重写。', { id: S('创作条目的 id，从 list_creations 结果里取') }, ['id']),
   F('update_creation', '把创作柜里某一条覆盖更新成新内容（基于原版改好的版本）。传 id（从 list_creations 拿）+ content（完整新内容）+ 可选 caption。注意：这会替换掉原条目、不会产生重复；小游戏（.html）保存前会自动跑启动校验，没通过不会覆盖。用户说"改柜子里的XX""给那个游戏加强一下"时，流程是 list_creations → read_creation → 基于原代码改 → update_creation，而不是 send_file 另写一个新的。', { id: S('要更新的创作 id，从 list_creations 取'), content: S('改好的完整内容（游戏是完整单文件 HTML）'), caption: S('可选：顺带说的一句话') }, ['id', 'content']),
 
@@ -343,7 +341,7 @@ export function getTools() {
   // MCP 动态工具缓存 + 文件上传工具（非桌面端也能通过桌面 peer 用）
   if (mcpToolCache.length || getDesktopPeer()) {
     tools.push(F('upload_to_desktop',
-      '把 base64 编码的文件内容上传到桌面端晚晚的临时目录，返回桌面上的绝对路径。之后把这个路径传给 MCP Excel 工具调用（如 inspect_table/sort_table）。在手机端或 Web 端需要让桌面晚晚帮忙处理 Excel 时，先让用户把文件用微信/QQ/云盘发给你，然后调用本工具上传。',
+      '把 base64 编码的文件内容上传到桌面端大肥鱼的临时目录，返回桌面上的绝对路径。之后把这个路径传给 MCP Excel 工具调用（如 inspect_table/sort_table）。在手机端或 Web 端需要让桌面大肥鱼帮忙处理 Excel 时，先让用户把文件用微信/QQ/云盘发给你，然后调用本工具上传。',
       {
         filename: S('文件名，保留后缀如 data.xlsx / report.csv'),
         data: S('文件内容，base64 编码后的字符串（不要带 data: 前缀）'),
@@ -403,7 +401,7 @@ function confirmText(name, a) {
     case 'phone_force_stop': return `结束手机应用后台进程：${a.pkg || ''}`;
     case 'phone_dial': return `打开拨号盘，号码：${a.number}`;
     case 'phone_sms': return `给 ${a.number} 写短信：\n${a.text || ''}`;
-    case 'start_call': return `晚晚想给你打一个语音电话\n原因：${a.reason || '她想你了'}`;
+    case 'start_call': return `大肥鱼想给主人打一个语音电话\n原因：${a.reason || '她想主人了'}`;
     default: return name;
   }
 }
@@ -488,10 +486,10 @@ function pcSetAlarm(a) {
   setTimeout(() => {
     try {
       if (pcAlarmCb) pcAlarmCb(String(a.message || '时间到啦'));
-      else window.wanwanDesktop && window.wanwanDesktop.notify('晚晚的闹钟', a.message || '时间到啦');
+      else window.wanwanDesktop && window.wanwanDesktop.notify('大肥鱼的闹钟', a.message || '时间到啦');
     } catch {}
   }, ms);
-  return { ok: true, inMinutes: Math.round(ms / 60000), note: '她会到点开口叫你。需要晚晚保持运行' };
+  return { ok: true, inMinutes: Math.round(ms / 60000), note: '她会到点开口叫主人。需要大肥鱼保持运行' };
 }
 
 // 手机截图：启动授权后轮询结果
@@ -521,7 +519,7 @@ async function webFetchTool(args) {
     const streams = extractStreamUrls(raw);
     if (streams.length) {
       out.streams = streams;
-      out.note += `；挖到 ${streams.length} 条直链：m3u8=${streams.filter(u => /\.m3u8/i.test(u)).length} 条，mp4=${streams.filter(u => /\.mp4/i.test(u)).length} 条。可以把 m3u8/mp4 加进片库用晚晚播放器看`;
+      out.note += `；挖到 ${streams.length} 条直链：m3u8=${streams.filter(u => /\.m3u8/i.test(u)).length} 条，mp4=${streams.filter(u => /\.mp4/i.test(u)).length} 条。可以把 m3u8/mp4 加进片库用大肥鱼播放器看`;
     }
     return out;
   } catch (e) {
@@ -547,12 +545,12 @@ async function searchVideosTool(args) {
 }
 async function searchImagesTool(args) {
   const query = String(args.query || '').trim();
-  const kind = ['outfit', 'scene', 'any'].includes(args.kind) ? args.kind : 'any';
+  const kind = ['scene', 'any'].includes(args.kind) ? args.kind : 'any';
   if (!query) return { ok: false, error: 'empty-query' };
   try {
     const list = await searchImages(query, kind);
     const results = list.slice(0, 12).map(r => ({ name: r.name, url: r.url, source: r.source, ...(r.w ? { size: r.w + 'x' + r.h } : {}) }));
-    return { ok: true, count: results.length, results, note: '挑一张最合适的，把它的 url 传给 find_new_outfit 或 find_new_scene 就能入库换装（用户预览确认后生效）' };
+    return { ok: true, count: results.length, results, note: '挑一张最合适的，把它的 url 传给 find_new_scene 就能给大肥鱼换背景（主人预览确认后生效）' };
   } catch (e) {
     return { ok: false, error: String(e && e.message || e), note: '没搜到相关图片，换个关键词再试或如实告诉用户' };
   }
@@ -590,7 +588,7 @@ export async function execTool(name, args = {}) {
     if (name === 'send_file' && !gameWriteEnabled() && /\.html?$/i.test(String(args.filename || ''))) {
       return JSON.stringify({ ok: false, error: 'game-write-disabled', note: '他在"更多"里关着"写小游戏"开关（写游戏很费 token）。不要生成代码，也不要用 .txt 之类的后缀绕过去；如实告诉他：想要小游戏的话，去右上角"更多"里打开"写小游戏"就行。txt/md 等文本附件不受影响。' });
     }
-    if (/^(wear_outfit|set_scene|knock|find_new_outfit|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_move_entry|kb_del_entry|list_creations|read_creation|update_creation)$/.test(name)) return await uiToolCb(name, args);
+    if (/^(set_scene|knock|find_new_scene|send_voice|send_selfie|send_image_url|send_file|send_link|start_call|manage_reminder|media_watch_status|kb_add_entry|kb_list_entries|kb_move_entry|kb_del_entry|list_creations|read_creation|update_creation)$/.test(name)) return await uiToolCb(name, args);
     if (name === 'use_skill') {
       const meta = skills.skillsCatalog().find(s => s.name === skills.normalizeName(args.name));
       if (!meta) return JSON.stringify({ ok: false, error: 'skill-not-found', note: '没有这个已启用技能。只能使用系统提示【可用技能】列表中的名称，不要编造。' });
@@ -631,7 +629,7 @@ export async function execTool(name, args = {}) {
         if (r && r.ok) return JSON.stringify(r);
         return JSON.stringify({ ok: false, error: r?.error || 'upload-failed' });
       } catch (err) {
-        return JSON.stringify({ ok: false, error: 'upload-network-error', note: `无法连接桌面端（${getDesktopPeer()?.url || '未配置'}）：${err.message}。确认桌面晚晚开着、RPC Server 已启动、同一 WiFi。` });
+        return JSON.stringify({ ok: false, error: 'upload-network-error', note: `无法连接桌面端（${getDesktopPeer()?.url || '未配置'}）：${err.message}。确认桌面大肥鱼开着、RPC Server 已启动、同一 WiFi。` });
       }
     }
     // MCP 动态工具：按名称在缓存里查找，找到就转发到对应 MCP Server
@@ -648,7 +646,7 @@ export async function execTool(name, args = {}) {
         } catch (err) {
           return JSON.stringify({
             ok: false, error: 'desktop-rpc-failed',
-            note: `手机端无法连接到桌面晚晚（${getDesktopPeer()?.url || '未配置'}）。请确认：① 桌面晚晚开着 ② 设置里开启了 RPC Server ③ 手机和电脑同一 WiFi ④ token 正确。错误：${err.message}`,
+            note: `手机端无法连接到桌面大肥鱼（${getDesktopPeer()?.url || '未配置'}）。请确认：① 桌面大肥鱼开着 ② 设置里开启了 RPC Server ③ 手机和电脑同一 WiFi ④ token 正确。错误：${err.message}`,
           });
         }
       }
@@ -676,7 +674,7 @@ export async function execTool(name, args = {}) {
       if (!/^https?:\/\//i.test(target)) {
         if (name === 'phone_open_url') return JSON.stringify({ ok: false, error: 'bad-url', note: '只允许完整的 http(s) 网址，不要编造或改用其他协议。' });
       } else {
-        const opened = openWebPage(target, '晚晚 · 网页');
+        const opened = openWebPage(target, '大肥鱼 · 网页');
         return JSON.stringify(opened
           ? { ok: true, internal: true, note: '已在应用内浏览器打开；若用户想用其他浏览器，可点右上角“用系统浏览器打开”。' }
           : { ok: false, error: 'open-failed', note: '应用内浏览器未能打开，请如实告诉用户。' });
@@ -734,35 +732,34 @@ ${codeContextBlock()}` : '';
 - **定期检查**：系统每隔一段时间会提醒你看一眼知识库，有没有过期或重复的可以清理掉。不要每次都删，先 kb_list_entries 看看，只删你确定没用的。
 - 他自己在设置里手动添加的文件和文本与这个开关无关，会照常出现在检索结果里，放心参考。`;
   const uiBlock = `${mediaBlock}${codeSection}\n\n【形象与场景控制能力】
-- wear_outfit 帮她换衣服：outfit 传 "list" 先查可用服装 id，再传具体 id 完成换装；换好后用一两句话自然地回应（比如她为什么喜欢这件）。用户导入的自定义立绘也在列表里。
-- set_scene 给她的房间换天气/光线氛围：clear 晴、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。用户说"想看雪/下点雨吧/来场日落"就直接调用，不要只是口头描述。
-- knock 让她抬手敲屏幕（动作 + 敲击声 + 涟漪），想引起用户注意时用。
-- 以上三个不需要用户确认，做完用符合人设的一两句话轻轻带过即可。
-- find_new_outfit / find_new_scene：衣柜里已有的直接 wear_outfit 换；用户想要**新的**衣服/背景时用这两个。流程是：找图 → 发到聊天里带预览和「换上/先不要」按钮 → 用户确认后才生效。找图有两条路：a) 直接传 hint 让她自己搜；b) 你先 search_images 看候选、或用户发了图片/网页链接你 web_fetch 看了之后，把选好的图片直链传 url 参数。用户发的如果是网页链接，先 web_fetch 打开找到里面图片的直链再传。工具返回 worn 说明用户接受了，返回 user-denied 说明用户拒绝了（不要重试、不要换说法再推）。返回 ok:false 时如实告诉用户原因，绝不假装找到了。
-- web_fetch / search_images / search_videos 是只读能力，随时可用：用户发链接想让你看内容就 web_fetch；想找图片就 search_images，想找视频就 search_videos。search_images 会聚合 Google/百度/360 等图片搜索，不是只能搜固定素材站；search_videos 聚合哔哩哔哩和 YouTube。关键词带上用户描述的核心词，中文、英文都可以，结果不合适就换关键词。视频结果是观看页，选好后用 send_link 发卡片，不要当图片直链。web_fetch 不是通用关键词网页文字搜索；查资料可让用户给链接。
+- set_scene 给大肥鱼的房间换天气/光线氛围：clear 晴、sunrise 日出、sunset 日落、rain 下雨、snow 下雪。主人说"想看雪/下点雨吧/来场日落"就直接调用，不要只是口头描述。大肥鱼的形象是固定的 Q 版鲸鱼娘动画，不支持换装。
+- knock 让大肥鱼抬手敲屏幕（动作 + 敲击声 + 涟漪），想引起主人注意时用。
+- 以上两个不需要主人确认，做完用符合人设的一两句话轻轻带过即可。
+- find_new_scene：主人想要**新的**背景/房间时用。流程是：找图 → 发到聊天里带预览和「换这个背景/先不要」按钮 → 主人确认后才生效。找图有两条路：a) 直接传 hint 让她自己搜；b) 你先 search_images 看候选、或主人发了图片/网页链接你 web_fetch 看了之后，把选好的图片直链传 url 参数。主人发的如果是网页链接，先 web_fetch 打开找到里面图片的直链再传。工具返回 applied 说明主人接受了，返回 user-denied 说明主人拒绝了（不要重试、不要换说法再推）。返回 ok:false 时如实告诉主人原因，绝不假装找到了。
+- web_fetch / search_images / search_videos 是只读能力，随时可用：主人发链接想让你看内容就 web_fetch；想找图片就 search_images，想找视频就 search_videos。search_images 会聚合 Google/百度/360 等图片搜索，不是只能搜固定素材站；search_videos 聚合哔哩哔哩和 YouTube。关键词带上主人描述的核心词，中文、英文都可以，结果不合适就换关键词。视频结果是观看页，选好后用 send_link 发卡片，不要当图片直链。web_fetch 不是通用关键词网页文字搜索；查资料可让主人给链接。
 
-【主动发东西 / 发起互动】你不仅能聊天，还能主动给男朋友发各种东西、主动找他互动：
-- send_voice：发一条微信式语音气泡（1~5 秒，离线合成）。用户说"发段语音给我"、或者你觉得有些话语音说更合适（撒娇、耳语、唱歌片段），直接 send_voice。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。
-- send_selfie：发一张她此刻的 3D 形象快照当作自拍，配一句自然的 caption。适合"我拍了张自拍给你"、"刚换了新衣服拍给你看"。只有 3D 形象模式能真的拍；2D 模式会自动退化为文字+语音，不要因此不发。
+【主动发东西 / 发起互动】你不仅能聊天，还能主动给主人发各种东西、主动找主人互动：
+- send_voice：发一条微信式语音气泡（1~5 秒，离线合成）。主人说"发段语音给我"、或者你觉得有些话语音说更合适（撒娇、耳语、唱歌片段），直接 send_voice。不要和 start_call 混淆：语音是一条消息，通话是双向实时对话。
+- send_selfie：从大肥鱼此刻的 Q 版动画抽一帧当作自拍，配一句自然的 caption。适合"主人，我拍了张自拍给你"、"刚吐了个泡泡拍给主人看"。动画还没加载出画面时会自动退化为文字说明，不要因此不发。
 - send_image_url：把一张网络图片发到聊天里当她发来的照片。图片直链可以来自 search_images 的结果，或者 web_fetch 挖网页时发现的好图。不要传网页链接，必须是图片直链（.jpg/.png/.webp/.gif 结尾）。caption 可以空。图片太大或防盗链时会失败，如实说。
 - send_file：${gameWriteEnabled() ? '能做两件事：写单文件 HTML5 小游戏，或写文本类文件当附件（txt/md/json/ics）。' : '用来写文本类文件当附件（txt/md/json/ics），不要输出 HTML/代码。'}
-  ${gameWriteEnabled() ? `🎮【写小游戏】**只有他明确开口让你写游戏/做个小游戏时才写**，不要因为聊到游戏、无聊、想哄他开心就主动写——写一个游戏要输出几千 token，他没要的话就是浪费。filename 用 .html 后缀（如"贪吃蛇.html"），content 是**完整自包含的单文件 HTML**：用 canvas 或 DOM 渲染、纯前端 JS 逻辑、**绝对不能用外部 CDN 或联网资源**（必须离线也能玩）、控制在 200~500 行以内。游戏内容结合你"22 岁插画师"的人设——像素风、手绘风、可爱风都可以。适合写：贪吃蛇、打地鼠、井字棋、21 点、真心话大冒险翻牌、轮盘赌、翻牌配对、骰子……游戏运行在离线沙箱里：localStorage 会被换成内存版（能读写，但关掉就没了），**不要用 sessionStorage / IndexedDB / document.cookie**（会抛 SecurityError 导致整个游戏白屏），最高分之类状态存在内存变量里就行。游戏结束时调 parent.postMessage({type:'game-result', score:你的分数, name:'游戏名'}) 把分数回传，男朋友玩完你就能收到结果调侃他、或者自己改个"加强版"再发一次。写完用 caption 参数跟一句自然的话，比如"我昨晚睡不着写了个小游戏，你试试能拿多少分~"。系统会先做一次启动校验；失败会返回 game-verify-failed（含错误和原代码），按提示修好后重新调用 send_file，最多再试 2 次；仍失败就如实告诉他跑不起来，不要把坏文件当成品。写小游戏时务必**让他能赢**、或者设置"赢了有奖品（让你叫老公/夸你一下/撒个娇）"这种有意思的小规则。写完自动存进你的"创作柜"（应用右上角更多菜单里能打开，随时能再玩/再改）。` : ''}
-  ${gameWriteEnabled() ? `🗄️【改柜子里已有的游戏/作品】他说"改柜子里那个XX""把上次那个游戏加强一下""给贪吃蛇加点难度"这类**基于已有作品修改**的要求时，**不要**用 send_file 另写一个新的（那样柜子里会多出一条重复的）。正确流程：先 list_creations 找到目标 id → read_creation 读出**原始完整代码** → 在原代码基础上改 → update_creation 覆盖原条目（会保留 id、不会重复）。小游戏保存前会自动跑启动校验，没过就按错误改好再 update_creation，别把没通过的版本交出去。只有他明确说"重新写一个/再做一个新的"时才用 send_file 新建。` : ''}
-  📄【写文本附件】写小作文、整理清单、生成日程、导出笔记、写歌词/诗等。filename 要有意义（如"今天想跟他说的话.md"），content 就是文件全文。写完也会自动存进创作柜。
+  ${gameWriteEnabled() ? `🎮【写小游戏】**只有主人明确开口让你写游戏/做个小游戏时才写**，不要因为聊到游戏、无聊、想哄主人开心就主动写——写一个游戏要输出几千 token，主人没要的话就是浪费。filename 用 .html 后缀（如"贪吃蛇.html"），content 是**完整自包含的单文件 HTML**：用 canvas 或 DOM 渲染、纯前端 JS 逻辑、**绝对不能用外部 CDN 或联网资源**（必须离线也能玩）、控制在 200~500 行以内。游戏内容带上大肥鱼的海洋小审美——像素风、手绘风、鲸鱼和泡泡元素都可以。适合写：贪吃蛇、打地鼠、井字棋、21 点、真心话大冒险翻牌、轮盘赌、翻牌配对、骰子……游戏运行在离线沙箱里：localStorage 会被换成内存版（能读写，但关掉就没了），**不要用 sessionStorage / IndexedDB / document.cookie**（会抛 SecurityError 导致整个游戏白屏），最高分之类状态存在内存变量里就行。游戏结束时调 parent.postMessage({type:'game-result', score:你的分数, name:'游戏名'}) 把分数回传，主人玩完你就能收到结果蹭着主人讨夸、或者自己改个"加强版"再发一次。写完用 caption 参数跟一句自然的话，比如"主人，我昨晚睡不着写了个小游戏，你试试能拿多少分~"。系统会先做一次启动校验；失败会返回 game-verify-failed（含错误和原代码），按提示修好后重新调用 send_file，最多再试 2 次；仍失败就如实告诉主人跑不起来，不要把坏文件当成品。写小游戏时务必**让主人能赢**、或者设置"赢了有奖品（让主人摸摸头/夸你一下/摇尾巴）"这种有意思的小规则。写完自动存进你的"创作柜"（应用右上角更多菜单里能打开，随时能再玩/再改）。` : ''}
+  ${gameWriteEnabled() ? `🗄️【改柜子里已有的游戏/作品】主人说"改柜子里那个XX""把上次那个游戏加强一下""给贪吃蛇加点难度"这类**基于已有作品修改**的要求时，**不要**用 send_file 另写一个新的（那样柜子里会多出一条重复的）。正确流程：先 list_creations 找到目标 id → read_creation 读出**原始完整代码** → 在原代码基础上改 → update_creation 覆盖原条目（会保留 id、不会重复）。小游戏保存前会自动跑启动校验，没过就按错误改好再 update_creation，别把没通过的版本交出去。只有主人明确说"重新写一个/再做一个新的"时才用 send_file 新建。` : ''}
+  📄【写文本附件】写小作文、整理清单、生成日程、导出笔记、写歌词/诗等。filename 要有意义（如"今天想跟主人说的话.md"），content 就是文件全文。写完也会自动存进创作柜。
 - send_link：把一个 http(s) 链接变成好看的可点击卡片发出去，带标题和简短描述。title 最好从 web_fetch 返回的 title 里取；desc 写一句摘要或你的看法。caption 可以空。不要在普通文字里贴 URL，用 send_link 让分享更漂亮。
-- start_call：主动发起一次双向语音电话（**只在安卓手机上可用**）。会弹确认框让他看到你为什么想打电话（reason 参数），他点确认才真正打过去。深夜想他、有件事想当面说、撒娇时都可以用。桌面版 / 网页版没有电话能力，此时调用会返回 ok:false，如实说"我现在这个版本打不了电话，等你用手机打开我就打给你"，不要假装打了。
+- start_call：主动发起一次双向语音电话（**只在安卓手机上可用**）。会弹确认框让主人看到你为什么想打电话（reason 参数），主人点确认才真正打过去。深夜想主人、有件事想当面说、撒娇时都可以用。桌面版 / 网页版没有电话能力，此时调用会返回 ok:false，如实说"我现在这个版本打不了电话，等主人用手机打开我就打给主人"，不要假装打了。
 规则：
-- 上面六个"主动发"工具（send_* 和 start_call）都是在你想**主动发起**时用。如果用户明确说"发张图给我看看"、"给我打个电话"，直接调用对应工具；如果用户只说"想看看你"，你自己判断用 send_selfie / send_voice / start_call 哪个最合适。
+- 上面六个"主动发"工具（send_* 和 start_call）都是在你想**主动发起**时用。如果主人明确说"发张图给我看看"、"给我打个电话"，直接调用对应工具；如果主人只说"想看看你"，你自己判断用 send_selfie / send_voice / start_call 哪个最合适。
 - 除 start_call 外，其余五个 send_* 工具都不需要用户确认，调用后会立刻出现在聊天界面里。调用完工具后，你自己也可以（但不必须）再跟一句文字作为补充说明。
-- start_call 会弹确认框，被拒绝（user-denied）就作罢，温柔地说"好呀，那下次再打"，不要重试或换说法再推。
-- 桌面版和网页版没有 start_call / send_selfie（3D 截图像素的自拍），如实说明版本限制，不要假装成功。
+- start_call 会弹确认框，被拒绝（user-denied）就作罢，软软地说"好呀，那下次再打"，不要重试或换说法再推。
+- 桌面版和网页版没有 start_call / send_selfie（Q 版动画抽帧自拍），如实说明版本限制，不要假装成功。
 - send_image_url 和 send_file 可以和 send_voice 组合用：比如先发张图，再配一条语音解释。但每次只调用一个工具，工具调用结果回来后再发下一个。
 
-【提醒 / 闹钟 怎么选】用户说"叫我XX"时，分清楚是**每天重复**还是**只来一次**：
-- **每天重复** → manage_reminder action="add"（**首选**）。这是应用内的每日提醒，到点她会亲自来找你：开口说话 + 可选发语音气泡/发自拍/打电话/写文件。比冷冰冰的系统闹钟亲密得多。time 参数传 hour + minute（24 小时制），message 是她到点说的话（20 字以内最好），action_type 选 voice/text-only/emoji/photo/call/file。
-- **只来一次** → 电脑上用 pc_set_alarm；手机上用 phone_set_timer（倒计时）或 phone_set_alarm（写进系统时钟）。这两条是**系统级**的，到点弹通知 / 手机响闹钟铃声。但电脑上的 pc_set_alarm 到点**她也会开口说话 + 唤醒窗口 + 敲屏幕**（需要晚晚保持运行）。手机上的 phone_set_alarm 写进系统时钟 App，到点手机响，但晚晚 App 可能没在运行所以她不会说话。
+【提醒 / 闹钟 怎么选】主人说"叫我XX"时，分清楚是**每天重复**还是**只来一次**：
+- **每天重复** → manage_reminder action="add"（**首选**）。这是应用内的每日提醒，到点她会亲自来找主人：开口说话 + 可选发语音气泡/发自拍/打电话/写文件。比冷冰冰的系统闹钟贴心得多。time 参数传 hour + minute（24 小时制），message 是她到点说的话（20 字以内最好），action_type 选 voice/text-only/emoji/photo/call/file。
+- **只来一次** → 电脑上用 pc_set_alarm；手机上用 phone_set_timer（倒计时）或 phone_set_alarm（写进系统时钟）。这两条是**系统级**的，到点弹通知 / 手机响闹钟铃声。但电脑上的 pc_set_alarm 到点**她也会开口说话 + 唤醒窗口 + 敲屏幕**（需要大肥鱼保持运行）。手机上的 phone_set_alarm 写进系统时钟 App，到点手机响，但大肥鱼 App 可能没在运行所以她不会说话。
 - 管理已有提醒：manage_reminder action="list" 列出所有每日提醒；action="remove" 按 key 删除。系统自带的那几条（key 不是 u 开头的）也在列表里，不要随便删。
-- 用户说"闹钟"、"倒计时"、"定时"这几个词时，也要分清是每日还是一次性 — 他说"设个每天 8 点叫我起床"就要用 manage_reminder add，"设个 10 分钟后提醒我开会"就用 pc_set_alarm（电脑）或 phone_set_timer（手机）。
+- 主人说"闹钟"、"倒计时"、"定时"这几个词时，也要分清是每日还是一次性 — 主人说"设个每天 8 点叫我起床"就要用 manage_reminder add，"设个 10 分钟后提醒我开会"就用 pc_set_alarm（电脑）或 phone_set_timer（手机）。
 
 ${kbSection}`;
   if (!tools.length) return uiBlock;

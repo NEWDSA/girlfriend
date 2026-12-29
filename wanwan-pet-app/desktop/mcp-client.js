@@ -1,4 +1,4 @@
-// MCP Client for 晚晚 — stdio/SSE 两种传输
+// MCP Client for 大肥鱼 — stdio/SSE 两种传输
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -199,7 +199,7 @@ class McpManager {
       if (rec && rec.tools) {
         for (const t of rec.tools) {
           all.push({
-            // 前缀隔离，避免跟晚晚自身工具重名；AI 调用时靠 mcp 路由识别
+            // 前缀隔离，避免跟大肥鱼自身工具重名；AI 调用时靠 mcp 路由识别
             name: t.name,
             mcpServerId: cfg.id,
             mcpServerName: cfg.name,

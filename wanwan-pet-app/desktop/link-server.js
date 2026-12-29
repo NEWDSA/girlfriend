@@ -24,7 +24,7 @@ const HISTORY_LIMIT = 40;
 // 可信设备：配对时交换设备公钥，之后用“私钥签挑战”换短时 token，不再需要 6 位码。
 const TRUSTED_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 短时 token 24 小时有效，过期后客户端无感重签
 const TRUSTED_CHALLENGE_TTL_MS = 60 * 1000;         // 挑战值 60 秒内有效且一次性使用
-const DISCOVERY_PROTOCOL = 'WANWAN_DISCOVER_v1';
+const DISCOVERY_PROTOCOL = 'DAFEIYU_DISCOVER_v1';
 const DISCOVERY_PORT = DEFAULT_PORT;
 const DISCOVERY_RATE_LIMIT = 30;                    // 每分钟每 IP 最多回应多少次发现请求
 
@@ -253,13 +253,13 @@ class DeviceLinkServer extends EventEmitter {
   }
 
   /**
-   * 局域网发现：UDP 广播 WANWAN_DISCOVER_v1，回应设备名与公钥指纹。
+   * 局域网发现：UDP 广播 DAFEIYU_DISCOVER_v1，回应设备名与公钥指纹。
    * 回应里不含 token，也不含公钥原文，客户端仍要靠签名挑战换取凭据。
    */
   discoveryPayload(kind = 'reply') {
     return {
       ok: true,
-      protocol: 'wanwan-link-discovery',
+      protocol: 'dafeiyu-link-discovery',
       version: PROTOCOL,
       // kind: 'reply' = 回应手机端的发现请求；'announce' = 电脑端主动宣告。
       kind,
@@ -536,7 +536,7 @@ class DeviceLinkServer extends EventEmitter {
         }
         const base = {
           ok: true,
-          app: 'wanwan-link',
+          app: 'dafeiyu-link',
           protocol: PROTOCOL,
           paired,
         };
@@ -597,7 +597,7 @@ class DeviceLinkServer extends EventEmitter {
           if (!data) { this.sendJson(res, 400, { ok: false, error: 'no-data' }); return; }
           try {
             const safeName = filename.replace(/[\\/:*?"<>|]/g, '_');
-            const tmpDir = path.join(this.app.getPath('temp'), 'wanwan-mcp-upload');
+            const tmpDir = path.join(this.app.getPath('temp'), 'dafeiyu-mcp-upload');
             fs.mkdirSync(tmpDir, { recursive: true });
             const outPath = path.join(tmpDir, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`);
             const buf = Buffer.from(data, body.encoding === 'base64' ? 'base64' : 'binary');
@@ -1206,7 +1206,7 @@ class DeviceLinkServer extends EventEmitter {
     const device = this.state.devices.find(d => d.id === deviceId);
     const entry = device && this.sockets.get(deviceId);
     if (!device || !entry || !entry.socket.link.authed) {
-      return Promise.resolve({ ok: false, error: 'device-offline', message: '手机不在线，请确认晚晚已开启设备连接' });
+      return Promise.resolve({ ok: false, error: 'device-offline', message: '手机不在线，请确认大肥鱼已开启设备连接' });
     }
     const allowed = ['phone.openUrl', 'phone.notify', 'phone.speak', 'phone.forwardToWanwan', 'phone.ping', 'phone.mirrorStart', 'phone.mirrorStop', 'phone.openControlSettings'];
     action = text(action, 80);
@@ -1319,7 +1319,7 @@ class DeviceLinkServer extends EventEmitter {
     if (!status?.connected) {
       return Promise.resolve({
         ok: false, error: 'accessibility-disabled',
-        message: '请先在手机上开启“晚晚远程触控”无障碍服务',
+        message: '请先在手机上开启“大肥鱼远程触控”无障碍服务',
       });
     }
     const mirror = this.mirror.get(deviceId);

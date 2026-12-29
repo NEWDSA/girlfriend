@@ -55,7 +55,7 @@ function Copy-ReleaseArtifacts {
     param([ValidateSet("android", "win")][string]$Kind)
     $version = Get-AppVersion
     $workspace = Split-Path $ProjectRoot -Parent
-    $prefix = "$([char]0x665A)$([char]0x665A)"
+    $prefix = "$([char]0x5927)$([char]0x80A5)$([char]0x9C7C)"
     if ($Kind -eq "android") {
         $src = Join-Path $ProjectRoot 'android/app/build/outputs/apk/debug/app-debug.apk'
         $dst = Join-Path $workspace "$prefix-Android-$version.apk"
@@ -63,7 +63,7 @@ function Copy-ReleaseArtifacts {
         Copy-Item $src $dst -Force
         Write-Host "[RELEASE] APK copied to $dst" -ForegroundColor Cyan
     } else {
-        $src = Join-Path $ProjectRoot "release/wanwan-setup-$version.exe"
+        $src = Join-Path $ProjectRoot "release/dafeiyu-setup-$version.exe"
         $dst = Join-Path $workspace "$prefix-Setup-$version.exe"
         if (-not (Test-Path $src)) { throw "EXE not found: $src" }
         Copy-Item $src $dst -Force
@@ -110,18 +110,15 @@ try {
 
     switch ($Target) {
         "bundle" {
-            Write-Host "[1/4] esbuild main bundle..." -ForegroundColor Cyan
+            Write-Host "[1/3] esbuild main bundle..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/main.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/pet.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild main failed (exit=$LASTEXITCODE)" }
-            Write-Host "[2/4] esbuild desktop code workspace..." -ForegroundColor Cyan
+            Write-Host "[2/3] esbuild desktop code workspace..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/code-workspace.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/code-workspace.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild code workspace failed (exit=$LASTEXITCODE)" }
-            Write-Host "[3/4] esbuild doc readers (lazy)..." -ForegroundColor Cyan
+            Write-Host "[3/3] esbuild doc readers (lazy)..." -ForegroundColor Cyan
             & npx esbuild wanwan-pet/src/doc-readers.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/doc-readers.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild doc readers failed (exit=$LASTEXITCODE)" }
-            Write-Host "[4/4] esbuild 3d scene (lazy)..." -ForegroundColor Cyan
-            & npx esbuild wanwan-pet/src/scene3d.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/scene3d.js
-            if ($LASTEXITCODE -ne 0) { throw "esbuild 3d scene failed (exit=$LASTEXITCODE)" }
         }
 
         "android-sync" {
@@ -139,8 +136,6 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "esbuild code workspace failed (exit=$LASTEXITCODE)" }
             & npx esbuild wanwan-pet/src/doc-readers.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/doc-readers.js
             if ($LASTEXITCODE -ne 0) { throw "esbuild doc readers failed (exit=$LASTEXITCODE)" }
-            & npx esbuild wanwan-pet/src/scene3d.js --bundle --minify --format=iife --outfile=wanwan-pet/assets3d/scene3d.js
-            if ($LASTEXITCODE -ne 0) { throw "esbuild 3d scene failed (exit=$LASTEXITCODE)" }
 
             Write-Host "[2/4] cap sync android..." -ForegroundColor Cyan
             & npx cap sync android

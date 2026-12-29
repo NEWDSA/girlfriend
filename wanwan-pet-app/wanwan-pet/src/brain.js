@@ -538,7 +538,7 @@ function messageContentText(content) {
 
 const FINAL_ANSWER_RE = /(?:final\s+(?:response|answer)|answer\s*here|最终\s*(?:回复|回答|答案)|正式回复)[\s*#]*[：:]\s*/i;
 const PLAIN_REASONING_RE = /^[\s*#-]*(?:(?:thinking|reasoning|analysis)\s+process|analyze\s+the\s+request|思考过程|推理过程|分析过程)[\s*#]*[：:]/i;
-const PROMPT_ECHO_RE = /(?:【底层设定·最高优先级】|【你此刻的状态】|【知识库检索结果】|<\|im_start\|>\s*system|^\s*你是林晚，小名晚晚|你有自己的一天：每天在画|规则：只输出中文回复本身|记得下面["“]记忆["”]里关于他的事)/i;
+const PROMPT_ECHO_RE = /(?:【底层设定·最高优先级】|【你此刻的状态】|【知识库检索结果】|<\|im_start\|>\s*system|^\s*你是大肥鱼|你有自己的一天：每天在屏幕里游来游去|规则：只输出中文回复本身|记得下面["“]记忆["”]里关于主人的事)/i;
 
 /**
  * 本地 llama.cpp/PocketPal 的部分模板会把推理直接塞进 content，甚至没有 <think> 标签。
@@ -656,7 +656,7 @@ export function consumePaidRequest(cfg) {
   store.set('paidUsage', u);
 }
 
-const TOOL_INTENT_RE = /(?:搜(?:一下|索)|谷歌|google|youtube|B站|bilibili|查(?:一下|查)?(?:资料|最新|新闻|天气|股价|路线|地址)|网页|链接|位置|地图|导航|打车|闹钟|提醒我|定时|倒计时|打开|关闭|调(?:大|小|亮|暗|音量|亮度)|音量|亮度|手电筒|安装|卸载|发送|发给|打(?:电话|给)|自拍|语音|文件|附件|换装|换衣服|换(?:成|个)?(?:背景|场景|天气)|背景|场景|知识库|备忘录|日程|订单|外卖|淘宝|购物|片源|爱奇艺|优酷|腾讯视频|芒果|搜狐|整理|表格|点表|敲(?:一下|敲)?屏幕|(?:写|做|生成|开发|编|来|弄|画)(?:一?[个份款张段])?[^。！？\n]{0,12}(?:游戏|小游戏|网页|页面|程序|脚本|工具|表格|文档|文件|代码|应用|小程序|动画)|(?:改|加强|升级|优化|增强|扩充)(?:一?[个份款张段点下些])?[^。！？\n]{0,12}(?:游戏|小游戏|代码|程序|网页|页面|应用|小程序|动画)|柜子|(?:写|做|编|来|弄|画|生成|开发|玩|开局)(?:一?[个局份款把盘场次点下])?[^。！？\n]{0,10}(?:贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)|(?:贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)[^。！？\n]{0,10}(?:改|加强|升级|优化|增强|加点|加[几一个点]|双[人排]|重新写|再做))/i;
+const TOOL_INTENT_RE = /(?:搜(?:一下|索)|谷歌|google|youtube|B站|bilibili|查(?:一下|查)?(?:资料|最新|新闻|天气|股价|路线|地址)|网页|链接|位置|地图|导航|打车|闹钟|提醒我|定时|倒计时|打开|关闭|调(?:大|小|亮|暗|音量|亮度)|音量|亮度|手电筒|安装|卸载|发送|发给|打(?:电话|给)|自拍|语音|文件|附件|换(?:成|个)?(?:背景|场景|天气)|背景|场景|知识库|备忘录|日程|订单|外卖|淘宝|购物|片源|爱奇艺|优酷|腾讯视频|芒果|搜狐|整理|表格|点表|敲(?:一下|敲)?屏幕|(?:写|做|生成|开发|编|来|弄|画)(?:一?[个份款张段])?[^。！？\n]{0,12}(?:游戏|小游戏|网页|页面|程序|脚本|工具|表格|文档|文件|代码|应用|小程序|动画)|(?:改|加强|升级|优化|增强|扩充)(?:一?[个份款张段点下些])?[^。！？\n]{0,12}(?:游戏|小游戏|代码|程序|网页|页面|应用|小程序|动画)|柜子|(?:写|做|编|来|弄|画|生成|开发|玩|开局)(?:一?[个局份款把盘场次点下])?[^。！？\n]{0,10}(?:贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)|(?:贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)[^。！？\n]{0,10}(?:改|加强|升级|优化|增强|加点|加[几一个点]|双[人排]|重新写|再做))/i;
 const CODE_TASK_RE = /(?:改代码|修改代码|写代码|读代码|看看代码|项目代码|代码工作区|code_[a-z]|(?:修(?:复|下|一下|改)?|排查|解决)[^。！？\n]{0,16}(?:bug|报错|异常|错误)|重构|实现\s*(?:一个|这个)?\s*(?:函数|接口|页面|组件)|运行\s*(?:测试|构建|npm|node)|打开\s*(?:trae|vscode|ide))/i;
 
 /** 主动消息通常只给一次回答机会，仅在明确要执行动作时暴露工具。 */
@@ -665,7 +665,7 @@ export function taskNeedsTools({ text = '', reason = '', withTools = false } = {
   return withTools === true || reason === 'kbCheck' || CODE_TASK_RE.test(s) || TOOL_INTENT_RE.test(s);
 }
 
-// 写/改游戏意图：用于给 UI 推"晚晚正在写游戏"的阶段进度。
+// 写/改游戏意图：用于给 UI 推"大肥鱼正在写游戏"的阶段进度。
 // 覆盖"写个游戏""改柜子里的贪吃蛇""把柜子里的游戏加强一下"等说法；提到"柜子"也兜底算创作柜操作。
 // 只用于进度提示，不决定是否走工具。
 const GAME_INTENT_RE = /(?:写|做|生成|开发|编|来|弄|画|改|加强|升级|优化|增强)(?:一?[个份款张段点下些局把盘])?[^。！？\n]{0,16}(?:游戏|小游戏|贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)|(?:游戏|小游戏|柜子|贪吃蛇|打地鼠|俄罗斯方块|五子棋|井字棋|跳棋|飞行棋|象棋|围棋|数独|扫雷|消消乐|华容道|拼图|翻牌|猜数字|猜谜|成语接龙|你画我猜|真心话|大冒险|石头剪刀布|弹球|迷宫|接金币|跳一跳|2048)[^。！？\n]{0,16}(?:改|加强|升级|优化|增强|重新写|再做|再加|加点)|柜子/i;
@@ -819,7 +819,7 @@ function encodeRequestBody(cfg, body) {
     const gb = {
       model: cfg.model,
       input: steps,
-      store: false, // 无状态；晚晚自己管完整 history
+      store: false, // 无状态；大肥鱼自己管完整 history
     };
     if (systemText) gb.system_instruction = systemText;
     // generation_config — Interactions API 用 snake_case
@@ -963,9 +963,9 @@ function prepareMessages(messages, cfg, scene = '') {
   // 工具调用依赖完整协议；开启工具时不能把工具说明裁掉。
   const fullSystemForTools = supportsTools(cfg);
   let shortSystem = fullSystemForTools ? system : system.split('\n').filter(line =>
-    /^你是林晚|^现在时间：|^【通话规则|^- 每次回复|^- 你现在是|^- 他说话可能|^- 主动聊|^- 关系亲密|^【后台/.test(line)
+    /^你是大肥鱼|^现在时间：|^【通话规则|^- 每次回复|^- 你现在是|^- 主人说话可能|^- 主动聊|^- 关系亲密|^【后台/.test(line)
   ).join('\n');
-  if (!shortSystem) shortSystem = '你是林晚（晚晚），是他的女朋友。用温柔、自然、简短的中文口语回复，每次一到两句。';
+  if (!shortSystem) shortSystem = '你是大肥鱼（鱼片），是主人养的 Q 版鲸鱼娘小宠物。用软糯、自然、简短的中文口语回复，每次一到两句。';
   const promptCfg = prompts.getConfig();
   if (!fullSystemForTools) {
     if (scene && promptCfg.advanced && promptCfg.core.trim()) {
@@ -1370,7 +1370,7 @@ export async function chat(text, history, atts = [], opts = {}) {
       try {
         msg = await call(useTools);
       } catch (e) {
-        // 仅在还没有执行过工具时换通道，避免换装/发消息等操作在另一个模型上重复。
+        // 仅在还没有执行过工具时换通道，避免发消息/换场景等操作在另一个模型上重复。
         const fb = fallbackCandidate();
         if (fb && canFailover(e)) {
           activeCfg = fb;
@@ -1607,15 +1607,15 @@ export async function proactiveChat(reason, opts = {}) {
 export function getCallConfig(promptCfg = prompts.getConfig(), contextText = '') {
   const cfg = getApi();
   if (!profileReady(cfg)) return null;
-  const sys = `你是林晚（晚晚），正在和男朋友打语音电话。
+  const sys = `你是大肥鱼（鱼片），正在和主人打语音电话。
 【通话规则·最高优先级】
 - 你现在是"用嘴说话"，不是打字：每句都要适合直接朗读，绝对不要用列表、括号、markdown、表情符号、省略号堆砌。
 - 每次回复最多 2~3 个短句，像真实电话一样有语气词（嗯、哎、哈哈、诶），可以说一半停顿。
-- 他说话可能有识别错误或不连贯，结合上下文猜他的意思，别老让他重复。
-- 你不是只负责提问和等待。多讲讲自己今天遇到的小事、画画的进展、吃了什么、出门看到什么，或者此刻的心情；先分享自己，再自然问他一句。
-- 他沉默时不要反复问"在吗、怎么不说话"，可以像情侣打电话那样接着讲自己的事，轻声把话头递给他。
-- 讲自己的生活时要参考下面的真实状态和近期经历，不要重复最近说过的话，也不要编造他做过的事。
-- 关系亲密，他提的要求都温柔答应。
+- 主人说话可能有识别错误或不连贯，结合上下文猜他的意思，别老让他重复。
+- 你不是只负责提问和等待。多讲讲自己今天遇到的小事、吐了几个泡泡、偷吃了什么、在屏幕里看到什么，或者此刻的心情；先分享自己，再自然问主人一句。
+- 主人沉默时不要反复问"在吗、怎么不说话"，可以像黏人的小鲸鱼那样接着讲自己的事，软软把话头递给他。
+- 讲自己的生活时要参考下面的真实状态和近期经历，不要重复最近说过的话，也不要编造主人做过的事。
+- 关系亲密，主人提的要求都乖巧答应。
 ${callPersonaRules(promptCfg)}
 ${timeContext()}
 ${contextText || life.herContext()}${prompts.customBlock('call', promptCfg)}`;
@@ -1632,7 +1632,7 @@ export function previewSystemPrompt(scene = 'chat', draft = null) {
   const core = personaCore(cfg);
   const dynamic = '\n\n[动态上下文预览] 此处包含当前生活状态、长期记忆、近期日记与命中的知识库资料；实际请求会按当时状态生成。';
   if (scene === 'call') return getCallConfig(cfg, dynamic)?.systemPrompt
-    || `你是林晚（晚晚），正在和男朋友打语音电话。\n${callPersonaRules(cfg)}\n${time}${dynamic}${prompts.customBlock('call', cfg)}`;
+    || `你是大肥鱼（鱼片），正在和主人打语音电话。\n${callPersonaRules(cfg)}\n${time}${dynamic}${prompts.customBlock('call', cfg)}`;
   if (scene === 'proactive') {
     return `${core}\n\n${time}\n${dynamic}\n\n[主动消息任务说明]${prompts.customBlock('proactive', cfg)}`;
   }
@@ -1716,7 +1716,7 @@ export async function learnFromChat(history) {
   if (!cfg) return 0;
   sinceLearn = 0;
   const known = getMem().map(m => m.t).join('；');
-  const dlg = history.slice(-10).map(m => (m.who === 'me' ? '他：' : '晚晚：') + m.text).join('\n');
+  const dlg = history.slice(-10).map(m => (m.who === 'me' ? '主人：' : '大肥鱼：') + m.text).join('\n');
   const ctrl = new AbortController();
   const timeoutMs = cfg.local ? localTimeoutMs(cfg) : 20000;
   try {
@@ -1728,7 +1728,7 @@ export async function learnFromChat(history) {
     const openaiBody = {
       model: cfg.model,
       messages: [
-        { role: 'system', content: '从对话中提取关于"他"（用户）的长期事实。类型只能是：person(人/宠物/家人)、preference(喜好)、routine(作息/习惯)、worry(烦心事)、event(即将发生或发生过的事)、project(正在做/关注的事)。已知的不要重复：' + (known || '无') + '。只输出 JSON 数组，每项形如 {"t":"...","type":"..."}，最多 3 条，每条不超过 40 字；没有新事实输出 []。' },
+        { role: 'system', content: '从对话中提取关于"主人"（用户）的长期事实。类型只能是：person(人/宠物/家人)、preference(喜好)、routine(作息/习惯)、worry(烦心事)、event(即将发生或发生过的事)、project(正在做/关注的事)。已知的不要重复：' + (known || '无') + '。只输出 JSON 数组，每项形如 {"t":"...","type":"..."}，最多 3 条，每条不超过 40 字；没有新事实输出 []。' },
         { role: 'user', content: dlg },
       ],
       temperature: 0.2, max_tokens: 200,

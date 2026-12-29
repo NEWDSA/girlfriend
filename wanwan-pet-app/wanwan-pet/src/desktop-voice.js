@@ -33,12 +33,12 @@ export function getBgVoiceState() { return { ...state }; }
 
 export function describeError(code) {
   const c = String(code || '');
-  if (c === 'script-missing') return '语音识别组件缺失，请重新安装晚晚';
+  if (c === 'script-missing') return '语音识别组件缺失，请重新安装大肥鱼';
   if (c.startsWith('no-zh-recognizer')) return '系统没有中文语音识别引擎，请在 Windows 设置 → 时间和语言 → 语言 里安装中文语音包';
   if (c === 'no-microphone') return '没有检测到麦克风，请检查设备后重试';
   if (c === 'start-timeout') return '语音识别启动超时，请检查麦克风后重试';
   if (c === 'spawn-failed') return '无法启动系统语音识别';
-  if (c === 'denied') return '只能在晚晚窗口里打开这个功能';
+  if (c === 'denied') return '只能在大肥鱼窗口里打开这个功能';
   if (c.startsWith('process-error') || c === 'recognizer-exited') return '语音识别进程意外退出，可重新打开开关';
   return '启动失败：' + (c || '未知错误');
 }

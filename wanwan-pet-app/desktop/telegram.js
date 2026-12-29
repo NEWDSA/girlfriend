@@ -647,7 +647,7 @@ class TelegramBot {
       && this.state.pairExpiresAt > this.now()
       && code === this.state.pairCode.toUpperCase();
     if (!valid) {
-      await this.sendMessage(token, chatId, '配对码无效或已过期，请回到晚晚设置里重新生成。');
+      await this.sendMessage(token, chatId, '配对码无效或已过期，请回到大肥鱼设置里重新生成。');
       return;
     }
     this.state.chatId = chatId;
@@ -660,7 +660,7 @@ class TelegramBot {
     this.message = 'Telegram 配对成功，后台运行中';
     this.save();
     this.emit();
-    await this.sendMessage(token, chatId, '配对成功啦，以后直接在这里给晚晚发文字就好。');
+    await this.sendMessage(token, chatId, '配对成功啦，以后直接在这里给大肥鱼发文字就好。');
   }
 
   async handleBoundMessage(msg, chatId, messageId, updateId, token, generation) {
@@ -776,7 +776,7 @@ class TelegramBot {
       this.message = 'AI 回复失败';
       this.emit();
       try {
-        await this.sendMessage(token, chatId, '晚晚这边暂时没接上，稍后再发一次试试。');
+        await this.sendMessage(token, chatId, '大肥鱼这边暂时没接上，稍后再发一次试试。');
       } catch (sendErr) {
         this.lastError = this.redact(sendErr, token);
       }

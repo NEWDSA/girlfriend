@@ -16,7 +16,7 @@ function eventText(s) {
 export function phoneSettingsHtml() {
   return `
     <div class="switch-row">
-      <div><b>接入系统通话界面</b><span>让晚晚的网络通话出现在 Telecom/蓝牙通话控制中；不是 SIM 拨号，兼容情况因手机而异。</span></div>
+      <div><b>接入系统通话界面</b><span>让大肥鱼的网络通话出现在 Telecom/蓝牙通话控制中；不是 SIM 拨号，兼容情况因手机而异。</span></div>
       <label class="switch"><input type="checkbox" id="telecomSwitch"><i></i></label>
     </div>
     <div class="switch-row">
@@ -76,7 +76,7 @@ export function initPhoneSettings() {
     if (!s.phonePermission) missing.push('电话状态');
     text.textContent = (missing.length ? '待处理：' + missing.join('、') + '。' : '电话权限已授予。')
       + ' 最近状态：' + eventText(s.lastEvent)
-      + '。蜂窝通话声音桥接：不支持；录音仅适用于晚晚 App 内通话。';
+      + '。蜂窝通话声音桥接：不支持；录音仅适用于大肥鱼 App 内通话。';
   }
   refresh();
   window.__wanwanPhonePermissions = refresh;

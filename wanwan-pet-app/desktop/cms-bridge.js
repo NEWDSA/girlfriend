@@ -1,8 +1,8 @@
 'use strict';
-// 晚晚 · 自建片源解析桥
+// 大肥鱼 · 自建片源解析桥
 //
-// 作用：把「爬虫插件型」片源（TVBox 配置里的 csp_XXX）转成晚晚已支持的
-// bridge 协议，对外只暴露标准 vod JSON，晚晚前端无需任何改动即可消费。
+// 作用：把「爬虫插件型」片源（TVBox 配置里的 csp_XXX）转成大肥鱼已支持的
+// bridge 协议，对外只暴露标准 vod JSON，大肥鱼前端无需任何改动即可消费。
 //
 // 协议（与 wanwan-pet/src/cms-source.js 的 type='bridge' 分支严格对齐）：
 //   GET /site/<key>/?action=list&t=<分类>&pg=1&pagesize=40
@@ -286,7 +286,7 @@ function groupTypeIds(classes) {
 }
 
 // ---------- 输出归一化 ----------
-// 目标：产出与晚晚 parseListItem / parseDetail 完全兼容的 vod 对象。
+// 目标：产出与大肥鱼 parseListItem / parseDetail 完全兼容的 vod 对象。
 function toVod(v, i) {
   if (!v || typeof v !== 'object') return null;
   const pick = (...keys) => {
@@ -317,7 +317,7 @@ function sendJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
-    // 晚晚的纯 Web 端会被 CORS 拦；桌面端走主进程、安卓走原生，均不受限。
+    // 大肥鱼的纯 Web 端会被 CORS 拦；桌面端走主进程、安卓走原生，均不受限。
     // 这里放开是为了让三端行为一致。
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': '*',
